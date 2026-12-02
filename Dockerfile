@@ -2,7 +2,7 @@
 # Pinned by digest for reproducible builds and supply-chain integrity (OVH-061).
 # Dependabot (docker ecosystem) bumps the tag+digest on a schedule. To bump
 # manually: `docker pull python:3.13-slim && docker inspect --format '{{index .RepoDigests 0}}' python:3.13-slim`.
-FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS builder
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1
 
@@ -27,7 +27,7 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.txt \
 
 # === Stage 2: Runtime ===
 # Same digest pin as the builder stage (OVH-061).
-FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
