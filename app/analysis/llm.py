@@ -5,6 +5,7 @@ validation retry. All LLM calls go through this module.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import random
@@ -700,22 +701,56 @@ def _count_messages(messages: list[dict[str, Any]], model: str) -> int:
     return sum(count_tokens(str(m.get("content", "")), model) + _MESSAGE_OVERHEAD_TOKENS for m in messages)
 
 
+# Ollama serves a model with the context its SERVER is set to, not the model's
+# trained window: 4096 tokens on a machine without a large GPU unless
+# OLLAMA_CONTEXT_LENGTH says otherwise, and it silently drops the start of a longer
+# prompt. The budget was computed against the trained window (32k-128k), so a 5-6k
+# token initialization prompt lost its instructions and came back without a tool
+# call. A request can name its window (``num_ctx``), so an Ollama request names the
+# one its prompt was fitted to. It is a fixed size rather than each request's own
+# need because Ollama reloads the model whenever ``num_ctx`` changes, and not the
+# trained window because the KV cache is allocated for the whole window: gigabytes
+# at 128k on the small machines local models run on. 16k leaves 7k prompt tokens
+# after the reserved output and schema, enough for a check at the default settings;
+# a model trained on less gets its own window, the size Ollama would clamp to.
+_OLLAMA_CONTEXT_TOKENS = 16384
+_OLLAMA_PROVIDERS = frozenset({"ollama", "ollama_chat"})
+
+
+def _is_ollama(settings: Settings) -> bool:
+    model = settings.llm.model
+    return "/" in model and model.split("/", 1)[0].strip().lower() in _OLLAMA_PROVIDERS
+
+
+def _context_window(settings: Settings) -> int | None:
+    """The context window a request is sized against, or None when it is unknown.
+
+    The model's window as litellm reports it; for Ollama, the window the request
+    names (see ``_OLLAMA_CONTEXT_TOKENS``), so the prompt budget and the server agree.
+    """
+    info: dict[str, object] = {}
+    with contextlib.suppress(Exception):
+        info = dict(litellm.get_model_info(settings.llm.model) or {})
+    window = info.get("max_input_tokens") or info.get("max_tokens")
+    if not isinstance(window, int) or window <= 0:
+        window = None
+    if _is_ollama(settings):
+        return min(window or _OLLAMA_CONTEXT_TOKENS, _OLLAMA_CONTEXT_TOKENS)
+    return window
+
+
 def _input_token_budget(settings: Settings) -> int | None:
     """Tokens available for the PROMPT, or None when the context size is unknown.
 
-    The model's context window minus the output we are about to request minus the
+    The served context window minus the output we are about to request minus the
     schema reserve. Returns None for models litellm has no entry for (gateway
     strings especially), where guessing a window would be worse than not bounding
     one: the request goes out as before.
     """
-    try:
-        info = litellm.get_model_info(settings.llm.model)
-    except Exception:
+    window = _context_window(settings)
+    if window is None:
         return None
-    max_input = (info or {}).get("max_input_tokens") or (info or {}).get("max_tokens")
-    if not isinstance(max_input, int) or max_input <= 0:
-        return None
-    budget = max_input - _bounded_max_tokens(settings) - _SCHEMA_TOKEN_RESERVE
+    budget = window - _bounded_max_tokens(settings) - _SCHEMA_TOKEN_RESERVE
     return budget if budget > 0 else None
 
 
@@ -901,6 +936,10 @@ async def _create_structured(
     model itself (see ``NoveltyResponse``), never through a validation context.
     """
     await _validate_llm_endpoint(settings)
+    # Off the event loop: litellm sizes an Ollama model by asking the server.
+    provider_options: dict[str, Any] = (
+        {"num_ctx": await asyncio.to_thread(_context_window, settings)} if _is_ollama(settings) else {}
+    )
     hint_key = _mode_hint_key(settings, response_model)
     mode: instructor.Mode = _starting_mode(hint_key)
     while True:
@@ -916,6 +955,7 @@ async def _create_structured(
                 timeout=timeout,
                 temperature=settings.llm_temperature,
                 max_tokens=_bounded_max_tokens(settings),
+                **provider_options,
             )
         except Exception as exc:
             next_mode = _fallback_mode(mode, exc)

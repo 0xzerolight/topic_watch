@@ -10,6 +10,10 @@ reliable signal of change scope; historical tags are not renumbered.
 
 ## [Unreleased]
 
+### Fixed
+
+- Ollama topics initialize. Ollama serves a model with the context its server is set to, 4096 tokens without a large GPU, and silently cut the start of a longer prompt, while Topic Watch budgeted against the model's full trained window. A first topic's 5–6k-token prompt lost its instructions, so initialization failed with "No tool calls found" unless the server was started with a larger `OLLAMA_CONTEXT_LENGTH`. An `ollama/` or `ollama_chat/` request now sets `num_ctx` to 16,384 tokens, or the model's own window when that is smaller, and prompts are fitted to that same window, so the prompt budget for those models drops to 7,168 tokens and the KV cache stays small enough for modest machines
+
 ## [1.5.3] - 2026-11-02
 
 ### Security
