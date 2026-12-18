@@ -152,7 +152,7 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 
 **SQLite, not Postgres.** Single-user self-hosted tool. SQLite eliminates deployment complexity. WAL mode provides adequate concurrency for web server + background scheduler.
 
-**LiteLLM for provider abstraction.** Users switch between OpenAI, Anthropic, Ollama, Gemini, or any supported provider by changing one config string. No provider-specific code in the app.
+**LiteLLM for provider abstraction.** Users switch between OpenAI, Anthropic, Ollama, Gemini, or any supported provider by changing one config string. No provider-specific code in the app, except that an Ollama request names its context window (`num_ctx`): the server otherwise serves its own default, 4096 tokens without a large GPU.
 
 **Instructor for structured output.** Pydantic response models (`NoveltyResponse`, `KnowledgeStateUpdate`) with automatic validation retry against the live provider. `NoveltyResponse` — the strict wire contract — is converted field-by-field to `NoveltyResult`, the permissive shape actually stored. Eliminates JSON parsing fragility.
 

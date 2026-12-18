@@ -1,10 +1,18 @@
 """Tests for the token-budget handling: knowledge.py's compression/truncation
 fallback, and the aggregate input budget the LLM gateway enforces per request."""
 
+import json as jsonlib
 import math
 import re
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import litellm
+import pytest
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 import app.analysis.llm as llm_module
 from app.analysis.knowledge import _truncate_to_budget, compress_knowledge
@@ -974,6 +982,104 @@ class TestAggregateInputBudget:
         assert budget is not None
         assert llm_module._count_messages(captured["messages"], settings.llm.model) <= budget
         assert build_knowledge_init_messages  # imported builder is the one under test
+
+
+_INIT_ARGUMENTS = {"sufficient_data": True, "confidence": 0.9, "updated_summary": "Summary."}
+
+
+@contextmanager
+def _fake_ollama(trained_window: int | None) -> Iterator[list[dict]]:
+    """Serve an Ollama server at the HTTP layer litellm uses, recording each request body.
+
+    litellm sizes an Ollama model by asking the server (``/api/show``, synchronously);
+    a ``trained_window`` of None makes that lookup fail, as it does when the server is
+    not at litellm's default address. Generation answers with a valid
+    ``KnowledgeStateUpdate`` in the shape each endpoint returns.
+    """
+    bodies: list[dict] = []
+
+    def _show(self, url, *args, **kwargs):
+        request = httpx.Request("POST", url)
+        if trained_window is None:
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(
+            200,
+            json={"model_info": {"qwen2.context_length": trained_window}, "template": "{{ .Tools }}"},
+            request=request,
+        )
+
+    async def _generate(self, url, data=None, json=None, **kwargs):
+        bodies.append(jsonlib.loads(data) if isinstance(data, str) else json)
+        call = {"name": "KnowledgeStateUpdate", "arguments": _INIT_ARGUMENTS}
+        if url.endswith("/api/chat"):
+            reply = {"message": {"role": "assistant", "content": "", "tool_calls": [{"function": call}]}}
+        else:
+            reply = {"response": jsonlib.dumps(call)}
+        return httpx.Response(
+            200,
+            json={**reply, "done": True, "prompt_eval_count": 10, "eval_count": 5},
+            request=httpx.Request("POST", url),
+        )
+
+    litellm.get_model_info.cache_clear()
+    try:
+        with patch.object(HTTPHandler, "post", _show), patch.object(AsyncHTTPHandler, "post", _generate):
+            yield bodies
+    finally:
+        litellm.get_model_info.cache_clear()
+
+
+class TestOllamaContextWindow:
+    """Ollama serves the context its SERVER is configured for (4096 tokens without a
+    large GPU), not the model's trained window the prompt was budgeted against, and
+    silently drops the start of a longer prompt. An initialization prompt then lost
+    its instructions and came back without a tool call, so a first topic never
+    initialized. The request has to name the window its prompt was fitted to.
+    """
+
+    @pytest.mark.parametrize("model", ["ollama/qwen2.5:3b", "ollama_chat/qwen2.5:3b"])
+    async def test_request_names_the_window_its_prompt_was_fitted_to(self, model: str) -> None:
+        settings = _make_settings(llm=LLMSettings(model=model, api_key=""))
+
+        with _fake_ollama(trained_window=32768) as bodies:
+            await generate_initial_knowledge([_make_article()], _make_topic(), settings)
+            budget = _input_token_budget(settings)
+
+        assert bodies
+        assert all("num_ctx" in body["options"] for body in bodies)
+        num_ctx = bodies[-1]["options"]["num_ctx"]
+        # A bounded window, not the model's trained 32k: the KV cache is sized to it.
+        assert num_ctx == 16384
+        assert budget is not None
+        assert budget + llm_module._bounded_max_tokens(settings) + llm_module._SCHEMA_TOKEN_RESERVE == num_ctx
+
+    @pytest.mark.parametrize(("trained_window", "expected"), [(8192, 8192), (None, 16384)])
+    async def test_window_follows_a_smaller_or_unknown_trained_window(
+        self, trained_window: int | None, expected: int
+    ) -> None:
+        settings = _make_settings(llm=LLMSettings(model="ollama_chat/qwen2.5:3b", api_key=""))
+
+        with _fake_ollama(trained_window=trained_window) as bodies:
+            await generate_initial_knowledge([_make_article()], _make_topic(), settings)
+
+        assert bodies
+        assert {body["options"].get("num_ctx") for body in bodies} == {expected}
+
+    async def test_non_ollama_request_names_no_window(self) -> None:
+        captured: dict = {}
+
+        async def _cwc(*_args, **kwargs):
+            captured.update(kwargs)
+            return KnowledgeStateUpdate(**_INIT_ARGUMENTS), MagicMock(usage=None)
+
+        client = MagicMock()
+        client.chat.completions.create_with_completion = AsyncMock(side_effect=_cwc)
+
+        with patch("app.analysis.llm._get_client", return_value=client):
+            await generate_initial_knowledge([_make_article()], _make_topic(), _make_settings())
+
+        assert captured
+        assert "num_ctx" not in captured
 
 
 class TestAnalyzedSubsetIsReported:
