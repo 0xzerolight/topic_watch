@@ -47,8 +47,10 @@ logging.getLogger("apprise").addHandler(logging.NullHandler())
 # services the README recommends (Discord's 2000-character message body is the
 # binding one; the rest allow more), and are constants rather than settings: a
 # transport bound is not a preference the user should have to discover.
+# Apprise sends Discord the title, a CRLF and the body as one message, so the two
+# limits and that separator together come to 2000.
 NOTIFICATION_TITLE_CHAR_LIMIT = 200
-NOTIFICATION_BODY_CHAR_LIMIT = 1800
+NOTIFICATION_BODY_CHAR_LIMIT = 1798
 _TRUNCATION_SUFFIX = "..."
 _OMISSION_LINE = "[trimmed to fit the notification channel]"
 _CORRECTION_SUFFIX = " (correction)"

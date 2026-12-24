@@ -228,6 +228,19 @@ class TestFormatNotification:
         assert len(title) <= NOTIFICATION_TITLE_CHAR_LIMIT
         assert title.endswith("...")
 
+    def test_title_and_body_together_fit_one_discord_message(self) -> None:
+        """Apprise sends Discord the title, a CRLF and the body as one 2000-character message."""
+        novelty = NoveltyResult(
+            has_new_info=True,
+            summary="S" * 3000,
+            corrects="C" * 500,
+            key_facts=["F" * 500 for _ in range(20)],
+            confidence=0.9,
+        )
+        title, body = format_notification("Test", novelty, "https://watch.example.com/topics/1")
+        assert len(title) == NOTIFICATION_TITLE_CHAR_LIMIT
+        assert len(title) + len("\r\n") + len(body) <= 2000
+
     def test_oversized_body_is_capped_and_keeps_the_score_footer(self) -> None:
         novelty = NoveltyResult(
             has_new_info=True,
