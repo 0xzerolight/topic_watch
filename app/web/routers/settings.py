@@ -27,7 +27,7 @@ from app.config import (
     strip_env_owned,
 )
 from app.crud import reset_all_heartbeat_state
-from app.notifications import NotificationDelivery, send_notification_per_url, split_target
+from app.notifications import NotificationDelivery, invalid_target_tag, send_notification_per_url, split_target
 from app.web.csrf import verify_csrf
 from app.web.dependencies import get_db_conn, get_settings
 from app.web.routers._validation import format_validation_errors, normalize_base_url
@@ -182,6 +182,17 @@ def restore_masked_targets(submitted: list[str], stored: list[str], *, field: st
             )
         restored.append(line)
     return restored
+
+
+def _check_target_tags(lines: list[str]) -> None:
+    """Raise ``ValueError`` for the first notification target whose tag is malformed."""
+    for line in lines:
+        tag = invalid_target_tag(line)
+        if tag is not None:
+            raise ValueError(
+                f"notification_urls: '{tag}' is not a valid tag. A tag is 1 to 32 lowercase letters, "
+                "digits, - and _, starting with a letter or a digit, as in phone=ntfy://your-topic."
+            )
 
 
 _STALE_CONFIG_ERROR = (
@@ -611,11 +622,13 @@ async def update_settings(
     # the user left untouched back to the URLs they stand for.
     current_notifications = disk_settings.notifications
     try:
+        submitted_urls = [u.strip() for u in notification_urls.splitlines() if u.strip()]
+        _check_target_tags(submitted_urls)
         parsed_notification_urls = restore_masked_targets(
-            [u.strip() for u in notification_urls.splitlines() if u.strip()],
-            current_notifications.urls,
-            field="notification_urls",
+            submitted_urls, current_notifications.urls, field="notification_urls"
         )
+        # Again, for a tag that a mask was hiding: it can only come from the file.
+        _check_target_tags(parsed_notification_urls)
         parsed_webhook_urls = restore_masked_targets(
             [u.strip() for u in webhook_urls.splitlines() if u.strip()],
             current_notifications.webhook_urls,

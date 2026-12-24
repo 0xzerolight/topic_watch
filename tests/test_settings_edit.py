@@ -1,5 +1,6 @@
 """Tests for settings editing (POST /settings and save_settings_to_yaml)."""
 
+import html
 import re
 import sqlite3
 from collections.abc import AsyncGenerator
@@ -853,6 +854,48 @@ class TestDeliveryUrlMasking:
         with patch("app.web.routers.settings.save_settings_to_yaml"):
             await client.post("/settings", data=valid_form_data(notification_urls=submitted))
         assert app.state.settings.notifications.urls == [saved]
+
+    @pytest.mark.parametrize(
+        ("line", "tag"),
+        [
+            ("Phone=ntfy://secret-topic", "Phone"),
+            ("my phone = ntfy://secret-topic", "my phone"),
+            ("=ntfy://secret-topic", ""),
+            ("Phone=ntfy://**** [1]", "Phone"),
+        ],
+    )
+    async def test_an_invalid_tag_is_refused_with_the_allowed_form(
+        self, client: httpx.AsyncClient, line: str, tag: str
+    ) -> None:
+        """Read as untagged, the whole line would be saved as a URL that can never deliver."""
+        self._with_targets()
+        with patch("app.web.routers.settings.save_settings_to_yaml") as save:
+            response = await client.post("/settings", data=valid_form_data(notification_urls=line))
+        assert response.status_code == 422
+        page = html.unescape(response.text)
+        assert f"notification_urls: '{tag}' is not a valid tag" in page
+        assert "lowercase letters, digits, - and _" in page
+        save.assert_not_called()
+        assert app.state.settings.notifications.urls == [self._SECRET_APPRISE, "discord://id/other-token"]
+
+    async def test_an_invalid_tag_from_the_config_file_is_refused_behind_its_mask(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        stored = f"Phone={self._SECRET_APPRISE}"
+        app.state.settings = _make_settings(notifications=NotificationSettings(urls=[stored]))
+        with patch("app.web.routers.settings.save_settings_to_yaml") as save:
+            response = await client.post("/settings", data=valid_form_data(notification_urls="**** [1]"))
+        assert response.status_code == 422
+        assert "'Phone' is not a valid tag" in html.unescape(response.text)
+        assert "s3cr3t-token" not in response.text
+        save.assert_not_called()
+
+    async def test_a_url_with_an_equals_sign_of_its_own_is_not_taken_for_a_tag(self, client: httpx.AsyncClient) -> None:
+        urls = ["ntfy://alerts?priority=high", "mailto://me:a=b@example.com", "phone=json://host/?+X-Token=abc"]
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            response = await client.post("/settings", data=valid_form_data(notification_urls="\n".join(urls)))
+        assert response.status_code == 303
+        assert app.state.settings.notifications.urls == urls
 
     async def test_deleting_a_masked_line_removes_that_target(self, client: httpx.AsyncClient) -> None:
         self._with_targets()

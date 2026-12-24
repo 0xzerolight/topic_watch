@@ -136,9 +136,10 @@ def evaluate_heartbeat(
     sources = [stage_error for _, stage_error, _ in recent if not is_internal_failure(stage_error)]
     source_streak = _leading(is_source_failure(stage_error) for stage_error in sources)
 
-    # Only checks that called the LLM say anything about the LLM. A quiet check is no
-    # recovery: articles that failed MAX_ANALYSIS_ATTEMPTS times are given up on, and
-    # the empty check that follows would otherwise announce that all is well.
+    # Only checks that called the LLM say anything about the LLM, one that ran out of
+    # time in that call included. A quiet check is no recovery: articles that failed
+    # MAX_ANALYSIS_ATTEMPTS times are given up on, and the empty check that follows
+    # would otherwise announce that all is well.
     analyses = [(stage_error or "", disposition) for _, stage_error, disposition in recent if disposition is not None]
     analysis_streak = _leading(disposition == NotifyDisposition.ANALYSIS_FAILED for _, disposition in analyses)
 

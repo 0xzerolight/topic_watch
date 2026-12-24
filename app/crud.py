@@ -7,7 +7,7 @@ for explicit dependency injection and testability.
 import logging
 import sqlite3
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 
 from app.log_redaction import redact_url
@@ -1088,7 +1088,7 @@ def create_check_result(conn: sqlite3.Connection, result: CheckResult) -> CheckR
     return result
 
 
-def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None) -> None:
+def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None, configured: Collection[str]) -> None:
     """Rewrite a check's delivery columns from its delivery intents. Does NOT commit.
 
     The intents are the truth; ``notification_sent`` / ``notification_error`` are a
@@ -1098,10 +1098,12 @@ def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None
     (they used to keep whatever the first Apprise attempt left behind).
 
     A resend adds newer rows beside the old ones, so only the newest intent per
-    target counts. ``None`` and a check without intents are no-ops. Heartbeat
-    messages carry the id of the check that triggered them but say nothing about
-    its findings, hence the ``kind`` filter. A digest is found through
-    ``digest_findings``.
+    target counts. A given-up target that is no longer in ``configured`` (every
+    delivery URL in the settings) stops counting once another one has the message: a
+    resend to the corrected URL has no newer row for the wrong one. ``None`` and a
+    check without intents are no-ops. Heartbeat messages carry the id of the check
+    that triggered them but say nothing about its findings, hence the ``kind``
+    filter. A digest is found through ``digest_findings``.
 
     The disposition moves from ``pending`` to ``sent`` when every target has
     delivered. ``pending_knowledge_stale`` keeps its value: it records what happened
@@ -1126,6 +1128,8 @@ def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None
     if not rows:
         return
     unsent = [row for row in rows if row["status"] != DeliveryStatus.SENT]
+    if len(unsent) < len(rows):
+        unsent = [row for row in unsent if row["status"] != DeliveryStatus.ABANDONED or row["url"] in configured]
     # Redacted: the column is shown in the UI, the API and the exports. A row with no
     # error yet is still waiting for its first attempt, which is not a failure.
     failures = [
@@ -1144,14 +1148,16 @@ def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None
     )
 
 
-def refresh_notification_delivery(conn: sqlite3.Connection, intent: PendingNotification) -> None:
+def refresh_notification_delivery(
+    conn: sqlite3.Connection, intent: PendingNotification, configured: Collection[str]
+) -> None:
     """``refresh_check_delivery`` for every check a notification intent reports. NO commit."""
     if intent.kind is not NotificationKind.DIGEST:
-        refresh_check_delivery(conn, intent.check_result_id)
+        refresh_check_delivery(conn, intent.check_result_id, configured)
         return
     rows = conn.execute("SELECT check_result_id FROM digest_findings WHERE notification_id = ?", (intent.id,))
     for row in rows.fetchall():
-        refresh_check_delivery(conn, row["check_result_id"])
+        refresh_check_delivery(conn, row["check_result_id"], configured)
 
 
 def mark_check_seen(conn: sqlite3.Connection, topic_id: int, check_id: int) -> None:
@@ -1452,10 +1458,17 @@ _NOTIFICATION_INTENT_INSERT = """INSERT INTO pending_notifications
      :created_at, :retry_count, :max_retries, :status, :kind, :next_attempt_at,
      :latch_value)"""
 
-# Only rows that are pending, still have attempts left, and are due. All three
+# How many sends with an unknown outcome one intent gets. Each of them may have
+# been delivered, so this is a bound on duplicate alerts, not on lost ones; it is
+# lower than ``PendingNotification.max_retries``, which counts sends that are known
+# to have failed and can be repeated without that risk.
+MAX_UNCONFIRMED_SENDS = 3
+
+# Only rows that are pending, still have attempts left, and are due. All of these
 # conditions are part of the atomic claim, not a preceding SELECT.
 _NOTIFICATION_DUE = (
-    "status = 'pending' AND retry_count < max_retries AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
+    "status = 'pending' AND retry_count < max_retries AND unconfirmed_sends < ? "
+    "AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
 )
 
 
@@ -1500,6 +1513,15 @@ def list_digest_queues(conn: sqlite3.Connection) -> list[tuple[Topic, str]]:
     return [(Topic.from_row(row), row["oldest_queued"]) for row in rows]
 
 
+def digest_created_since(conn: sqlite3.Connection, topic_id: int, since_iso: str) -> bool:
+    """Whether a digest was created for this topic at or after ``since_iso``."""
+    row = conn.execute(
+        "SELECT 1 FROM pending_notifications WHERE topic_id = ? AND kind = ? AND created_at >= ? LIMIT 1",
+        (topic_id, NotificationKind.DIGEST.value, since_iso),
+    ).fetchone()
+    return row is not None
+
+
 def list_digest_queue_findings(conn: sqlite3.Connection, topic_id: int) -> list[CheckResult]:
     """A topic's queued findings, oldest first."""
     rows = conn.execute(
@@ -1539,8 +1561,9 @@ def list_pending_notifications(
     """
     rows = conn.execute(
         "SELECT * FROM pending_notifications "
-        "WHERE status = 'pending' AND retry_count < max_retries "
-        "ORDER BY created_at ASC, id ASC"
+        "WHERE status = 'pending' AND retry_count < max_retries AND unconfirmed_sends < ? "
+        "ORDER BY created_at ASC, id ASC",
+        (MAX_UNCONFIRMED_SENDS,),
     ).fetchall()
     return [PendingNotification.from_row(row) for row in rows]
 
@@ -1558,7 +1581,7 @@ def list_due_notification_intents(
     """
     rows = conn.execute(
         f"SELECT * FROM pending_notifications WHERE {_NOTIFICATION_DUE} ORDER BY created_at ASC, id ASC LIMIT ?",
-        (now_iso, limit),
+        (MAX_UNCONFIRMED_SENDS, now_iso, limit),
     ).fetchall()
     return [PendingNotification.from_row(row) for row in rows]
 
@@ -1577,7 +1600,7 @@ def claim_notification_intent(
     cursor = conn.execute(
         "UPDATE pending_notifications SET status = 'sending', claimed_at = ?, claim_token = ? "
         f"WHERE id = ? AND {_NOTIFICATION_DUE}",
-        (now_iso, claim_token, intent_id, now_iso),
+        (now_iso, claim_token, intent_id, MAX_UNCONFIRMED_SENDS, now_iso),
     )
     return cursor.rowcount == 1
 
@@ -1747,13 +1770,6 @@ def _live_claim_exclusion(live_tokens: Sequence[str]) -> tuple[str, list[str]]:
     return f" AND (claim_token IS NULL OR claim_token NOT IN ({placeholders}))", list(live_tokens)
 
 
-# How many sends with an unknown outcome one intent gets. Each of them may have
-# been delivered, so this is a bound on duplicate alerts, not on lost ones; it is
-# lower than ``PendingNotification.max_retries``, which counts sends that are known
-# to have failed and can be repeated without that risk.
-MAX_UNCONFIRMED_SENDS = 3
-
-
 def release_stale_notification_claims(
     conn: sqlite3.Connection,
     cutoff: str,
@@ -1768,10 +1784,10 @@ def release_stale_notification_claims(
 
     The release counts the attempt, because nothing else does: a target that takes
     longer than the deadline but still delivers never gets an outcome applied, so
-    an uncounted re-arm repeated the same alert every ten minutes for good. The
-    first release also lowers ``max_retries`` so that ``MAX_UNCONFIRMED_SENDS`` is
-    the most this row can send without knowing the result, however many ordinary
-    failures came before; ``abandon_expired_notifications`` retires it at that cap.
+    an uncounted re-arm repeated the same alert every ten minutes for good. It has
+    its own count, because a send known to have failed can be repeated without the
+    risk of a duplicate and keeps its whole ``max_retries``.
+    ``abandon_expired_notifications`` retires the row at ``MAX_UNCONFIRMED_SENDS``.
 
     ``cutoff`` is wall clock because a claim from a process that no longer exists
     has to be recoverable, and no monotonic reading survives that process. A
@@ -1783,9 +1799,9 @@ def release_stale_notification_claims(
     exclusion, params = _live_claim_exclusion(live_tokens)
     cursor = conn.execute(
         "UPDATE pending_notifications SET status = 'pending', claimed_at = NULL, claim_token = NULL, "
-        "max_retries = MIN(max_retries, retry_count + ?), retry_count = retry_count + 1 "
+        "unconfirmed_sends = unconfirmed_sends + 1 "
         f"WHERE status = 'sending' AND claimed_at IS NOT NULL AND claimed_at <= ?{exclusion}",  # noqa: S608 - placeholders only
-        [MAX_UNCONFIRMED_SENDS, cutoff, *params],
+        [cutoff, *params],
     )
     return cursor.rowcount
 
@@ -1794,17 +1810,21 @@ def abandon_expired_notifications(conn: sqlite3.Connection) -> list[PendingNotif
     """Mark out-of-attempts intents 'abandoned', returning what was abandoned.
 
     Rows normally reach 'abandoned' at apply time; this sweeps the ones that
-    cannot — a row that was already at its retry ceiling before intents existed
-    would otherwise sit 'pending' forever, invisible to both the drain (the claim
+    cannot. A row that ran out of unconfirmed sends, or was already at its retry
+    ceiling before intents existed, would otherwise sit 'pending' forever, invisible to both the drain (the claim
     refuses it) and retention (which only prunes terminal rows). Returning the
     rows lets the caller log exactly what was dropped (OVH-040).
     """
     rows = conn.execute(
-        "SELECT * FROM pending_notifications WHERE status = 'pending' AND retry_count >= max_retries"
+        "SELECT * FROM pending_notifications "
+        "WHERE status = 'pending' AND (retry_count >= max_retries OR unconfirmed_sends >= ?)",
+        (MAX_UNCONFIRMED_SENDS,),
     ).fetchall()
     abandoned = [PendingNotification.from_row(row) for row in rows]
     conn.execute(
-        "UPDATE pending_notifications SET status = 'abandoned' WHERE status = 'pending' AND retry_count >= max_retries"
+        "UPDATE pending_notifications SET status = 'abandoned' "
+        "WHERE status = 'pending' AND (retry_count >= max_retries OR unconfirmed_sends >= ?)",
+        (MAX_UNCONFIRMED_SENDS,),
     )
     return abandoned
 
@@ -1860,7 +1880,10 @@ _WEBHOOK_INTENT_INSERT = """INSERT INTO pending_webhooks
      :retry_count, :max_retries, :status, :next_attempt_at, :last_error, :kind,
      :latch_value)"""
 
-_WEBHOOK_DUE = "status = 'pending' AND retry_count < max_retries AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
+_WEBHOOK_DUE = (
+    "status = 'pending' AND retry_count < max_retries AND unconfirmed_sends < ? "
+    "AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
+)
 
 
 def create_webhook_intents(conn: sqlite3.Connection, intents: list[PendingWebhook]) -> list[int]:
@@ -1896,8 +1919,9 @@ def list_pending_webhooks(conn: sqlite3.Connection) -> list[PendingWebhook]:
     """Every webhook intent still awaiting delivery, oldest first."""
     rows = conn.execute(
         "SELECT * FROM pending_webhooks "
-        "WHERE status = 'pending' AND retry_count < max_retries "
-        "ORDER BY created_at ASC, id ASC"
+        "WHERE status = 'pending' AND retry_count < max_retries AND unconfirmed_sends < ? "
+        "ORDER BY created_at ASC, id ASC",
+        (MAX_UNCONFIRMED_SENDS,),
     ).fetchall()
     return [PendingWebhook.from_row(row) for row in rows]
 
@@ -1910,7 +1934,7 @@ def list_due_webhook_intents(
     """Webhook intents eligible to be sent right now, oldest first."""
     rows = conn.execute(
         f"SELECT * FROM pending_webhooks WHERE {_WEBHOOK_DUE} ORDER BY created_at ASC, id ASC LIMIT ?",
-        (now_iso, limit),
+        (MAX_UNCONFIRMED_SENDS, now_iso, limit),
     ).fetchall()
     return [PendingWebhook.from_row(row) for row in rows]
 
@@ -1925,7 +1949,7 @@ def claim_webhook_intent(
     cursor = conn.execute(
         "UPDATE pending_webhooks SET status = 'sending', claimed_at = ?, claim_token = ? "
         f"WHERE id = ? AND {_WEBHOOK_DUE}",
-        (now_iso, claim_token, intent_id, now_iso),
+        (now_iso, claim_token, intent_id, MAX_UNCONFIRMED_SENDS, now_iso),
     )
     return cursor.rowcount == 1
 
@@ -1982,12 +2006,14 @@ def release_stale_webhook_claims(
 ) -> int:
     """Re-arm webhook intents claimed at or before ``cutoff`` (ISO string).
 
-    ``live_tokens`` excludes this process's in-flight sends from the wall-clock
-    staleness rule, exactly as in the notification twin (AUG-277).
+    Exactly as in the notification twin: the release counts an unconfirmed send, up
+    to ``MAX_UNCONFIRMED_SENDS``, and ``live_tokens`` excludes this process's
+    in-flight sends from the wall-clock staleness rule (AUG-277).
     """
     exclusion, params = _live_claim_exclusion(live_tokens)
     cursor = conn.execute(
-        "UPDATE pending_webhooks SET status = 'pending', claimed_at = NULL, claim_token = NULL "
+        "UPDATE pending_webhooks SET status = 'pending', claimed_at = NULL, claim_token = NULL, "
+        "unconfirmed_sends = unconfirmed_sends + 1 "
         f"WHERE status = 'sending' AND claimed_at IS NOT NULL AND claimed_at <= ?{exclusion}",  # noqa: S608 - placeholders only
         [cutoff, *params],
     )
@@ -2000,11 +2026,15 @@ def abandon_expired_webhooks(conn: sqlite3.Connection) -> list[PendingWebhook]:
     The URL is redacted by the caller before it reaches a log.
     """
     rows = conn.execute(
-        "SELECT * FROM pending_webhooks WHERE status = 'pending' AND retry_count >= max_retries"
+        "SELECT * FROM pending_webhooks "
+        "WHERE status = 'pending' AND (retry_count >= max_retries OR unconfirmed_sends >= ?)",
+        (MAX_UNCONFIRMED_SENDS,),
     ).fetchall()
     abandoned = [PendingWebhook.from_row(row) for row in rows]
     conn.execute(
-        "UPDATE pending_webhooks SET status = 'abandoned' WHERE status = 'pending' AND retry_count >= max_retries"
+        "UPDATE pending_webhooks SET status = 'abandoned' "
+        "WHERE status = 'pending' AND (retry_count >= max_retries OR unconfirmed_sends >= ?)",
+        (MAX_UNCONFIRMED_SENDS,),
     )
     return abandoned
 

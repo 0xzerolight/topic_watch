@@ -11,6 +11,8 @@ import pytest
 
 from app.config import LLMSettings, Settings
 from app.crud import (
+    MAX_UNCONFIRMED_SENDS,
+    abandon_expired_webhooks,
     apply_check_intent_outcome,
     apply_notification_outcome,
     apply_webhook_outcome,
@@ -25,11 +27,12 @@ from app.crud import (
     create_topic,
     get_new_topics,
     get_topic,
+    list_pending_webhooks,
     release_stale_check_intent_claims,
     release_stale_notification_claims,
     release_stale_webhook_claims,
 )
-from app.models import CheckIntent, CheckIntentStatus, PendingNotification, Topic, TopicStatus
+from app.models import DELIVERY_MAX_RETRIES, CheckIntent, CheckIntentStatus, PendingNotification, Topic, TopicStatus
 from app.web.state import CheckingState, _checking_state
 
 
@@ -299,6 +302,24 @@ def test_release_stale_webhook_claim_rearms_row(db_conn: sqlite3.Connection) -> 
     assert release_stale_webhook_claims(db_conn, "2020-06-01T00:00:00+00:00") == 1
     db_conn.commit()
     assert claim_webhook_intent(db_conn, webhook_id, "tok", "2025-01-01T00:00:00+00:00") is True
+
+
+def test_a_webhook_that_never_gets_an_outcome_is_abandoned(db_conn: sqlite3.Connection) -> None:
+    """A POST that keeps taking the process down with it is not repeated for ever."""
+    topic = _make_topic(db_conn)
+    webhook_id = create_pending_webhook(db_conn, topic.id, "https://a.com/hook", {"k": "v"})
+    claims = 0
+    while claim_webhook_intent(db_conn, webhook_id, "tok", "2020-01-01T00:00:00+00:00"):
+        claims += 1
+        assert abandon_expired_webhooks(db_conn) == []
+        release_stale_webhook_claims(db_conn, "2020-06-01T00:00:00+00:00")
+        assert claims <= MAX_UNCONFIRMED_SENDS
+
+    assert claims == MAX_UNCONFIRMED_SENDS
+    assert list_pending_webhooks(db_conn) == []
+    assert [item.id for item in abandon_expired_webhooks(db_conn)] == [webhook_id]
+    row = db_conn.execute("SELECT status, retry_count, max_retries FROM pending_webhooks").fetchone()
+    assert tuple(row) == ("abandoned", 0, DELIVERY_MAX_RETRIES)
 
 
 def test_a_live_senders_claim_survives_a_forward_clock_step(db_conn: sqlite3.Connection) -> None:
@@ -991,7 +1012,7 @@ def test_late_notification_apply_with_a_stale_token_is_a_noop(db_conn: sqlite3.C
 
     row = db_conn.execute("SELECT retry_count, claim_token FROM pending_notifications WHERE id = ?", (n.id,)).fetchone()
     assert row is not None
-    assert row["retry_count"] == 1  # the stale release's own count; neither late apply added to it
+    assert row["retry_count"] == 0
     assert row["claim_token"] == second_owner
 
 

@@ -91,6 +91,17 @@ def split_target(line: str) -> tuple[str | None, str]:
     return (match[1], match[2]) if match else (None, line)
 
 
+def invalid_target_tag(line: str) -> str | None:
+    """The tag in front of a ``notifications.urls`` line when it breaks the tag grammar.
+
+    ``split_target`` reads such a line as one long URL, which can never deliver.
+    """
+    tag, separator, _ = line.partition("=")
+    if not separator or ":" in tag or split_target(line)[0] is not None:
+        return None
+    return tag.strip()
+
+
 def route_targets(lines: list[str], rules: dict[str, int], importance: int | None) -> list[str]:
     """The bare URLs a finding of ``importance`` goes to, under a topic's ``notify_rules``.
 

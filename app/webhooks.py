@@ -1,8 +1,9 @@
 """Custom webhook delivery for Topic Watch.
 
 Sends structured JSON payloads to arbitrary HTTP endpoints when new information
-is found, or when a topic's sources or analysis stop or resume working, complementing
-the Apprise notifications. ``event`` in the payload tells the two apart.
+is found, when a topic's sources or analysis stop or resume working, or when the
+monthly LLM token limit is reached, complementing the Apprise notifications.
+``event`` in the payload tells them apart.
 
 Delivery is intent-based: a per-target row is committed inside the check's
 durable transaction before any POST is attempted, and the send is a separate
@@ -36,6 +37,7 @@ from app.database import short_conn
 from app.heartbeat import HeartbeatDecision
 from app.log_redaction import redact_url
 from app.models import NotificationKind, PendingWebhook, next_attempt_at, to_db_utc
+from app.notifications import route_targets
 from app.url_validation import ResolverSaturatedError, _classify_url, _Destination
 from app.web.state import live_claim, live_claim_tokens
 
@@ -299,8 +301,34 @@ def build_heartbeat_webhook_intents(
     ]
 
 
+def build_llm_budget_webhook_intents(message: str, settings: Settings, topic_id: int) -> list[PendingWebhook]:
+    """One unsaved delivery intent per webhook target for the monthly token limit. Pure.
+
+    ``topic_id`` only files the row, which has to belong to a topic. The payload names
+    none, because the limit is not about one.
+    """
+    payload = {
+        "event": NotificationKind.LLM_BUDGET.value,
+        "topic_id": None,
+        "check_result_id": None,
+        "topic": None,
+        "summary": message,
+        "timestamp": datetime.now(UTC).isoformat(),
+    }
+    return [
+        PendingWebhook(topic_id=topic_id, url=url, payload=payload, kind=NotificationKind.LLM_BUDGET)
+        for url in settings.notifications.webhook_urls
+    ]
+
+
+def configured_targets(settings: Settings) -> set[str]:
+    """Every URL a message can go to now: the bare notification URLs and the webhooks."""
+    return {*route_targets(settings.notifications.urls, {}, None), *settings.notifications.webhook_urls}
+
+
 async def _deliver_one_intent(
     intent: PendingWebhook,
+    settings: Settings,
     db_path: Path | None,
     conn: sqlite3.Connection | None = None,
 ) -> bool:
@@ -327,13 +355,14 @@ async def _deliver_one_intent(
     # cannot re-arm a live claim after a forward clock step and deliver the same
     # payload twice (AUG-277).
     with live_claim(claim_token):
-        return await _send_claimed_webhook_intent(intent, intent_id, claim_token, db_path, conn)
+        return await _send_claimed_webhook_intent(intent, intent_id, claim_token, settings, db_path, conn)
 
 
 async def _send_claimed_webhook_intent(
     intent: PendingWebhook,
     intent_id: int,
     claim_token: str,
+    settings: Settings,
     db_path: Path | None,
     conn: sqlite3.Connection | None,
 ) -> bool:
@@ -358,7 +387,7 @@ async def _send_claimed_webhook_intent(
                 terminal=not outcome.retryable,
             )
             if applied:
-                refresh_check_delivery(apply_conn, intent.check_result_id)
+                refresh_check_delivery(apply_conn, intent.check_result_id, configured_targets(settings))
             apply_conn.commit()
         if not applied:
             logger.warning("Late apply for webhook intent id=%d ignored: the claim is no longer ours", intent_id)
@@ -391,7 +420,7 @@ async def _send_claimed_webhook_intent(
                     error=type(exc).__name__,
                     next_attempt_at=None if sent else next_attempt_at(intent.retry_count),
                 ):
-                    refresh_check_delivery(apply_conn, intent.check_result_id)
+                    refresh_check_delivery(apply_conn, intent.check_result_id, configured_targets(settings))
                 apply_conn.commit()
         except Exception:
             # The database is what failed; leave the claim to the stale release
@@ -420,7 +449,7 @@ async def deliver_webhook_intents(
 
     async def _process(intent: PendingWebhook) -> bool:
         async with semaphore:
-            return await _deliver_one_intent(intent, db_path, conn)
+            return await _deliver_one_intent(intent, settings, db_path, conn)
 
     results = await asyncio.gather(*(_process(intent) for intent in intents), return_exceptions=True)
 
@@ -494,7 +523,7 @@ async def _drain_webhook_intents(
                 redact_url(item.url),
                 item.created_at.isoformat(),
             )
-            refresh_check_delivery(snapshot, item.check_result_id)
+            refresh_check_delivery(snapshot, item.check_result_id, configured_targets(settings))
         snapshot.commit()
         pending = list_due_webhook_intents(snapshot, to_db_utc(now), _RETRY_DRAIN_LIMIT)
 

@@ -930,22 +930,28 @@ class NotificationKind(StrEnum):
 class PendingNotification(SQLiteModel):
     """One durable per-target notification delivery intent.
 
-    Created inside the check's durable transaction, BEFORE any send begins
-    (TW-AUD-004): a crash between "we decided to notify" and "the message left"
-    used to be indistinguishable from "we never tried", so the alert was simply
-    lost. The intent survives that window and the next drain finishes it.
+    Created inside the transaction that decides on the message (a check's, a
+    heartbeat transition's, a digest's, the monthly token limit's: see ``kind``),
+    BEFORE any send begins (TW-AUD-004): a crash between "we decided to notify" and
+    "the message left" used to be indistinguishable from "we never tried", so the
+    alert was simply lost. The intent survives that window and the next drain
+    finishes it.
 
     Scoped to a single ``url`` (OVH-039) so retry re-hits exactly the target that
-    owes a delivery. ``url`` is NULL on legacy whole-batch rows, in which case the
-    drain falls back to every configured URL. ``claim_token`` is the immutable
+    owes a delivery. ``url`` is NULL on legacy whole-batch rows, which name no
+    target and are abandoned unsent. ``claim_token`` is the immutable
     owner stamped by the winning claim; every result apply is fenced by it, so a
     worker whose claim was released as stale cannot mutate the row its successor
     now owns (AUG-277). ``next_attempt_at`` is a canonical UTC due-time, so a
     backoff survives a restart instead of collapsing to "retry immediately".
+
+    ``retry_count`` counts sends known to have failed, up to ``max_retries``.
+    ``unconfirmed_sends`` counts those whose outcome was never learned, up to the
+    lower ``crud.MAX_UNCONFIRMED_SENDS``. Either limit abandons the row.
     """
 
     _required_dt_fields = ("created_at",)
-    _insert_exclude = frozenset({"claimed_at", "claim_token", "delivered_at"})
+    _insert_exclude = frozenset({"claimed_at", "claim_token", "delivered_at", "unconfirmed_sends"})
 
     id: int | None = None
     topic_id: int
@@ -957,13 +963,14 @@ class PendingNotification(SQLiteModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     retry_count: int = 0
     max_retries: int = DELIVERY_MAX_RETRIES
+    unconfirmed_sends: int = 0
     claimed_at: str | None = None
     status: DeliveryStatus = DeliveryStatus.PENDING
     kind: NotificationKind = NotificationKind.NOVELTY
     claim_token: str | None = None
     next_attempt_at: str | None = None
     latch_value: str | None = None
-    """The heartbeat latch this intent belongs to (A5); NULL for novelty alerts."""
+    """The heartbeat latch this intent belongs to (A5); NULL for every other kind."""
     delivered_at: str | None = None
 
 
@@ -1040,9 +1047,11 @@ class NotificationDelivery(BaseModel):
 
 
 class PendingWebhook(SQLiteModel):
-    """A webhook delivery that failed to send and should be retried.
+    """One durable per-target webhook delivery intent.
 
-    Mirrors ``PendingNotification`` for the webhook retry queue. The outbound
+    Mirrors ``PendingNotification``, limits included, for the webhook endpoints: it
+    is created before the first POST and kept as the ledger after the last. ``kind``
+    is never ``digest``, because a finding's webhook goes out at once. The outbound
     ``payload`` is stored as a JSON TEXT column.
 
     OVH-110: ``payload`` is coerced via the shared ``_safe_json`` path, which
@@ -1055,7 +1064,7 @@ class PendingWebhook(SQLiteModel):
 
     _required_dt_fields = ("created_at",)
     _json_fields = {"payload": {}}  # noqa: RUF012 - declarative
-    _insert_exclude = frozenset({"claimed_at", "claim_token", "delivered_at"})
+    _insert_exclude = frozenset({"claimed_at", "claim_token", "delivered_at", "unconfirmed_sends"})
 
     id: int | None = None
     topic_id: int
@@ -1065,6 +1074,7 @@ class PendingWebhook(SQLiteModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     retry_count: int = 0
     max_retries: int = DELIVERY_MAX_RETRIES
+    unconfirmed_sends: int = 0
     claimed_at: str | None = None
     status: DeliveryStatus = DeliveryStatus.PENDING
     claim_token: str | None = None
@@ -1072,5 +1082,5 @@ class PendingWebhook(SQLiteModel):
     last_error: str | None = None
     kind: NotificationKind = NotificationKind.NOVELTY
     latch_value: str | None = None
-    """The heartbeat latch this intent belongs to; NULL for findings."""
+    """The heartbeat latch this intent belongs to; NULL for every other kind."""
     delivered_at: str | None = None

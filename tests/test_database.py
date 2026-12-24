@@ -778,6 +778,34 @@ class TestMigrations:
         row = db_conn.execute("SELECT kind, latch_value FROM pending_webhooks").fetchone()
         assert tuple(row) == ("novelty", None)
 
+    def test_migration_040_starts_queued_deliveries_at_zero(self, db_conn: sqlite3.Connection) -> None:
+        from app.migrations import MIGRATIONS
+        from app.migrations.m040_unconfirmed_sends import up as m040_up
+
+        assert 40 in [version for version, _, _ in MIGRATIONS]
+        topic = create_topic(db_conn, Topic(name="Queued", description="d"))
+        db_conn.execute(
+            "INSERT INTO pending_notifications (topic_id, title, body, created_at) VALUES (?, 'T', 'B', '')",
+            (topic.id,),
+        )
+        db_conn.execute(
+            "INSERT INTO pending_webhooks (topic_id, url, payload, created_at) VALUES (?, 'https://h.example', '{}', '')",
+            (topic.id,),
+        )
+        db_conn.commit()
+        tables = ("pending_notifications", "pending_webhooks")
+        fresh = [db_conn.execute(f"PRAGMA table_info({table})").fetchall() for table in tables]
+        for table in tables:
+            db_conn.execute(f"ALTER TABLE {table} DROP COLUMN unconfirmed_sends")
+
+        m040_up(db_conn)
+        m040_up(db_conn)
+
+        for table, columns in zip(tables, fresh, strict=True):
+            upgraded = db_conn.execute(f"PRAGMA table_info({table})").fetchall()
+            assert [tuple(column) for column in upgraded] == [tuple(column) for column in columns]
+            assert db_conn.execute(f"SELECT unconfirmed_sends FROM {table}").fetchone()[0] == 0
+
     def test_migration_026_is_idempotent_and_backfills_generation(self, db_conn: sqlite3.Connection) -> None:
         """Re-running m026 keeps data, and every topic row carries a distinct generation."""
         from app.migrations.m026_wave_a_durability import up as m026_up
