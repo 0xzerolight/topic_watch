@@ -26,22 +26,19 @@ updates:
       # breaks the hash-locked requirements under `pip install --require-hashes`.
       # Bump pydantic instead and relock with pip-compile.
       - dependency-name: "pydantic-core"
-      # instructor (latest 1.15.4) caps jiter<0.15 and rich<15; litellm caps
-      # importlib-metadata<9.0. These uninstallable ranges made every weekly
-      # group PR internally inconsistent (#46/#50/#55). Range-scoped so
-      # in-range (< cap) patch/security bumps still flow — only the impossible
-      # versions are suppressed. Lift when instructor/litellm lift their caps.
+      # instructor (1.18.0) caps jiter<0.19, rich<16 and openai<4; litellm
+      # (1.115.0) caps openai<4 and importlib-metadata<9. Versions past a cap
+      # are uninstallable here and made every weekly group PR inconsistent
+      # (#46/#50/#55/#74). Range-scoped so in-range bumps still flow. Move each
+      # range when instructor or litellm moves its cap.
       - dependency-name: "jiter"
-        versions: [">=0.15.0"]
+        versions: [">=0.19.0"]
       - dependency-name: "rich"
-        versions: [">=15.0.0"]
+        versions: [">=16.0.0"]
       - dependency-name: "importlib-metadata"
         versions: [">=9.0.0"]
-      # instructor 1.15.4 also caps openai<3.0.0, so the openai 3.x line is
-      # uninstallable here and broke #74 the same way. Same range-scoped shape:
-      # 2.x bumps still flow. Lift with the caps above.
       - dependency-name: "openai"
-        versions: [">=3.0.0"]
+        versions: [">=4.0.0"]
       # apprise 2.0 is a breaking rewrite (notify() returns AppriseResult,
       # parallel delivery, per-service timeouts); its v1 branch still gets
       # security fixes. As a pip major it would also hold the weekly group back
