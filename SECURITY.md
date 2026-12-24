@@ -132,3 +132,11 @@ curl -X POST -H "X-Topic-Watch: 1" http://localhost:8000/api/v1/topics/1/check
 ```
 
 If you expose Topic Watch to a network, apply the same reverse proxy authentication to API endpoints as you do to the web UI.
+
+## Atom Feeds
+
+A topic's Atom feed is off by default. Enabling it on the topic page creates a secret link, `/atom/<token>.xml`, and anyone who has the link can read that topic's findings without logging in. It is read-only and covers that one topic. **Rotate** replaces the link and **Disable** removes it; either way the old link stops working at once.
+
+- **Behind an authenticating proxy**, a feed reader needs an exception from the login. Make it for `/atom/` only.
+- **Your proxy's access log** records the token. Topic Watch masks it in its own logs.
+- **Database backups** contain the tokens.
