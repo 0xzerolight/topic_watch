@@ -7,6 +7,7 @@ to FeedEntry models ready for dedup and storage.
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
 from calendar import timegm
@@ -27,6 +28,7 @@ from app.scraping.providers import NewsProvider, provider_identity
 from app.scraping.source import (
     DEADLINE_ERROR,
     PUBLISHER_SUFFIX_SEPARATOR,
+    USER_AGENT,
     Deadline,
     FeedFetchResult,
     FeedHealthOutcome,
@@ -47,7 +49,6 @@ from app.scraping.source import fetch_feeds_for_topic as fetch_feeds_for_topic
 from app.url_validation import PrivateRedirectError, ResolverSaturatedError, is_absolute_http_url, safe_get
 
 if TYPE_CHECKING:
-    from app.models import FeedHealth
     from app.scraping.routing import ProviderRouter
 
 logger = logging.getLogger(__name__)
@@ -57,15 +58,7 @@ _RETRY_BACKOFF_SECONDS = 2.0
 BING_HOST = "bing.com"
 """Bing News RSS and its apiclick redirects are served from this domain."""
 
-_USER_AGENT = "TopicWatch/1.0.0 (RSS reader)"
 _FEED_FETCH_TIMEOUT = 15.0
-
-
-def _validators(state: FeedHealth | None) -> tuple[str | None, str | None]:
-    """Return ``(etag, last_modified)`` for a feed-health row, or ``(None, None)``."""
-    if state is None:
-        return None, None
-    return state.etag, state.last_modified
 
 
 def _struct_time_to_datetime(val: object) -> datetime | None:
@@ -100,7 +93,9 @@ def _parse_updated_date(entry: dict) -> datetime | None:
     return _struct_time_to_datetime(dict.get(entry, "updated_parsed"))
 
 
-_GOOGLE_NEWS_HREF_RE = re.compile(r'<a[^>]+href=["\']([^"\']+)["\']', re.IGNORECASE)
+# ``[^<>]`` and not ``[^>]``: a scan that may run past the next ``<`` restarts at
+# every ``<a`` of an unclosed run, which is quadratic in a body the feed controls.
+_GOOGLE_NEWS_HREF_RE = re.compile(r'<a\b[^<>]+href=["\']([^"\']+)["\']', re.IGNORECASE)
 
 
 def _resolve_google_news_url(link: str, description: str) -> str:
@@ -311,16 +306,13 @@ def _parse_entry(raw_entry: dict, source_feed: str) -> FeedEntry | None:
     if not title or not url:
         return None
 
-    # Atom/Reddit feeds store content in 'content' field
-    summary = raw_entry.get("summary", "")
-    if not summary:
-        content_list = raw_entry.get("content", [])
-        if content_list and isinstance(content_list, list):
-            summary = content_list[0].get("value", "")
+    # Atom's <content> and RSS's <content:encoded> hold the article itself, beside
+    # or instead of a teaser in the summary.
+    raw_texts = [raw_entry.get("summary", ""), *(part.get("value", "") for part in raw_entry.get("content", []))]
 
     # Google News RSS uses redirect URLs — resolve to actual article URLs.
-    # Done on the RAW summary because the resolver regex-extracts <a href>.
-    url = _resolve_google_news_url(url, summary)
+    # Done on the RAW text because the resolver regex-extracts <a href>.
+    url = _resolve_google_news_url(url, next(filter(None, raw_texts), ""))
     # Bing News RSS uses apiclick.aspx redirects carrying the real URL in the
     # ``url`` query param — unwrap it (zero-network). Mutually exclusive with the
     # Google path by host, so the order is irrelevant.
@@ -328,8 +320,9 @@ def _parse_entry(raw_entry: dict, source_feed: str) -> FeedEntry | None:
 
     # OVH-112: strip HTML AFTER url resolution so the STORED summary (which becomes
     # raw_content when extraction fails) is plain text, not tag/href noise. The
-    # content hash is url|title only, so dedup is unaffected.
-    summary = _strip_html(summary)
+    # content hash is url|title only, so dedup is unaffected. Stripped before the
+    # lengths are compared, so markup does not pass for text; the summary wins a tie.
+    summary = max((_strip_html(text) for text in dict.fromkeys(raw_texts)), key=len)
 
     # Defense-in-depth (OVH-014): a non-http(s) scheme (javascript:, data:, ...)
     # must never reach the DB, where it would later render into an href. The
@@ -348,6 +341,27 @@ def _parse_entry(raw_entry: dict, source_feed: str) -> FeedEntry | None:
         summary=summary,
         source_feed=source_feed,
     )
+
+
+def _parse_body(response: httpx.Response, feed_url: str) -> tuple[feedparser.FeedParserDict, list[FeedEntry]]:
+    """Parse a feed document and its entries. CPU-bound, so it runs in a worker thread."""
+    # A stream, never the bytes themselves: feedparser first tries to open() a bytes
+    # argument as a path, so a body naming a local file was answered with that
+    # file's contents.
+    parsed = feedparser.parse(io.BytesIO(response.content), response_headers=_parser_headers(response))
+    entries = []
+    for raw in parsed.entries:
+        # OVH-024: isolate each entry so one malformed entry does not discard the
+        # whole feed. The handlers in fetch_feed_outcome stay for genuine
+        # fetch/parse-level failures only.
+        try:
+            entry = _parse_entry(raw, feed_url)
+        except Exception:
+            logger.warning("Skipping malformed feed entry in %s", redact_url(feed_url), exc_info=True)
+            continue
+        if entry:
+            entries.append(entry)
+    return parsed, entries
 
 
 def _classify_parsed_feed(feed_url: str, raw_count: int, entries: list[FeedEntry]) -> FetchStatus:
@@ -447,7 +461,7 @@ async def fetch_feed_outcome(
     each want a different one of those distinctions, and none of them can be
     recovered from ``len(entries)``.
 
-    ``etag`` / ``last_modified`` are the feed's stored conditional-GET validators;
+    ``etag`` / ``last_modified`` are the topic's stored conditional-GET validators;
     when present they are sent as ``If-None-Match`` / ``If-Modified-Since``.
 
     ``deadline`` bounds this feed's whole share of the attempt — the DNS check,
@@ -466,7 +480,7 @@ async def fetch_feed_outcome(
     owns_client = client is None
     if owns_client:
         client = httpx.AsyncClient(
-            headers={"User-Agent": _USER_AGENT},
+            headers={"User-Agent": USER_AGENT},
             timeout=timeout,
             follow_redirects=False,
         )
@@ -498,19 +512,7 @@ async def fetch_feed_outcome(
                     )
                     return FeedFetchResult(status=FetchStatus.NOT_MODIFIED)
                 response.raise_for_status()
-                parsed = feedparser.parse(response.content, response_headers=_parser_headers(response))
-                entries = []
-                for raw in parsed.entries:
-                    # OVH-024: isolate each entry so one malformed entry does not
-                    # discard the whole feed. The outer handlers below stay for
-                    # genuine fetch/parse-level failures only.
-                    try:
-                        entry = _parse_entry(raw, feed_url)
-                    except Exception:
-                        logger.warning("Skipping malformed feed entry in %s", redact_url(feed_url), exc_info=True)
-                        continue
-                    if entry:
-                        entries.append(entry)
+                parsed, entries = await asyncio.to_thread(_parse_body, response, feed_url)
                 # OVH-044: feedparser flags malformed/non-feed bodies as bozo. If
                 # bozo with zero recovered entries, treat it as a soft failure so it
                 # surfaces in feed_health and engages the provider cascade; if bozo
@@ -529,6 +531,13 @@ async def fetch_feed_outcome(
                         redact_url(feed_url),
                         bozo_exc,
                     )
+                # feedparser sets ``version`` only for a document it recognised, so
+                # an empty body or some other XML is a broken source; a real feed
+                # with nothing in it keeps its version and stays healthy-empty.
+                if not parsed.entries and not getattr(parsed, "version", ""):
+                    logger.warning("Not an RSS/Atom feed: %s", redact_url(feed_url))
+                    _report(health_callback, feed_url, FetchStatus.FAILED, "Not an RSS/Atom feed")
+                    return FeedFetchResult(status=FetchStatus.FAILED)
                 status = _classify_parsed_feed(feed_url, len(parsed.entries), entries)
                 if status.is_source_failure:
                     _report(
@@ -629,23 +638,9 @@ _STATUS_REASON = {
 }
 
 
-def _conditional_validators(
-    request: SourceRequest, feed_url: str, state: FeedHealth | None
-) -> tuple[str | None, str | None]:
-    """The validators to send for this feed — or none, when a 304 would strand us.
-
-    ``feed_health`` is keyed by feed URL while articles are owned per topic, so a
-    feed another topic already polls hands this one validators for a
-    representation it has never received. The server then answers 304, this topic
-    stores nothing, and it stays empty until the feed changes (TW-AUD-020).
-    Sending no validator when the topic holds nothing from the feed makes the
-    conditional request replay-safe: the full body is fetched once, and every
-    later check is conditional again as normal.
-    """
-    if request.topic_holds_feed_articles is not None and not request.topic_holds_feed_articles(feed_url):
-        logger.debug("Skipping conditional validators for %s: topic holds no articles from it", redact_url(feed_url))
-        return None, None
-    return _validators(state)
+def _conditional_validators(request: SourceRequest, feed_url: str) -> tuple[str | None, str | None]:
+    """The ``(etag, last_modified)`` to send for this feed, or Nones."""
+    return request.validator_loader(feed_url) if request.validator_loader else (None, None)
 
 
 async def _fetch_one_provider(
@@ -669,8 +664,7 @@ async def _fetch_one_provider(
     # Capture the health epoch before the fetch await so a success that races
     # with a concurrent failure is recognised as stale (OVH-127).
     epoch = router.health_epoch(provider.name)
-    state = request.feed_state_loader(feed_url) if request.feed_state_loader else None
-    etag, last_modified = _conditional_validators(request, feed_url, state)
+    etag, last_modified = _conditional_validators(request, feed_url)
     result = await fetch_feed_outcome(
         feed_url,
         client,
@@ -707,7 +701,7 @@ async def _fetch_auto(topic: Topic, request: SourceRequest) -> FeedResponse:
         return FeedResponse(feeds_total=1, feeds_failed=1)
 
     async with httpx.AsyncClient(
-        headers={"User-Agent": _USER_AGENT},
+        headers={"User-Agent": USER_AGENT},
         timeout=request.timeout,
         follow_redirects=False,
     ) as client:
@@ -791,9 +785,8 @@ async def _fetch_manual(topic: Topic, request: SourceRequest) -> FeedResponse:
     if not topic.feed_urls:
         return FeedResponse()
 
-    # Decide skips and load validators from ONE health lookup per URL. A URL listed
-    # twice is one feed: fetching it per occurrence duplicated the request, the
-    # health write and every per-feed counter (AUG-188).
+    # A URL listed twice is one feed: fetching it per occurrence duplicated the
+    # request, the health write and every per-feed counter (AUG-188).
     now = datetime.now(UTC)
     attempted: list[tuple[str, str | None, str | None]] = []  # (url, etag, last_modified)
     feeds_skipped = 0
@@ -804,7 +797,7 @@ async def _fetch_manual(topic: Topic, request: SourceRequest) -> FeedResponse:
             feeds_skipped += 1
             logger.debug("Skipping backed-off feed %s (next retry %s)", redact_url(url), until.isoformat())
             continue
-        etag, last_modified = _conditional_validators(request, url, state)
+        etag, last_modified = _conditional_validators(request, url)
         attempted.append((url, etag, last_modified))
 
     # Build the client only when something is actually attempted (the all-skipped
@@ -813,7 +806,7 @@ async def _fetch_manual(topic: Topic, request: SourceRequest) -> FeedResponse:
         return FeedResponse(feeds_total=0, feeds_failed=0, feeds_skipped=feeds_skipped)
 
     async with httpx.AsyncClient(
-        headers={"User-Agent": _USER_AGENT},
+        headers={"User-Agent": USER_AGENT},
         timeout=timeout,
         follow_redirects=False,
     ) as client:

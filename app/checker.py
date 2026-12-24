@@ -80,7 +80,7 @@ from app.models import (
     to_db_utc,
 )
 from app.notifications import format_notification, redact_url, send_single_notification
-from app.scraping import FetchResult, all_sources_failed, fetch_new_articles_for_topic
+from app.scraping import FetchResult, all_sources_failed, fetch_new_articles_for_topic, published_cutoff
 from app.web.state import _checking_state, live_claim, live_claim_tokens
 from app.webhooks import build_webhook_intents, deliver_webhook_intents, retry_pending_webhooks
 
@@ -515,6 +515,11 @@ async def _check_topic_inner(
             feed_backoff_base_minutes=settings.feed_backoff_base_minutes,
             feed_backoff_cap_hours=settings.feed_backoff_cap_hours,
             exa_settings=settings.exa,
+            published_after=published_cutoff(
+                topic,
+                retention_days=settings.article_retention_days,
+                default_interval_minutes=settings.check_interval_minutes,
+            ),
         )
     except Exception as exc:
         # An exception escaping the fetch is an internal failure, not a source

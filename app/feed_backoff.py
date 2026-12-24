@@ -2,8 +2,8 @@
 
 Pure function over a ``FeedHealth`` row. Derives a skip window from
 ``consecutive_failures`` + ``last_error_at`` with NO stored state: one success
-resets ``consecutive_failures`` (see ``upsert_feed_health_success``) which
-immediately clears the backoff. The delay is capped so every feed is always
+resets ``consecutive_failures`` (see ``upsert_feed_health_success``), as does the
+Feed Health page's "Retry now", which immediately clears the backoff. The delay is capped so every feed is always
 retried eventually — feeds are never permanently disabled.
 
 AUTO-mode provider backoff is owned by ``ProviderRouter`` (3 fails -> 30 min

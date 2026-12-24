@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -12,9 +13,10 @@ import pytest
 import trafilatura
 
 from app.analysis.prompts import _STUB_CONTENT_MIN_CHARS, _content_quality_tag
+from app.config import LLMSettings, Settings
 from app.crud import create_article, create_topic, list_articles_for_topic, upsert_feed_health_failure
-from app.models import Article, FeedHealth, FeedMode, Topic
-from app.scraping import fetch_new_articles_for_topic
+from app.models import Article, FeedHealth, FeedMode, Topic, TopicStatus
+from app.scraping import fetch_new_articles_for_topic, published_cutoff
 from app.scraping.content import _truncate, extract_article_content
 from app.scraping.providers import GoogleNewsProvider
 from app.scraping.rss import (
@@ -26,6 +28,7 @@ from app.scraping.rss import (
     _resolve_google_news_url,
     compute_article_hash,
     fetch_feed,
+    fetch_feed_outcome,
     fetch_feeds_for_topic,
 )
 from app.scraping.source import (
@@ -2265,7 +2268,7 @@ class TestFetchNewArticlesForTopic:
             max_attempts,
             health_callback,
             feed_state_loader=None,
-            topic_holds_feed_articles=None,
+            validator_loader=None,
             backoff_base_minutes=15,
             backoff_cap_hours=24,
             exa_settings=None,
@@ -3284,18 +3287,6 @@ class TestFeedStateHelpers:
             )
         ]
 
-    def test_apply_feed_health_persists_validators(self, db_conn: sqlite3.Connection) -> None:
-        from app.crud import get_feed_health
-        from app.scraping import FeedHealthOutcome, apply_feed_health
-
-        apply_feed_health(
-            db_conn,
-            [FeedHealthOutcome("https://ex.com/feed", FetchStatus.OK, None, 'W/"v1"', "LM1")],
-        )
-        db_conn.commit()
-        h = get_feed_health(db_conn, "https://ex.com/feed")
-        assert h is not None and h.etag == 'W/"v1"' and h.last_modified == "LM1"
-
     def test_apply_feed_health_records_failures(self, db_conn: sqlite3.Connection) -> None:
         from app.crud import get_feed_health
         from app.scraping import FeedHealthOutcome, apply_feed_health
@@ -3430,10 +3421,10 @@ class TestManualBackoffAndValidators:
             )
 
         def loader(url):
-            return FeedHealth(feed_url=url, etag='W/"auto"', last_modified="LM")
+            return 'W/"auto"', "LM"
 
         with patch("app.scraping.rss.fetch_feed_outcome", side_effect=fake_fetch):
-            await fetch_feeds_for_topic(topic, feed_state_loader=loader)
+            await fetch_feeds_for_topic(topic, validator_loader=loader)
 
         assert seen and seen[0] == ('W/"auto"', "LM")  # AUTO threaded the stored validators
 
@@ -3456,11 +3447,11 @@ class TestManualBackoffAndValidators:
             )
 
         def loader(url):
-            return FeedHealth(feed_url=url, etag=f"etag::{url[:20]}", last_modified="LM")
+            return f"etag::{url[:20]}", "LM"
 
         with patch("app.scraping.rss.fetch_feed_outcome", side_effect=fake_fetch):
             # Fresh router so global provider-health state is not mutated.
-            await fetch_feeds_for_topic(topic, router=ProviderRouter(), feed_state_loader=loader)
+            await fetch_feeds_for_topic(topic, router=ProviderRouter(), validator_loader=loader)
 
         assert len(calls) == 2  # primary + cascade fallback
         fb_url, fb_etag = calls[1]
@@ -3513,3 +3504,359 @@ class TestOrchestratorBackoff:
 
         assert result.feeds_skipped == 1
         assert len(result.articles) == 1
+
+
+class TestHostileFeedBodies:
+    """What a feed's own bytes may do to the process that parses them."""
+
+    def test_google_href_scan_stays_linear(self) -> None:
+        """S1: an unclosed run of ``<a`` made the href scan quadratic on the event loop."""
+        hostile = "<a " * 5000
+        started = time.thread_time()  # CPU time, so a loaded machine cannot fail this
+        assert _resolve_google_news_url("https://news.google.com/rss/articles/x", hostile) == (
+            "https://news.google.com/rss/articles/x"
+        )
+        assert time.thread_time() - started < 0.2
+
+    async def test_a_body_naming_a_local_file_never_opens_it(self, tmp_path: Path) -> None:
+        """F-B1: feedparser opens a bytes argument as a path before reading it as a document."""
+        secret = tmp_path / "local.xml"
+        secret.write_text(_SAMPLE_RSS)
+
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=str(secret).encode()))
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await fetch_feed_outcome("https://evil.example/feed", client)
+
+        assert result.entries == []
+        assert result.status is FetchStatus.FAILED
+
+
+class TestNotAFeed:
+    """F-B5: a 200 that is not a feed is a broken source, not a quiet one."""
+
+    @pytest.mark.parametrize(
+        "body",
+        ["", '<?xml version="1.0"?><urlset><url><loc>https://example.com/</loc></url></urlset>'],
+        ids=["empty-body", "xml-that-is-not-a-feed"],
+    )
+    async def test_a_200_that_is_not_a_feed_fails(self, body: str) -> None:
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, content=body.encode(), headers={"Content-Type": "application/xml"})
+        )
+        calls: list[FeedHealthOutcome] = []
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await fetch_feed_outcome("https://example.com/feed", client, health_callback=calls.append)
+
+        assert result.status is FetchStatus.FAILED
+        assert calls[0].error_msg == "Not an RSS/Atom feed"
+
+    async def test_a_real_feed_with_no_items_stays_quiet(self) -> None:
+        async with httpx.AsyncClient(transport=_mock_transport({"example.com/feed": (200, _EMPTY_RSS)})) as client:
+            result = await fetch_feed_outcome("https://example.com/feed", client)
+
+        assert result.status is FetchStatus.EMPTY
+
+
+class TestDeclaredCharset:
+    """F-B4: a page may name its encoding only in its own ``<meta>`` tag."""
+
+    _TEXT = "Новое исследование показало рост числа пользователей. " * 8
+
+    async def _extract(self, meta: str, body: bytes, content_type: str = "text/html") -> str:
+        page = b"<html><head>" + meta.encode() + b"</head><body><article><p>" + body + b"</p></article></body></html>"
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, content=page, headers={"Content-Type": content_type})
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await extract_article_content("https://example.com/a", client=client)
+
+    @pytest.mark.parametrize(
+        "meta",
+        [
+            '<meta charset="windows-1251">',
+            "<META content='text/html; charset=windows-1251' http-equiv=Content-Type>",
+        ],
+    )
+    async def test_the_meta_charset_decodes_the_page(self, meta: str) -> None:
+        assert "Новое исследование" in await self._extract(meta, self._TEXT.encode("windows-1251"))
+
+    async def test_a_header_charset_outranks_the_meta_tag(self) -> None:
+        content = await self._extract(
+            '<meta charset="windows-1251">', self._TEXT.encode(), content_type="text/html; charset=utf-8"
+        )
+        assert "Новое исследование" in content
+
+    @pytest.mark.parametrize("label", ["no-such-codec", "zlib", "utf-16"])
+    async def test_an_unusable_label_leaves_the_default(self, label: str) -> None:
+        """A label read as ASCII cannot be UTF-16, and zlib is a codec but not a text encoding."""
+        assert "Новое исследование" in await self._extract(f'<meta charset="{label}">', self._TEXT.encode())
+
+
+class TestPublishedCutoff:
+    """P-B6/F-B3/D-B5: the back catalogue of a feed is not news to a check."""
+
+    _NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+
+    def _topic(self, conn: sqlite3.Connection) -> Topic:
+        topic = create_topic(conn, Topic(name="Cutoff", description="d"))
+        conn.commit()
+        return topic
+
+    async def _titles(self, topic: Topic, db_path: Path, entries: list[FeedEntry], **kwargs) -> list[str]:
+        with (
+            patch("app.scraping.fetch_feeds_for_topic", return_value=FeedResponse(entries=entries)),
+            patch("app.scraping.extract_article_content", AsyncMock(return_value="Content")),
+        ):
+            result = await fetch_new_articles_for_topic(topic, db_path=db_path, **kwargs)
+        return sorted(a.title for a in result.articles)
+
+    async def test_a_check_skips_what_was_published_before_the_cutoff(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        cutoff = datetime.now(UTC) - timedelta(days=2)
+        old, recent = cutoff - timedelta(days=1), cutoff + timedelta(days=1)
+
+        def entry(title: str, published: datetime | None, updated: datetime | None = None) -> FeedEntry:
+            url = f"https://e.example/{title}"
+            return FeedEntry(title=title, url=url, source_feed="feed", published=published, updated=updated)
+
+        entries = [
+            entry("old", old),
+            entry("old-but-revised", old, updated=recent),
+            entry("recent", recent),
+            entry("undated", None),
+        ]
+        topic = self._topic(db_conn)
+
+        assert await self._titles(topic, db_path, entries, published_after=cutoff) == [
+            "old-but-revised",
+            "recent",
+            "undated",
+        ]
+        # Initialization passes no cutoff: the back catalogue is what it is built from.
+        assert await self._titles(topic, db_path, entries) == ["old"]
+
+    def test_cutoff_starts_shortly_before_the_topic_existed(self) -> None:
+        topic = Topic(name="T", description="d", created_at=self._NOW - timedelta(days=5))
+        cutoff = published_cutoff(topic, retention_days=90, default_interval_minutes=360, now=self._NOW)
+        assert cutoff == self._NOW - timedelta(days=7)
+
+    def test_cutoff_follows_retention_once_dedup_rows_are_pruned(self) -> None:
+        topic = Topic(name="T", description="d", created_at=self._NOW - timedelta(days=400))
+        cutoff = published_cutoff(topic, retention_days=90, default_interval_minutes=360, now=self._NOW)
+        assert cutoff == self._NOW - timedelta(days=90)
+
+    def test_cutoff_never_falls_inside_the_check_interval(self) -> None:
+        """A monthly topic with one day of retention must still see the whole month."""
+        month = 30 * 24 * 60
+        topic = Topic(
+            name="T", description="d", created_at=self._NOW - timedelta(days=400), check_interval_minutes=month
+        )
+        cutoff = published_cutoff(topic, retention_days=1, default_interval_minutes=360, now=self._NOW)
+        assert cutoff == self._NOW - timedelta(days=32)
+
+    async def test_checks_pass_the_cutoff_and_initialization_does_not(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        from app.checker import check_topic, initialize_new_topic
+        from app.scraping import FetchResult
+
+        settings = Settings(llm=LLMSettings(model="openai/gpt-4o-mini", api_key="k"), article_retention_days=30)
+        ready = create_topic(
+            db_conn,
+            Topic(
+                name="Ready",
+                description="d",
+                status=TopicStatus.READY,
+                created_at=datetime.now(UTC) - timedelta(days=400),
+            ),
+        )
+        new = create_topic(db_conn, Topic(name="New", description="d", status=TopicStatus.NEW))
+        db_conn.commit()
+
+        fetch = AsyncMock(return_value=FetchResult(articles=[], total_feed_entries=0, feeds_total=1))
+        with patch("app.checker.fetch_new_articles_for_topic", fetch):
+            await check_topic(ready, settings, db_path=db_path)
+            await initialize_new_topic(new, settings, db_path=db_path)
+
+        check_call, init_call = fetch.call_args_list
+        expected = datetime.now(UTC) - timedelta(days=30)
+        assert abs(check_call.kwargs["published_after"] - expected) < timedelta(minutes=1)
+        assert init_call.kwargs.get("published_after") is None
+
+
+class TestArticleUrlsAreRedactedInLogs:
+    """S5: an article link may carry a signed token; no log line may repeat it."""
+
+    _URL = "https://user:s3cr3tpass@example.com/a?token=QUERYSECRET"
+
+    @staticmethod
+    def _assert_clean(caplog: pytest.LogCaptureFixture, *expected: str) -> None:
+        # caplog.text is the formatted output, so it includes any traceback.
+        assert "s3cr3tpass" not in caplog.text
+        assert "QUERYSECRET" not in caplog.text
+        for fragment in expected:
+            assert fragment in caplog.text
+
+    @pytest.mark.parametrize(
+        ("response", "expected"),
+        [
+            (httpx.Response(403), "HTTP 403"),
+            (httpx.RemoteProtocolError(f"bad reply from {_URL}"), "RemoteProtocolError"),
+        ],
+        ids=["http-error", "transport-error"],
+    )
+    async def test_failed_fetch(
+        self, caplog: pytest.LogCaptureFixture, response: httpx.Response | Exception, expected: str
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        with caplog.at_level("DEBUG", logger="app.scraping"):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                await extract_article_content(self._URL, client=client)
+
+        self._assert_clean(caplog, "https://example.com", expected)
+
+    async def test_nothing_extracted(self, caplog: pytest.LogCaptureFixture) -> None:
+        transport = _mock_transport({"example.com": (200, "<html><body></body></html>")})
+        with caplog.at_level("DEBUG", logger="app.scraping"):
+            async with httpx.AsyncClient(transport=transport) as client:
+                await extract_article_content(self._URL, client=client)
+
+        self._assert_clean(caplog, "extracted nothing")
+
+    async def test_pipeline_lines(
+        self, db_conn: sqlite3.Connection, db_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Extraction failure, the unchanged-story skip and the insert race each name the article."""
+        topic = create_topic(db_conn, Topic(name="Redacted", description="d"))
+        db_conn.commit()
+        assert topic.id is not None
+        entry = FeedEntry(title="A", url=self._URL, summary="s", source_feed="feed")
+
+        async def run(entry: FeedEntry, extraction: AsyncMock) -> None:
+            with (
+                patch("app.scraping.fetch_feeds_for_topic", return_value=FeedResponse(entries=[entry])),
+                patch("app.scraping.extract_article_content", extraction),
+            ):
+                await fetch_new_articles_for_topic(topic, db_path=db_path)
+
+        with caplog.at_level("DEBUG", logger="app.scraping"):
+            await run(entry, AsyncMock(side_effect=RuntimeError(f"cannot parse {self._URL}")))
+            revised = entry.model_copy(update={"updated": datetime.now(UTC)})
+            await run(revised, AsyncMock(return_value="s"))
+            with patch("app.scraping.create_article", side_effect=sqlite3.IntegrityError):
+                other = entry.model_copy(update={"title": "B"})
+                await run(other, AsyncMock(return_value="body"))
+
+        self._assert_clean(
+            caplog, "Content extraction failed", "Story unchanged since it was stored", "Dropped duplicate article"
+        )
+
+
+class TestFeedFullText:
+    """F-I2: when the feed carries more of the article than the page gives up, use it."""
+
+    _FULL = "The feed itself carries the whole article text. " * 6
+
+    def test_the_longer_of_summary_and_content_is_kept(self) -> None:
+        raw = {
+            "title": "Post",
+            "link": "https://example.com/post",
+            "summary": "A teaser",
+            "content": [{"value": "plain"}, {"value": f"<p>{self._FULL}</p>"}],
+        }
+        entry = _parse_entry(raw, "feed")
+        assert entry is not None and entry.summary == self._FULL.strip()
+
+    def test_markup_does_not_count_as_length(self) -> None:
+        raw = {
+            "title": "Post",
+            "link": "https://example.com/post",
+            "summary": "A teaser with some words",
+            "content": [{"value": '<img src="https://example.com/a-very-long-image-name.png" alt="">Short'}],
+        }
+        entry = _parse_entry(raw, "feed")
+        assert entry is not None and entry.summary == "A teaser with some words"
+
+    async def test_the_feed_text_wins_over_a_shorter_extraction(self) -> None:
+        transport = _mock_transport({"example.com": (200, "<html><body><p>Subscribe to read.</p></body></html>")})
+        async with httpx.AsyncClient(transport=transport) as client:
+            with patch("app.scraping.content.trafilatura.extract", return_value="Subscribe to read."):
+                full = await extract_article_content("https://example.com/a", self._FULL, client=client)
+                teaser = await extract_article_content("https://example.com/a", "Teaser", client=client)
+
+        assert full == self._FULL
+        assert teaser == "Subscribe to read."
+
+    async def test_a_crashed_extraction_stores_a_capped_body(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        topic = create_topic(db_conn, Topic(name="Capped", description="d"))
+        db_conn.commit()
+        entry = FeedEntry(title="A", url="https://example.com/a", summary="word " * 20_000, source_feed="feed")
+        with (
+            patch("app.scraping.fetch_feeds_for_topic", return_value=FeedResponse(entries=[entry])),
+            patch("app.scraping.extract_article_content", AsyncMock(side_effect=RuntimeError("boom"))),
+        ):
+            result = await fetch_new_articles_for_topic(topic, db_path=db_path)
+
+        assert len(result.articles[0].raw_content or "") <= 5003
+
+
+class TestSourceHttpClients:
+    """F-I3/F-I4: one honest User-Agent, and no parsing on the event loop."""
+
+    async def test_feed_and_article_requests_identify_the_app(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        from app import __version__
+
+        agents: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            agents[request.url.path] = request.headers["user-agent"]
+            body = _SAMPLE_RSS if request.url.path == "/feed" else _SAMPLE_HTML
+            return httpx.Response(200, text=body)
+
+        original_init = httpx.AsyncClient.__init__
+
+        def patched_init(self_client, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            original_init(self_client, **kwargs)
+
+        topic = create_topic(
+            db_conn,
+            Topic(name="UA", description="d", feed_mode=FeedMode.MANUAL, feed_urls=["https://example.com/feed"]),
+        )
+        db_conn.commit()
+        with patch.object(httpx.AsyncClient, "__init__", patched_init):
+            await fetch_new_articles_for_topic(topic, db_path=db_path)
+            await extract_article_content("https://example.com/standalone")
+
+        assert set(agents) == {"/feed", "/article-1", "/article-2", "/standalone"}
+        assert set(agents.values()) == {f"TopicWatch/{__version__}"}
+
+    async def test_parsing_leaves_the_event_loop_free(self) -> None:
+        import threading
+
+        on_the_loop: list[str] = []
+        real_parse, real_extract = feedparser.parse, trafilatura.extract
+
+        def record(name: str, real):
+            def wrapper(*args, **kwargs):
+                if threading.current_thread() is threading.main_thread():
+                    on_the_loop.append(name)
+                return real(*args, **kwargs)
+
+            return wrapper
+
+        transport = _mock_transport({"/feed": (200, _SAMPLE_RSS), "/a": (200, _SAMPLE_HTML)})
+        with (
+            patch("app.scraping.rss.feedparser.parse", record("feed", real_parse)),
+            patch("app.scraping.content.trafilatura.extract", record("article", real_extract)),
+        ):
+            async with httpx.AsyncClient(transport=transport) as client:
+                assert len(await fetch_feed("https://example.com/feed", client)) == 2
+                assert await extract_article_content("https://example.com/a", client=client)
+
+        assert on_the_loop == []

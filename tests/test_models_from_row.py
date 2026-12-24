@@ -696,8 +696,6 @@ class TestTimestampsHydrateAsAwareUtc:
                 "consecutive_failures": 4,
                 "total_fetches": 10,
                 "total_failures": 4,
-                "etag": None,
-                "last_modified": None,
             }
         )
         until = feed_backoff_until(health)

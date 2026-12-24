@@ -147,7 +147,7 @@ async def test_initialize_then_check_pipeline(db_conn: sqlite3.Connection, db_pa
             title="Article One",
             link=_ARTICLE_1,
             summary="Summary of article one.",
-            published=datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC),
+            published=datetime.now(UTC) - timedelta(hours=2),
         ),
     ]
 
@@ -179,7 +179,7 @@ async def test_initialize_then_check_pipeline(db_conn: sqlite3.Connection, db_pa
             title="Article Two",
             link=_ARTICLE_2,
             summary="Summary of article two: a brand-new development.",
-            published=datetime(2025, 1, 2, 12, 0, 0, tzinfo=UTC),
+            published=datetime.now(UTC) - timedelta(hours=1),
         ),
     ]
     novelty = NoveltyResult(
@@ -287,7 +287,7 @@ async def test_check_topic_queues_webhook_through_held_conn_on_500(db_conn: sqli
             title="Article One",
             link=_ARTICLE_1,
             summary="Summary of article one.",
-            published=datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC),
+            published=datetime.now(UTC) - timedelta(hours=2),
         ),
     ]
     with (
@@ -303,7 +303,7 @@ async def test_check_topic_queues_webhook_through_held_conn_on_500(db_conn: sqli
             title="Article Two",
             link=_ARTICLE_2,
             summary="Summary of article two: a brand-new development.",
-            published=datetime(2025, 1, 2, 12, 0, 0, tzinfo=UTC),
+            published=datetime.now(UTC) - timedelta(hours=1),
         ),
     ]
     novelty = NoveltyResult(
@@ -354,7 +354,7 @@ async def _init_ready_topic(db_conn: sqlite3.Connection, settings: Settings) -> 
             title="Article One",
             link=_ARTICLE_1,
             summary="Summary of article one.",
-            published=datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC),
+            published=datetime.now(UTC) - timedelta(hours=2),
         ),
     ]
     with (
@@ -388,7 +388,7 @@ async def test_below_threshold_suppresses_notification_end_to_end(db_conn: sqlit
             title="Article Two",
             link=_ARTICLE_2,
             summary="Summary of article two: a marginal development.",
-            published=datetime(2025, 1, 2, 12, 0, 0, tzinfo=UTC),
+            published=datetime.now(UTC) - timedelta(hours=1),
         ),
     ]
     # New info, but confidence (0.5) is below the 0.9 threshold => suppressed.
@@ -449,7 +449,7 @@ async def test_delivery_failure_queues_pending_notification_end_to_end(
             title="Article Two",
             link=_ARTICLE_2,
             summary="Summary of article two: a brand-new development.",
-            published=datetime(2025, 1, 2, 12, 0, 0, tzinfo=UTC),
+            published=datetime.now(UTC) - timedelta(hours=1),
         ),
     ]
     novelty = NoveltyResult(
@@ -592,7 +592,7 @@ async def test_compression_path_runs_offline_end_to_end(db_conn: sqlite3.Connect
             title="Article One",
             link=_ARTICLE_1,
             summary="Summary of article one.",
-            published=datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC),
+            published=datetime.now(UTC) - timedelta(hours=2),
         ),
     ]
     # Verbose init summary (overflows budget=3); compression returns 2 short words.

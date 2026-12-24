@@ -8,6 +8,7 @@ import asyncio
 import logging
 import sqlite3
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,34 +18,40 @@ from app.crud import (
     create_article,
     find_article_by_hash,
     get_feed_health,
+    get_topic_feed_validators,
     list_article_bodies_for_urls,
     list_article_dedup_keys,
-    topic_has_articles_from_feed,
+    refresh_topic_feed_validators,
+    replace_topic_feed_validators,
     upsert_feed_health_aborted,
     upsert_feed_health_failure,
     upsert_feed_health_success,
 )
 from app.database import get_connection, get_db
+from app.log_redaction import redact_url
 from app.models import Article, FeedHealth, Topic
-from app.scraping.content import extract_article_content
+from app.scraping.content import _truncate, extract_article_content
 from app.scraping.exa import fetch_exa_source as fetch_exa_source
 from app.scraping.google_news import is_google_news_url, resolve_google_news_urls
 from app.scraping.rss import FeedEntry, fetch_feeds_for_topic
 from app.scraping.rss import FeedResponse as FeedResponse
-from app.scraping.source import Deadline as Deadline
-from app.scraping.source import FeedHealthOutcome as FeedHealthOutcome
-from app.scraping.source import FetchStatus as FetchStatus
 from app.scraping.source import (
+    USER_AGENT,
     article_identity,
+    as_utc,
     assign_ranking_dates,
     body_digest,
     bounded,
     collapse_duplicate_entries,
+    fetch_error_label,
     ranking_date,
     revision_marker,
     stored_story_keys,
     story_identity,
 )
+from app.scraping.source import Deadline as Deadline
+from app.scraping.source import FeedHealthOutcome as FeedHealthOutcome
+from app.scraping.source import FetchStatus as FetchStatus
 
 if TYPE_CHECKING:
     from app.config import ExaSettings
@@ -52,6 +59,43 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CONTENT_FETCH_CONCURRENCY = 3
+
+_CUTOFF_MARGIN = timedelta(hours=48)
+"""Slack around the publication cutoff, for stories a feed carries late."""
+
+
+def published_cutoff(
+    topic: Topic,
+    *,
+    retention_days: int,
+    default_interval_minutes: int,
+    now: datetime | None = None,
+) -> datetime:
+    """The publication date before which a feed entry cannot be news to a check.
+
+    Two bounds, whichever is later:
+
+    - Shortly before the topic was created. Initialization stores only the newest
+      few entries of a feed, so without this the first checks reported the rest of
+      its back catalogue as new.
+    - The article retention window. Pruning an article deletes its dedup key, so a
+      feed still listing it would have it analyzed and reported again. Never
+      shorter than the topic's own check interval, or a rarely checked topic would
+      skip news published between two checks.
+    """
+    interval = timedelta(minutes=topic.check_interval_minutes or default_interval_minutes)
+    window = max(timedelta(days=retention_days), interval + _CUTOFF_MARGIN)
+    return max(topic.created_at - _CUTOFF_MARGIN, (now or datetime.now(UTC)) - window)
+
+
+def _published_since(entries: list[FeedEntry], cutoff: datetime) -> list[FeedEntry]:
+    """Drop entries last published or revised before ``cutoff``; undated ones pass."""
+
+    def is_current(entry: FeedEntry) -> bool:
+        stamps = [stamp for stamp in (as_utc(entry.published), as_utc(entry.updated)) if stamp is not None]
+        return not stamps or max(stamps) >= cutoff
+
+    return [entry for entry in entries if is_current(entry)]
 
 
 @dataclass
@@ -99,7 +143,7 @@ def _insert_or_count_dup(
         logger.warning(
             "Dropped duplicate article (concurrent insert race) for topic '%s': %s",
             topic_name,
-            article.url,
+            redact_url(article.url),
         )
         return False
 
@@ -111,10 +155,7 @@ def apply_feed_health(conn: sqlite3.Connection, outcomes: list[FeedHealthOutcome
     persisted record of per-feed failures, so silently losing it would leave the
     dashboard showing stale health while feeds break (OVH-132).
 
-    The outcome's status decides which of the three writes applies. A 200 is the
-    feed's current statement of which validators it issues, so its headers replace
-    the stored pair exactly, clearing one the feed has stopped sending; only a
-    304's silence means "unchanged" and preserves them (AUG-152). An aborted fetch
+    The outcome's status decides which of the three writes applies. An aborted fetch
     is recorded for diagnostics without touching the failure streak.
     """
     for outcome in outcomes:
@@ -122,17 +163,11 @@ def apply_feed_health(conn: sqlite3.Connection, outcomes: list[FeedHealthOutcome
             if outcome.status is FetchStatus.ABORTED:
                 upsert_feed_health_aborted(conn, outcome.feed_url, outcome.error_msg or "Unknown error")
             elif outcome.status.succeeded:
-                upsert_feed_health_success(
-                    conn,
-                    outcome.feed_url,
-                    outcome.etag,
-                    outcome.last_modified,
-                    replace_validators=outcome.status is not FetchStatus.NOT_MODIFIED,
-                )
+                upsert_feed_health_success(conn, outcome.feed_url)
             else:
                 upsert_feed_health_failure(conn, outcome.feed_url, outcome.error_msg or "Unknown error")
         except Exception:
-            logger.warning("Failed to record feed health for %s", outcome.feed_url, exc_info=True)
+            logger.warning("Failed to record feed health for %s", redact_url(outcome.feed_url), exc_info=True)
 
 
 def _commit_feed_health(db_path: Path | None, outcomes: list[FeedHealthOutcome]) -> None:
@@ -155,33 +190,56 @@ def _make_health_collector(outcomes: list[FeedHealthOutcome]):
     return callback
 
 
-def _make_feed_article_check(db_path: Path | None, topic_id: int):
-    """Build the "does this topic already hold articles from this feed" probe.
+def _record_validators(
+    conn: sqlite3.Connection,
+    topic_id: int,
+    outcomes: list[FeedHealthOutcome],
+    truncated_feeds: frozenset[str] = frozenset(),
+) -> None:
+    """Store the validators of every feed document this check finished with.
 
-    Answers the one question conditional requests need before they are safe to
-    send: ``feed_health`` stores validators per feed URL, but articles belong to a
-    topic, so a topic that has never received this feed's representation would get
-    a 304 for articles it does not have (TW-AUD-020). Opens and closes its own
-    connection per call for the same reason ``_make_feed_state_loader`` does — it
-    is called from inside the fetch coroutine, between network awaits.
+    Belongs in the transaction that stores the articles: a stored validator claims
+    the topic has the document it names, and the next request is answered 304 on
+    the strength of that. A feed in ``truncated_feeds`` still had candidates left
+    when the article cap was reached, so its validators are dropped and the next
+    check gets the full body again.
+    """
+    for outcome in outcomes:
+        if outcome.status is FetchStatus.NOT_MODIFIED:
+            refresh_topic_feed_validators(conn, topic_id, outcome.feed_url, outcome.etag, outcome.last_modified)
+        elif outcome.status.succeeded:
+            unfinished = outcome.feed_url in truncated_feeds
+            replace_topic_feed_validators(
+                conn,
+                topic_id,
+                outcome.feed_url,
+                None if unfinished else outcome.etag,
+                None if unfinished else outcome.last_modified,
+            )
+
+
+def _make_validator_loader(db_path: Path | None, topic_id: int):
+    """Build the per-feed loader for this topic's conditional-GET validators.
+
+    Opens and closes its own connection per call for the same reason
+    ``_make_feed_state_loader`` does: it is called from inside the fetch coroutine,
+    between network awaits.
     """
 
-    def check(feed_url: str) -> bool:
+    def loader(feed_url: str) -> tuple[str | None, str | None]:
         conn = get_connection(db_path)
         try:
-            return topic_has_articles_from_feed(conn, topic_id, feed_url)
+            return get_topic_feed_validators(conn, topic_id, feed_url)
         finally:
             conn.close()
 
-    return check
+    return loader
 
 
 def _make_feed_state_loader(db_path: Path | None):
-    """Build a per-feed health-row loader (one SELECT, reused for validators + backoff).
+    """Build a per-feed health-row loader, which the fetch layer decides backoff from.
 
-    Returns the stored ``FeedHealth`` for a URL (or ``None`` if untracked), so the
-    fetch layer can both send conditional-GET validators and decide backoff skips
-    from a single lookup.
+    Returns the stored ``FeedHealth`` for a URL, or ``None`` if untracked.
 
     Each lookup opens and closes its own connection. The loader is called from
     inside the fetch coroutine, interleaved with network awaits, so a connection
@@ -336,13 +394,14 @@ def _select_candidates(
     new_entries: list[tuple[FeedEntry, str]],
     reuse_entries: list[tuple[FeedEntry, str, str, str | None]],
     max_articles: int,
-) -> tuple[list[tuple[FeedEntry, str, str | None, str | None]], list[tuple[FeedEntry, str]]]:
+) -> tuple[list[tuple[FeedEntry, str, str | None, str | None]], list[tuple[FeedEntry, str]], frozenset[str]]:
     """Combine reuse + fetch candidates, sort recency-first, apply the limit.
 
     Each candidate carries ``(entry, hash, reused_content, provider)``; provider is
     the originating one for reused rows and ``None`` for fresh fetches (stamped with
-    this topic's provider later). Returns ``(reuse_batch, fetch_batch)`` after the
-    limit, where ``fetch_batch`` is the ``(entry, hash)`` subset still needing a fetch.
+    this topic's provider later). Returns ``(reuse_batch, fetch_batch, truncated_feeds)``
+    after the limit, where ``fetch_batch`` is the ``(entry, hash)`` subset still needing
+    a fetch and ``truncated_feeds`` names the feeds that lost a candidate to the limit.
 
     Entries are ranked by the date ``assign_ranking_dates`` settled for them
     (AUG-184), not by the one they claim. Ties keep source order, since the sort
@@ -352,13 +411,14 @@ def _select_candidates(
         (e, h, c, p) for e, h, c, p in reuse_entries
     ] + [(e, h, None, None) for e, h in new_entries]
     all_candidates.sort(key=lambda t: ranking_date(t[0]), reverse=True)
+    truncated_feeds = frozenset(entry.source_feed for entry, _, _, _ in all_candidates[max_articles:])
     all_candidates = all_candidates[:max_articles]
 
     reuse_batch: list[tuple[FeedEntry, str, str | None, str | None]] = [
         (e, h, c, p) for e, h, c, p in all_candidates if c is not None
     ]
     fetch_batch = [(e, h) for e, h, c, _ in all_candidates if c is None]
-    return reuse_batch, fetch_batch
+    return reuse_batch, fetch_batch, truncated_feeds
 
 
 async def _resolve_redirect_urls(
@@ -414,7 +474,7 @@ def _drop_resolved_duplicates(
     for entry, content_hash in fetch_batch:
         story = story_identity(entry)
         if stored.holds(entry) or story in seen_stories:
-            logger.info("Resolved URL belongs to a story this topic already has: %s", entry.url)
+            logger.info("Resolved URL belongs to a story this topic already has: %s", redact_url(entry.url))
             continue
         seen_stories.add(story)
         kept.append((entry, content_hash))
@@ -439,7 +499,9 @@ async def _extract_contents(
     if not fetch_batch:
         return []
     semaphore = asyncio.Semaphore(concurrency)
-    async with httpx.AsyncClient(timeout=article_fetch_timeout, follow_redirects=False) as fetch_client:
+    async with httpx.AsyncClient(
+        headers={"User-Agent": USER_AGENT}, timeout=article_fetch_timeout, follow_redirects=False
+    ) as fetch_client:
 
         async def _extract(entry: FeedEntry) -> str:
             async with semaphore:
@@ -546,7 +608,7 @@ def _drop_unchanged_representations(
         else:
             settled = offered in by_story.get(story, set())
         if settled:
-            logger.info("Story unchanged since it was stored; not re-storing: %s", entry.url)
+            logger.info("Story unchanged since it was stored; not re-storing: %s", redact_url(entry.url))
             unchanged.add(index)
     return [row for index, row in enumerate(pending) if index not in unchanged]
 
@@ -572,8 +634,8 @@ def _store_articles(
     pending: list[tuple[FeedEntry, str, str | None, str | None]] = list(reuse_batch)
     for (entry, content_hash), content in zip(fetch_batch, contents, strict=False):
         if isinstance(content, BaseException):
-            logger.warning("Content extraction failed for %s: %s", entry.url, content)
-            content = entry.summary
+            logger.warning("Content extraction failed for %s: %s", redact_url(entry.url), fetch_error_label(content))
+            content = _truncate(entry.summary)
         resolved_content = content if isinstance(content, str) and content else None
         pending.append((entry, content_hash, resolved_content, None))
 
@@ -615,6 +677,7 @@ async def fetch_new_articles_for_topic(
     feed_backoff_cap_hours: int = 24,
     exa_settings: "ExaSettings | None" = None,
     deadline: Deadline | None = None,
+    published_after: datetime | None = None,
 ) -> FetchResult:
     """Fetch feeds, dedup against DB, extract content, and store new articles.
 
@@ -638,6 +701,10 @@ async def fetch_new_articles_for_topic(
             draw their own, so their sum was unbounded and a merely-slow source
             could hold the topic slot past the next scheduler tick. Callers that
             own a larger unit of work pass theirs; otherwise one starts here.
+        published_after: Skip entries last published or revised before this moment
+            (see ``published_cutoff``). Checks pass it. Initialization does not,
+            because the back catalogue is what a baseline is built from; for the
+            same reason it asks for each feed in full, never conditionally.
 
     Returns:
         FetchResult with stored articles and total feed entry count.
@@ -656,7 +723,7 @@ async def fetch_new_articles_for_topic(
             max_attempts=feed_max_retries,
             health_callback=_make_health_collector(health_outcomes),
             feed_state_loader=_make_feed_state_loader(db_path),
-            topic_holds_feed_articles=_make_feed_article_check(db_path, topic.id),
+            validator_loader=None if published_after is None else _make_validator_loader(db_path, topic.id),
             backoff_base_minutes=feed_backoff_base_minutes,
             backoff_cap_hours=feed_backoff_cap_hours,
             exa_settings=exa_settings,
@@ -682,22 +749,24 @@ async def fetch_new_articles_for_topic(
         feeds_failed=feeds_failed,
         feeds_skipped=response.feeds_skipped,
     )
+    candidates = entries if published_after is None else _published_since(entries, published_after)
 
     # --- C1: one short connection applies the health batch and runs the dedup
     # SELECTs, then closes before the redirect/extraction awaits below.
     with get_db(db_path) as conn:
         apply_feed_health(conn, health_outcomes)
         conn.commit()
-        if not entries:
+        if not candidates:
+            _record_validators(conn, topic.id, health_outcomes)
             return empty_result
         already_held = _StoredArticles.load(conn, topic.id)
-        new_entries, reuse_entries = _split_dedup_candidates(entries, already_held, conn)
-
-    if not new_entries and not reuse_entries:
-        return empty_result
+        new_entries, reuse_entries = _split_dedup_candidates(candidates, already_held, conn)
+        if not new_entries and not reuse_entries:
+            _record_validators(conn, topic.id, health_outcomes)
+            return empty_result
 
     # Combine, sort recency-first, and apply the limit.
-    reuse_batch, fetch_batch = _select_candidates(new_entries, reuse_entries, max_articles)
+    reuse_batch, fetch_batch, truncated_feeds = _select_candidates(new_entries, reuse_entries, max_articles)
 
     # --- P1b: redirect resolution and content extraction, still connection-free.
     if await _resolve_redirect_urls(fetch_batch, response, feed_fetch_timeout, budget):
@@ -712,6 +781,7 @@ async def fetch_new_articles_for_topic(
         stored, dropped_duplicates = _store_articles(
             reuse_batch, fetch_batch, contents, topic, response.provider_name, conn, already_held
         )
+        _record_validators(conn, topic.id, health_outcomes, truncated_feeds)
         conn.commit()
 
     if dropped_duplicates:

@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from app.config import LLMSettings, NotificationSettings, Settings
-from app.crud import create_topic, upsert_feed_health_failure, upsert_feed_health_success
+from app.crud import create_topic, get_feed_health, upsert_feed_health_failure, upsert_feed_health_success
 from app.main import app
 from app.models import FeedMode, Topic, TopicStatus
 from app.web.dependencies import get_db_conn, get_settings
@@ -194,6 +194,48 @@ class TestFeedHealthPage:
         assert response.status_code == 200
         assert "next retry ~1h" not in response.text
         assert "next retry ~15m" in response.text
+
+
+class TestRetryNow:
+    """F-I1: a feed the user has just repaired need not sit out its backoff."""
+
+    _URL = "https://dead.example.com/feed.xml?key=a&n=1"
+
+    def _back_off(self, conn: sqlite3.Connection) -> None:
+        _make_topic(conn, name="Dead Feed Owner", feed_urls=[self._URL])
+        for _ in range(5):
+            upsert_feed_health_failure(conn, self._URL, "boom")
+        conn.commit()
+
+    async def test_the_button_ends_the_backoff(self, client: httpx.AsyncClient, db_conn: sqlite3.Connection) -> None:
+        self._back_off(db_conn)
+        assert "Retry now" in (await client.get("/feeds")).text
+
+        response = await client.post("/feeds/retry", data={"feed_url": self._URL}, follow_redirects=True)
+
+        assert response.status_code == 200
+        assert "Backing off" not in response.text
+        assert "Retry now" not in response.text
+        # Allowed to try again is not the same as working again.
+        assert "Awaiting retry" in response.text
+        assert "status-healthy" not in response.text
+        health = get_feed_health(db_conn, self._URL)
+        assert health is not None and health.consecutive_failures == 0
+        assert health.last_error_message == "boom"
+
+    async def test_an_unknown_feed_creates_no_row(self, client: httpx.AsyncClient, db_conn: sqlite3.Connection) -> None:
+        response = await client.post("/feeds/retry", data={"feed_url": "https://nobody.example/feed"})
+
+        assert response.status_code == 404
+        assert get_feed_health(db_conn, "https://nobody.example/feed") is None
+
+    async def test_it_needs_a_csrf_token(self, client: httpx.AsyncClient, db_conn: sqlite3.Connection) -> None:
+        self._back_off(db_conn)
+        response = await client.post("/feeds/retry", data={"feed_url": self._URL}, headers={"X-CSRF-Token": "wrong"})
+
+        assert response.status_code == 403
+        health = get_feed_health(db_conn, self._URL)
+        assert health is not None and health.consecutive_failures == 5
 
 
 class TestFeedHealthOwnership:

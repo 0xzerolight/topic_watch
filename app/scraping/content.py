@@ -6,12 +6,14 @@ using trafilatura. Falls back to RSS summary when extraction fails.
 
 import asyncio
 import logging
+import re
 from typing import cast
 
 import httpx
 import trafilatura
 
 from app.log_redaction import redact_url
+from app.scraping.source import USER_AGENT, fetch_error_label
 from app.url_validation import PrivateRedirectError, safe_get
 
 logger = logging.getLogger(__name__)
@@ -19,8 +21,28 @@ logger = logging.getLogger(__name__)
 _ARTICLE_FETCH_TIMEOUT = 20.0
 _DEFAULT_MAX_CONTENT_LENGTH = 5000
 
+# Where a page may declare its own encoding. HTML asks for it in the first 1024
+# bytes; real pages overshoot that a little.
+_META_SCAN_BYTES = 4096
+_META_CHARSET_RE = re.compile(rb"""<meta\b[^<>]*\bcharset\s*=\s*["']?\s*([\w:.-]+)""", re.IGNORECASE)
 
-def _truncate(text: str, max_length: int) -> str:
+
+def _declared_charset(body: bytes) -> str | None:
+    """The usable text encoding a page's ``<meta>`` tag names, or None."""
+    match = _META_CHARSET_RE.search(body, 0, _META_SCAN_BYTES)
+    if match is None:
+        return None
+    label = match.group(1).decode("ascii", errors="replace")
+    # The tag itself was read as ASCII, so a charset that cannot read ASCII back is
+    # a wrong label (UTF-16), an unknown one, or a codec that is not a text
+    # encoding at all (zlib).
+    try:
+        return label if b"<".decode(label) == "<" else None
+    except (LookupError, UnicodeError):
+        return None
+
+
+def _truncate(text: str, max_length: int = _DEFAULT_MAX_CONTENT_LENGTH) -> str:
     """Truncate text at a word boundary, appending '...' if needed."""
     if len(text) <= max_length:
         return text
@@ -44,7 +66,7 @@ async def _fetch_html(
     # PrivateRedirectError.
     owns_client = client is None
     if owns_client:
-        client = httpx.AsyncClient(timeout=timeout, follow_redirects=False)
+        client = httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, timeout=timeout, follow_redirects=False)
     assert client is not None
     max_attempts = 2
     try:
@@ -52,28 +74,44 @@ async def _fetch_html(
             try:
                 response = await safe_get(client, url)
                 response.raise_for_status()
+                if response.charset_encoding is None and (charset := _declared_charset(response.content)):
+                    response.encoding = charset
                 return response.text
             except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
                 is_server_error = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500
                 is_timeout = isinstance(exc, httpx.TimeoutException)
                 if (is_timeout or is_server_error) and attempt < max_attempts - 1:
-                    logger.debug("Article fetch attempt %d failed for %s, retrying", attempt + 1, url)
+                    logger.debug("Article fetch attempt %d failed for %s, retrying", attempt + 1, redact_url(url))
                     await asyncio.sleep(2)
                     continue
-                logger.warning("Failed to fetch article: %s", url, exc_info=True)
+                logger.warning("Failed to fetch article: %s — %s", redact_url(url), fetch_error_label(exc))
                 return None
             except PrivateRedirectError:
                 # Deterministic, so never retried. Logged with the redacted URL
                 # rather than the exception text, which carries the full one.
                 logger.warning("Blocked article fetch to private/reserved URL: %s", redact_url(url))
                 return None
-            except Exception:
-                logger.warning("Failed to fetch article: %s", url, exc_info=True)
+            except Exception as exc:
+                logger.warning("Failed to fetch article: %s — %s", redact_url(url), fetch_error_label(exc))
                 return None
         return None  # pragma: no cover
     finally:
         if owns_client:
             await client.aclose()
+
+
+def _extract_text(html: str) -> str | None:
+    """Run trafilatura over a page. CPU-bound, so it runs in a worker thread."""
+    # OVH-115: parse the DOM once and reuse the tree across both extraction
+    # passes instead of re-parsing the raw HTML each time (verified
+    # output-identical at trafilatura 2.0.0). load_html returns None on
+    # unparseable input, in which case both passes return None too.
+    tree = trafilatura.load_html(html)
+    # Second attempt: favor recall over precision for JS-heavy or complex sites
+    return cast(
+        str | None,
+        trafilatura.extract(tree, favor_precision=True) or trafilatura.extract(tree, favor_recall=True),
+    )
 
 
 async def extract_article_content(
@@ -84,7 +122,10 @@ async def extract_article_content(
     timeout: float = _ARTICLE_FETCH_TIMEOUT,
     prefetched: str | None = None,
 ) -> str:
-    """Extract article text from a URL, falling back to the RSS summary.
+    """Extract article text from a URL, falling back to the text its feed carried.
+
+    ``fallback_summary`` also wins when it is the longer of the two: a full-text
+    feed says more than a page that yields only its paywall or consent notice.
 
     ``prefetched`` short-circuits the network fetch when the source already provides
     full text (e.g. Exa search): a non-empty value is truncated and returned directly.
@@ -95,24 +136,14 @@ async def extract_article_content(
 
     html = await _fetch_html(url, client, timeout=timeout)
     if html:
-        # OVH-115: parse the DOM once and reuse the tree across both extraction
-        # passes instead of re-parsing the raw HTML each time (verified
-        # output-identical at trafilatura 2.0.0). load_html returns None on
-        # unparseable input, in which case both passes fall through to the
-        # summary as before.
-        tree = trafilatura.load_html(html)
-        extracted = cast(str | None, trafilatura.extract(tree, favor_precision=True))
+        extracted = await asyncio.to_thread(_extract_text, html)
         if extracted:
-            return _truncate(extracted, max_content_length)
-        # Second attempt: favor recall over precision for JS-heavy or complex sites
-        extracted = cast(str | None, trafilatura.extract(tree, favor_recall=True))
-        if extracted:
-            return _truncate(extracted, max_content_length)
+            return _truncate(max(extracted, fallback_summary, key=len), max_content_length)
         # OVH-045: HTML fetched but both passes extracted nothing (JS-heavy,
         # paywall, anti-bot). Surface the summary-degradation so an operator can
         # tell the LLM is reasoning over the short RSS summary, not full text.
-        logger.info("trafilatura extracted nothing for %s, using RSS summary", url)
+        logger.info("trafilatura extracted nothing for %s, using RSS summary", redact_url(url))
     else:
-        logger.debug("No HTML fetched for %s, using RSS summary", url)
+        logger.debug("No HTML fetched for %s, using RSS summary", redact_url(url))
 
     return _truncate(fallback_summary, max_content_length)

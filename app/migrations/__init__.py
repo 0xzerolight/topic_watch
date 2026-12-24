@@ -43,6 +43,7 @@ from app.migrations.m028_repair_knowledge_token_counts import up as m028_up
 from app.migrations.m029_revision_provenance import up as m029_up
 from app.migrations.m030_check_intents import up as m030_up
 from app.migrations.m031_check_results_index import up as m031_up
+from app.migrations.m032_topic_feed_validators import up as m032_up
 from app.migrations.m033_article_alerted_at import up as m033_up
 from app.migrations.m034_revision_thin_baseline import up as m034_up
 from app.migrations.m036_topic_feature_columns import up as m036_up
@@ -79,6 +80,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (29, "add model/basis_hash provenance to knowledge_revisions", m029_up),
     (30, "add check_intents: durable admission for accepted background checks", m030_up),
     (31, "index check_results by checked_at", m031_up),
+    (32, "add topic_feed_validators: conditional-GET validators per topic", m032_up),
     (33, "add alerted_at column to articles", m033_up),
     (34, "add thin_baseline to knowledge_revisions and heartbeat_kind to topics", m034_up),
     (36, "add topics mute_terms, search_query, notify_frequency, notify_rules, feed_token", m036_up),

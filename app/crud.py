@@ -633,22 +633,6 @@ def list_article_bodies_for_urls(
     return [(row["url"], row["title"], row["raw_content"], row["source_provider"]) for row in rows]
 
 
-def topic_has_articles_from_feed(conn: sqlite3.Connection, topic_id: int, feed_url: str) -> bool:
-    """True when this topic already stores at least one article from this feed.
-
-    Conditional-GET validators live in ``feed_health``, keyed by feed URL, while
-    articles belong to a topic. A topic subscribing to a feed another topic
-    already polls therefore inherits validators for a representation it has never
-    received: the server answers 304 and it stores nothing (TW-AUD-020). This is
-    the question that makes sending them safe.
-    """
-    row = conn.execute(
-        "SELECT 1 FROM articles WHERE topic_id = ? AND source_feed = ? LIMIT 1",
-        (topic_id, feed_url),
-    ).fetchone()
-    return row is not None
-
-
 def find_article_by_hash(conn: sqlite3.Connection, content_hash: str) -> Article | None:
     """Find any article with this content hash, across all topics.
 
@@ -1842,38 +1826,17 @@ def release_stale_check_intent_claims(conn: sqlite3.Connection, cutoff: str, liv
 # --- FeedHealth CRUD ---
 
 
-def upsert_feed_health_success(
-    conn: sqlite3.Connection,
-    feed_url: str,
-    etag: str | None = None,
-    last_modified: str | None = None,
-    *,
-    replace_validators: bool = False,
-) -> None:
-    """Record a successful feed fetch.
-
-    ``etag`` / ``last_modified`` are the response's conditional-GET validators.
-    ``replace_validators`` says whether this response is entitled to speak for
-    them: a 200 body is the feed's current statement of which validators it
-    issues, so an absent header must CLEAR the stored value rather than leave an
-    obsolete one to be sent forever (AUG-152). A 304 says only "unchanged", so it
-    preserves what is stored and merely refreshes a validator it does supply.
-    """
+def upsert_feed_health_success(conn: sqlite3.Connection, feed_url: str) -> None:
+    """Record a successful feed fetch."""
     now = to_db_utc(datetime.now(UTC))
-    if replace_validators:
-        validator_update = "etag = ?, last_modified = ?"
-    else:
-        validator_update = "etag = COALESCE(?, etag), last_modified = COALESCE(?, last_modified)"
     conn.execute(
-        f"""INSERT INTO feed_health
-               (feed_url, last_success_at, consecutive_failures, total_fetches, etag, last_modified)
-           VALUES (?, ?, 0, 1, ?, ?)
+        """INSERT INTO feed_health (feed_url, last_success_at, consecutive_failures, total_fetches)
+           VALUES (?, ?, 0, 1)
            ON CONFLICT(feed_url) DO UPDATE SET
                last_success_at = ?,
                consecutive_failures = 0,
-               total_fetches = total_fetches + 1,
-               {validator_update}""",  # noqa: S608 - fixed SQL fragment, no interpolated values
-        (feed_url, now, etag, last_modified, now, etag, last_modified),
+               total_fetches = total_fetches + 1""",
+        (feed_url, now, now),
     )
 
 
@@ -1916,6 +1879,16 @@ def upsert_feed_health_aborted(conn: sqlite3.Connection, feed_url: str, error_ms
     )
 
 
+def clear_feed_failure_streak(conn: sqlite3.Connection, feed_url: str) -> bool:
+    """Lift a feed's backoff so its next check fetches it. False when untracked.
+
+    Backoff is derived from the streak alone, so zeroing it is all there is to do.
+    The last error stays: the feed has not succeeded, it is only allowed to try.
+    """
+    cursor = conn.execute("UPDATE feed_health SET consecutive_failures = 0 WHERE feed_url = ?", (feed_url,))
+    return cursor.rowcount == 1
+
+
 def get_feed_health(conn: sqlite3.Connection, feed_url: str) -> FeedHealth | None:
     """Get health info for a specific feed URL."""
     row = conn.execute("SELECT * FROM feed_health WHERE feed_url = ?", (feed_url,)).fetchone()
@@ -1943,6 +1916,54 @@ def delete_orphaned_feed_health(conn: sqlite3.Connection, owned_urls: set[str], 
     orphaned = [(row["feed_url"],) for row in idle if row["feed_url"] not in owned_urls]
     conn.executemany("DELETE FROM feed_health WHERE feed_url = ?", orphaned)
     return len(orphaned)
+
+
+# --- Conditional-GET validators ---
+
+
+def get_topic_feed_validators(conn: sqlite3.Connection, topic_id: int, feed_url: str) -> tuple[str | None, str | None]:
+    """The ``(etag, last_modified)`` this topic may send for a feed, or Nones."""
+    row = conn.execute(
+        "SELECT etag, last_modified FROM topic_feed_validators WHERE topic_id = ? AND feed_url = ?",
+        (topic_id, feed_url),
+    ).fetchone()
+    return (row["etag"], row["last_modified"]) if row else (None, None)
+
+
+def replace_topic_feed_validators(
+    conn: sqlite3.Connection, topic_id: int, feed_url: str, etag: str | None, last_modified: str | None
+) -> None:
+    """Record the validators of a 200 whose every entry this topic has dealt with.
+
+    Both are written as given: a 200 is the feed's current statement of which
+    validators it issues, so one it no longer sends must be cleared rather than
+    sent forever (AUG-152). With neither, the row goes and the next request is
+    unconditional. Selecting from ``topics`` makes a topic deleted while it was
+    being fetched a no-op instead of a foreign-key error.
+    """
+    if etag is None and last_modified is None:
+        conn.execute("DELETE FROM topic_feed_validators WHERE topic_id = ? AND feed_url = ?", (topic_id, feed_url))
+        return
+    conn.execute(
+        """INSERT INTO topic_feed_validators (topic_id, feed_url, etag, last_modified)
+           SELECT id, ?, ?, ? FROM topics WHERE id = ?
+           ON CONFLICT(topic_id, feed_url) DO UPDATE SET
+               etag = excluded.etag,
+               last_modified = excluded.last_modified""",
+        (feed_url, etag, last_modified, topic_id),
+    )
+
+
+def refresh_topic_feed_validators(
+    conn: sqlite3.Connection, topic_id: int, feed_url: str, etag: str | None, last_modified: str | None
+) -> None:
+    """Apply the validators a 304 carried. One it does not mention is unchanged (AUG-152)."""
+    conn.execute(
+        """UPDATE topic_feed_validators
+           SET etag = COALESCE(?, etag), last_modified = COALESCE(?, last_modified)
+           WHERE topic_id = ? AND feed_url = ?""",
+        (etag, last_modified, topic_id, feed_url),
+    )
 
 
 # --- NEW topic CRUD ---

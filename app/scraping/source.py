@@ -36,8 +36,10 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+import httpx
 from pydantic import BaseModel
 
+from app import __version__
 from app.feed_backoff import BACKOFF_BASE_MINUTES, BACKOFF_CAP_HOURS
 from app.models import FeedMode, Topic
 
@@ -49,6 +51,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+USER_AGENT = f"TopicWatch/{__version__}"
+"""Sent with every feed and article request, so a publisher can tell who is asking."""
 
 
 class FetchStatus(StrEnum):
@@ -153,15 +158,12 @@ so a new distinction (304 vs empty vs aborted) reaches every consumer at once.""
 FeedStateLoader = Callable[[str], "FeedHealth | None"]
 """Returns the stored health row for a feed URL, or None when untracked."""
 
-FeedArticleCheck = Callable[[str], bool]
-"""True when the calling topic already stores articles that came from this feed.
+ValidatorLoader = Callable[[str], tuple[str | None, str | None]]
+"""Returns the calling topic's ``(etag, last_modified)`` for a feed URL.
 
-Conditional-GET validators are keyed by feed URL alone while articles are owned
-per topic, so a second topic subscribing to a feed another topic already polls
-inherits validators for a representation it has never seen: the server answers
-304, the topic stores nothing, and it stays empty for as long as the feed is
-unchanged (TW-AUD-020). Asking this before sending validators makes them
-replay-safe — a topic holding nothing from a feed asks for the full body."""
+Per topic because articles are: a validator another topic earned answers 304 for
+a document this one has never received, and its news stays hidden until the feed
+changes again (TW-AUD-020)."""
 
 
 SOURCE_ATTEMPT_BUDGET_SECONDS = 300.0
@@ -234,6 +236,17 @@ async def bounded(deadline: Deadline, stage: str, coro: Coroutine[Any, Any, T]) 
             return await coro
     except TimeoutError as exc:
         raise SourceDeadlineExceeded(f"{DEADLINE_ERROR} during {stage}") from exc
+
+
+def fetch_error_label(exc: BaseException) -> str:
+    """Name a failed fetch for a log line: its HTTP status, or the exception type.
+
+    Never the exception's own text. httpx writes the full request URL into it, and
+    an article or feed URL may carry a token.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
 
 
 def url_hostname(url: str) -> str:
@@ -666,7 +679,7 @@ class SourceRequest:
     max_results: int = 10
     health_callback: FeedHealthCallback | None = None
     feed_state_loader: FeedStateLoader | None = None
-    topic_holds_feed_articles: FeedArticleCheck | None = None
+    validator_loader: ValidatorLoader | None = None
     backoff_base_minutes: int = BACKOFF_BASE_MINUTES
     backoff_cap_hours: int = BACKOFF_CAP_HOURS
     exa_settings: ExaSettings | None = None
@@ -690,7 +703,7 @@ async def fetch_feeds_for_topic(
     health_callback: FeedHealthCallback | None = None,
     router: ProviderRouter | None = None,
     feed_state_loader: FeedStateLoader | None = None,
-    topic_holds_feed_articles: FeedArticleCheck | None = None,
+    validator_loader: ValidatorLoader | None = None,
     backoff_base_minutes: int = BACKOFF_BASE_MINUTES,
     backoff_cap_hours: int = BACKOFF_CAP_HOURS,
     exa_settings: ExaSettings | None = None,
@@ -705,12 +718,10 @@ async def fetch_feeds_for_topic(
     mode: queries the Exa search API (``exa_settings`` required; ``max_results``
     bounds the paid result count).
 
-    ``feed_state_loader`` supplies the stored ``FeedHealth`` per URL — used to
-    send conditional-GET validators (both RSS modes) and to skip backed-off feeds
-    (MANUAL only; AUTO provider backoff is owned by ``ProviderRouter``).
-    ``topic_holds_feed_articles`` gates those validators on this topic actually
-    holding something from the feed, so a shared 304 cannot leave it empty
-    (TW-AUD-020).
+    ``feed_state_loader`` supplies the stored ``FeedHealth`` per URL, used to skip
+    backed-off feeds (MANUAL only; AUTO provider backoff is owned by
+    ``ProviderRouter``). ``validator_loader`` supplies this topic's conditional-GET
+    validators per URL (both RSS modes); without one every request is unconditional.
 
     ``deadline`` bounds the whole attempt. Callers that own a larger unit of work
     (a topic check) pass theirs so the budget spans it; otherwise a fresh one is
@@ -723,7 +734,7 @@ async def fetch_feeds_for_topic(
         max_results=max_results,
         health_callback=health_callback,
         feed_state_loader=feed_state_loader,
-        topic_holds_feed_articles=topic_holds_feed_articles,
+        validator_loader=validator_loader,
         backoff_base_minutes=backoff_base_minutes,
         backoff_cap_hours=backoff_cap_hours,
         exa_settings=exa_settings,
