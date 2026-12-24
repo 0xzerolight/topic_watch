@@ -6,7 +6,9 @@ orchestrates the full pipeline from RSS fetch through DB storage.
 
 import asyncio
 import logging
+import re
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -62,6 +64,15 @@ _CONTENT_FETCH_CONCURRENCY = 3
 
 _CUTOFF_MARGIN = timedelta(hours=48)
 """Slack around the publication cutoff, for stories a feed carries late."""
+
+_CJK = (
+    r"\u1100-\u11ff\u3005-\u3007\u3040-\u30ff\u3400-\u4dbf"
+    r"\u4e00-\u9fff\uac00-\ud7ff\uf900-\ufaff\U00020000-\U0003ffff"
+)
+"""Regex class body for Han, kana and Hangul."""
+
+_WORD = rf"[^\W{_CJK}]"
+"""Regex for one word character of a script that separates words."""
 
 
 def published_cutoff(
@@ -305,6 +316,40 @@ def _prepare_entries(entries: list[FeedEntry]) -> list[FeedEntry]:
     """
     assign_ranking_dates(entries)
     return collapse_duplicate_entries(entries)
+
+
+def _mute_text(text: str) -> str:
+    """The form titles and mute terms are compared in: case, width and spacing folded."""
+    return " ".join(unicodedata.normalize("NFKC", text.casefold()).split())
+
+
+def _mute_pattern(term: str) -> str:
+    """The regex source for one mute term: escaped literal text, whole words only.
+
+    A boundary is asked for only where the term itself ends in a word character,
+    so "c++" and ".com" still match. A CJK character beside the term counts as a
+    boundary, and a term containing one matches anywhere, because those scripts
+    put no spaces between words.
+    """
+    text = _mute_text(term)
+    pattern = re.escape(text)
+    if re.search(f"[{_CJK}]", text):
+        return pattern
+    before = f"(?<!{_WORD})" if re.match(_WORD, text) else ""
+    after = f"(?!{_WORD})" if re.match(_WORD, text[-1:]) else ""
+    return f"{before}{pattern}{after}"
+
+
+def _drop_muted(entries: list[FeedEntry], terms: list[str]) -> list[FeedEntry]:
+    """Drop entries whose title contains one of the topic's mute terms.
+
+    Nothing is stored for a muted entry, so a feed that keeps listing it has it
+    dropped here again on each check, before anything is spent on it.
+    """
+    if not terms:
+        return entries
+    muted = re.compile("|".join(_mute_pattern(term) for term in terms))
+    return [entry for entry in entries if not muted.search(_mute_text(entry.title))]
 
 
 @dataclass(frozen=True)
@@ -742,6 +787,10 @@ async def fetch_new_articles_for_topic(
     feeds_failed = response.feeds_failed
     _log_feed_coverage(topic, feeds_total, feeds_failed)
 
+    unmuted = _drop_muted(entries, topic.mute_terms)
+    if len(unmuted) < len(entries):
+        logger.info("Topic '%s': %d feed entries muted by title", topic.name, len(entries) - len(unmuted))
+
     empty_result = FetchResult(
         articles=[],
         total_feed_entries=len(entries),
@@ -749,7 +798,7 @@ async def fetch_new_articles_for_topic(
         feeds_failed=feeds_failed,
         feeds_skipped=response.feeds_skipped,
     )
-    candidates = entries if published_after is None else _published_since(entries, published_after)
+    candidates = unmuted if published_after is None else _published_since(unmuted, published_after)
 
     # --- C1: one short connection applies the health batch and runs the dedup
     # SELECTs, then closes before the redirect/extraction awaits below.
