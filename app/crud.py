@@ -7,7 +7,7 @@ for explicit dependency injection and testability.
 import logging
 import sqlite3
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 
 from app.log_redaction import redact_url
@@ -1078,7 +1078,7 @@ def create_check_result(conn: sqlite3.Connection, result: CheckResult) -> CheckR
     return result
 
 
-def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None) -> None:
+def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None, configured: Collection[str]) -> None:
     """Rewrite a check's delivery columns from its delivery intents. Does NOT commit.
 
     The intents are the truth; ``notification_sent`` / ``notification_error`` are a
@@ -1088,10 +1088,12 @@ def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None
     (they used to keep whatever the first Apprise attempt left behind).
 
     A resend adds newer rows beside the old ones, so only the newest intent per
-    target counts. ``None`` and a check without intents are no-ops. Heartbeat
-    messages carry the id of the check that triggered them but say nothing about
-    its findings, hence the ``kind`` filter. A digest is found through
-    ``digest_findings``.
+    target counts. A given-up target that is no longer in ``configured`` (every
+    delivery URL in the settings) stops counting once another one has the message: a
+    resend to the corrected URL has no newer row for the wrong one. ``None`` and a
+    check without intents are no-ops. Heartbeat messages carry the id of the check
+    that triggered them but say nothing about its findings, hence the ``kind``
+    filter. A digest is found through ``digest_findings``.
 
     The disposition moves from ``pending`` to ``sent`` when every target has
     delivered. ``pending_knowledge_stale`` keeps its value: it records what happened
@@ -1116,6 +1118,8 @@ def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None
     if not rows:
         return
     unsent = [row for row in rows if row["status"] != DeliveryStatus.SENT]
+    if len(unsent) < len(rows):
+        unsent = [row for row in unsent if row["status"] != DeliveryStatus.ABANDONED or row["url"] in configured]
     # Redacted: the column is shown in the UI, the API and the exports. A row with no
     # error yet is still waiting for its first attempt, which is not a failure.
     failures = [
@@ -1134,14 +1138,16 @@ def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None
     )
 
 
-def refresh_notification_delivery(conn: sqlite3.Connection, intent: PendingNotification) -> None:
+def refresh_notification_delivery(
+    conn: sqlite3.Connection, intent: PendingNotification, configured: Collection[str]
+) -> None:
     """``refresh_check_delivery`` for every check a notification intent reports. NO commit."""
     if intent.kind is not NotificationKind.DIGEST:
-        refresh_check_delivery(conn, intent.check_result_id)
+        refresh_check_delivery(conn, intent.check_result_id, configured)
         return
     rows = conn.execute("SELECT check_result_id FROM digest_findings WHERE notification_id = ?", (intent.id,))
     for row in rows.fetchall():
-        refresh_check_delivery(conn, row["check_result_id"])
+        refresh_check_delivery(conn, row["check_result_id"], configured)
 
 
 def mark_check_seen(conn: sqlite3.Connection, topic_id: int, check_id: int) -> None:

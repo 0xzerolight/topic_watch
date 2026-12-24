@@ -101,6 +101,7 @@ from app.webhooks import (
     build_heartbeat_webhook_intents,
     build_llm_budget_webhook_intents,
     build_webhook_intents,
+    configured_targets,
     deliver_webhook_intents,
     retry_pending_webhooks,
 )
@@ -1139,7 +1140,7 @@ async def _deliver_one_notification_intent(
                 error="intent has no target URL",
                 terminal=True,
             )
-            refresh_notification_delivery(apply_conn, intent)
+            refresh_notification_delivery(apply_conn, intent, configured_targets(settings))
             apply_conn.commit()
         return None
 
@@ -1178,7 +1179,7 @@ async def _send_claimed_notification_intent(
             )
             with short_conn(conn, db_path) as note_conn:
                 if note_unconfirmed_send(note_conn, intent_id, claim_token, delivery.error or "timed out"):
-                    refresh_notification_delivery(note_conn, intent)
+                    refresh_notification_delivery(note_conn, intent, configured_targets(settings))
                 note_conn.commit()
             return delivery
 
@@ -1195,7 +1196,7 @@ async def _send_claimed_notification_intent(
                 terminal=terminal,
             )
             if applied:
-                refresh_notification_delivery(apply_conn, intent)
+                refresh_notification_delivery(apply_conn, intent, configured_targets(settings))
             apply_conn.commit()
         if not applied:
             logger.warning("Late apply for notification intent id=%d ignored: the claim is no longer ours", intent_id)
@@ -1229,7 +1230,7 @@ async def _send_claimed_notification_intent(
                     error=type(exc).__name__,
                     next_attempt_at=None if sent else next_attempt_at(intent.retry_count),
                 ):
-                    refresh_notification_delivery(apply_conn, intent)
+                    refresh_notification_delivery(apply_conn, intent, configured_targets(settings))
                 apply_conn.commit()
         except Exception:
             # The database is what failed; leave the claim to the stale release
@@ -1337,7 +1338,7 @@ async def _drain_notification_intents(
                 item.title,
                 item.created_at.isoformat(),
             )
-            refresh_notification_delivery(snapshot, item)
+            refresh_notification_delivery(snapshot, item, configured_targets(settings))
         snapshot.commit()
         pending = list_due_notification_intents(snapshot, to_db_utc(now), _RETRY_DRAIN_LIMIT)
 

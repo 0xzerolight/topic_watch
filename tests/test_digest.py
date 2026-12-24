@@ -506,7 +506,7 @@ class TestQueuedFinding:
         crud.create_webhook_intents(
             db_conn, [PendingWebhook(topic_id=1, check_result_id=check_id, url=HOOK, status=DeliveryStatus.SENT)]
         )
-        crud.refresh_check_delivery(db_conn, check_id)
+        crud.refresh_check_delivery(db_conn, check_id, {HOOK})
         stored = _check(db_conn, check_id)
         assert (stored.notify_disposition, stored.notification_sent) == (NotifyDisposition.DIGEST_QUEUED, False)
 

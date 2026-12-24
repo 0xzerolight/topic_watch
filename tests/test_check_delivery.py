@@ -40,6 +40,7 @@ SETTINGS = Settings(
     llm=LLMSettings(model="openai/gpt-4o-mini", api_key="test-key"),
     notifications=NotificationSettings(urls=["json://a.example"]),
 )
+TARGETS = {"json://a.example", "https://h.example/hook"}
 
 
 @pytest.fixture
@@ -142,14 +143,60 @@ def test_every_target_has_to_deliver_and_the_newest_attempt_counts(
     sent = {"status": DeliveryStatus.SENT}
     create_notification_intents(db_conn, [_notification(check, **gave_up)])
     create_webhook_intents(db_conn, [_webhook(check, **sent)])
-    refresh_check_delivery(db_conn, check.id)
+    refresh_check_delivery(db_conn, check.id, TARGETS)
     assert _stored(db_conn, check).notification_sent is False
 
     # A manual resend inserts newer rows rather than touching the abandoned one.
     create_notification_intents(db_conn, [_notification(check, **sent)])
-    refresh_check_delivery(db_conn, check.id)
+    refresh_check_delivery(db_conn, check.id, TARGETS)
     stored = _stored(db_conn, check)
     assert (stored.notification_sent, stored.notification_error) == (True, None)
+
+
+async def test_a_resend_to_the_corrected_url_clears_the_failure_of_the_old_one(
+    db_conn: sqlite3.Connection, db_path: Path, check: CheckResult
+) -> None:
+    gave_up = {"status": DeliveryStatus.ABANDONED, "last_error": "down"}
+    create_notification_intents(db_conn, [_notification(check, "json://typo.example", **gave_up)])
+    create_webhook_intents(db_conn, [_webhook(check, url="https://typo.example/hook", **gave_up)])
+    resend = [_notification(check)]
+    create_notification_intents(db_conn, resend)
+    db_conn.commit()
+
+    with patch("app.checker.send_single_notification", _sends(SENT)):
+        await deliver_notification_intents(resend, SETTINGS, db_path)
+
+    stored = _stored(db_conn, check)
+    assert (stored.notification_sent, stored.notification_error) == (True, None)
+
+
+async def test_a_webhook_resend_to_the_corrected_url_clears_the_failure_of_the_old_one(
+    db_conn: sqlite3.Connection, db_path: Path, check: CheckResult
+) -> None:
+    gave_up = {"status": DeliveryStatus.ABANDONED, "last_error": "HTTP 404"}
+    create_webhook_intents(db_conn, [_webhook(check, url="https://typo.example/hook", **gave_up)])
+    resend = [_webhook(check)]
+    create_webhook_intents(db_conn, resend)
+    db_conn.commit()
+    settings = SETTINGS.model_copy(
+        update={"notifications": NotificationSettings(webhook_urls=["https://h.example/hook"])}
+    )
+
+    with patch("app.webhooks.send_webhook", new_callable=AsyncMock, return_value=WebhookOutcome(ok=True, status=200)):
+        await deliver_webhook_intents(resend, settings, db_path)
+
+    stored = _stored(db_conn, check)
+    assert (stored.notification_sent, stored.notification_error) == (True, None)
+
+
+def test_the_failure_of_a_removed_target_stands_while_nothing_else_was_sent(
+    db_conn: sqlite3.Connection, check: CheckResult
+) -> None:
+    gave_up = {"status": DeliveryStatus.ABANDONED, "last_error": "down"}
+    create_notification_intents(db_conn, [_notification(check, "json://typo.example", **gave_up)])
+    refresh_check_delivery(db_conn, check.id, TARGETS)
+    stored = _stored(db_conn, check)
+    assert (stored.notification_sent, stored.notification_error) == (False, "json://typo.example: down")
 
 
 def test_a_heartbeat_message_does_not_describe_the_check_that_triggered_it(
@@ -159,8 +206,8 @@ def test_a_heartbeat_message_does_not_describe_the_check_that_triggered_it(
     create_notification_intents(db_conn, [heartbeat])
     hook = _webhook(check, kind=NotificationKind.HEARTBEAT_ALERT, status=DeliveryStatus.ABANDONED)
     create_webhook_intents(db_conn, [hook])
-    refresh_check_delivery(db_conn, check.id)
-    refresh_check_delivery(db_conn, None)
+    refresh_check_delivery(db_conn, check.id, TARGETS)
+    refresh_check_delivery(db_conn, None, TARGETS)
 
     stored = _stored(db_conn, check)
     assert stored.notification_sent is False
@@ -170,7 +217,7 @@ def test_a_heartbeat_message_does_not_describe_the_check_that_triggered_it(
 def test_a_stale_knowledge_marker_survives_delivery(db_conn: sqlite3.Connection, check: CheckResult) -> None:
     db_conn.execute("UPDATE check_results SET notify_disposition = 'pending_knowledge_stale'")
     create_notification_intents(db_conn, [_notification(check, status=DeliveryStatus.SENT)])
-    refresh_check_delivery(db_conn, check.id)
+    refresh_check_delivery(db_conn, check.id, TARGETS)
 
     stored = _stored(db_conn, check)
     assert stored.notification_sent is True
