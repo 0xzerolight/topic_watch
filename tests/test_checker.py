@@ -2874,6 +2874,7 @@ class TestSilenceHeartbeatPipeline:
         await self._failing_check(db_conn, topic, send, threshold=0)
         assert send.await_count == 1
         assert get_topic(db_conn, topic.id).heartbeat_alerted_at is None
+        assert get_topic(db_conn, topic.id).heartbeat_kind is None
 
         # Re-enabled later: a healthy check must NOT announce a stale recovery.
         await self._healthy_empty_check(db_conn, topic, send)
@@ -2939,6 +2940,94 @@ class TestSilenceHeartbeatPipeline:
             await check_topic(topic, _make_settings(silence_heartbeat_checks=3), db_path=conn_db_path(db_conn))
         assert send.await_count == 1
         assert get_topic(db_conn, topic.id).heartbeat_alerted_at is not None
+
+
+class TestAnalysisOutagePipeline:
+    """P-I1: repeated analysis failures reach the user, driven through check_topic."""
+
+    async def _check(
+        self,
+        db_conn: sqlite3.Connection,
+        topic: Topic,
+        send,
+        *,
+        articles: tuple[Article, ...] = (),
+        error: str | None = None,
+        sources_down: bool = False,
+        threshold: int = 3,
+    ) -> CheckResult:
+        fetched = FetchResult(
+            articles=list(articles), total_feed_entries=1, feeds_total=1, feeds_failed=1 if sources_down else 0
+        )
+        novelty = NoveltyResult(has_new_info=False, confidence=0.0 if error else 0.9, reasoning="r", error=error)
+        with (
+            patch("app.checker.fetch_new_articles_for_topic", new_callable=AsyncMock, return_value=fetched),
+            patch("app.checker.analyze_articles", new_callable=AsyncMock, return_value=novelty),
+            patch("app.checker.send_single_notification", send),
+        ):
+            return await check_topic(
+                get_topic(db_conn, topic.id),
+                _make_settings(silence_heartbeat_checks=threshold),
+                db_path=conn_db_path(db_conn),
+            )
+
+    def _stored_article(self, db_conn: sqlite3.Connection, topic: Topic, n: int) -> Article:
+        article = create_article(
+            db_conn,
+            Article(topic_id=topic.id, title=f"A{n}", url=f"https://a.test/{n}", content_hash=f"h{n}", source_feed="f"),
+        )
+        db_conn.commit()
+        return article
+
+    async def test_alert_then_recovery(self, db_conn: sqlite3.Connection) -> None:
+        topic = _make_topic(db_conn)
+        send = _heartbeat_sender()
+        article = self._stored_article(db_conn, topic, 1)
+        await self._check(db_conn, topic, send, articles=(article,), error="invalid API key")
+        for _ in range(MAX_ANALYSIS_ATTEMPTS - 1):
+            await self._check(db_conn, topic, send, error="invalid API key")
+        assert _titles(send) == [f"Topic Watch: {topic.name} (LLM analysis failing)"]
+        assert get_topic(db_conn, topic.id).heartbeat_kind == "analysis"
+
+        # The article is given up on now, so this check has nothing to analyze.
+        result = await self._check(db_conn, topic, send)
+        assert result.notify_disposition is None
+        assert send.await_count == 1
+
+        await self._check(db_conn, topic, send, articles=(self._stored_article(db_conn, topic, 2),))
+        assert _titles(send)[1:] == [f"Topic Watch: {topic.name} (LLM analysis recovered)"]
+        stored = get_topic(db_conn, topic.id)
+        assert (stored.heartbeat_alerted_at, stored.heartbeat_kind) == (None, None)
+
+    async def test_a_failed_analysis_does_not_hide_a_source_outage(self, db_conn: sqlite3.Connection) -> None:
+        """Re-analyzing a stored article while every source is down kept resetting the streak."""
+        topic = _make_topic(db_conn)
+        send = _heartbeat_sender()
+        self._stored_article(db_conn, topic, 1)
+        await self._check(db_conn, topic, send, sources_down=True, error="timeout", threshold=2)
+        assert send.await_count == 0
+        result = await self._check(db_conn, topic, send, sources_down=True, error="timeout", threshold=2)
+        assert result.stage_error.startswith("sources_failed: ")
+        assert result.stage_error.endswith("; analysis_failed: timeout")
+        assert _titles(send) == [f"Topic Watch: {topic.name} (sources failing)"]
+
+    async def test_a_source_outage_replaces_the_analysis_alert(self, db_conn: sqlite3.Connection) -> None:
+        topic = _make_topic(db_conn)
+        send = _heartbeat_sender()
+        article = self._stored_article(db_conn, topic, 1)
+        await self._check(db_conn, topic, send, articles=(article,), error="invalid API key")
+        for _ in range(2):
+            await self._check(db_conn, topic, send, error="invalid API key")
+        for _ in range(3):
+            await self._check(db_conn, topic, send, sources_down=True)
+        assert [title.split("(")[1] for title in _titles(send)] == ["LLM analysis failing)", "sources failing)"]
+        assert get_topic(db_conn, topic.id).heartbeat_kind == "sources"
+
+        # The sources come back, but no analysis has worked since, so that outage is
+        # announced again in its own right.
+        await self._check(db_conn, topic, send)
+        await self._check(db_conn, topic, send)
+        assert [title.split("(")[1] for title in _titles(send)[2:]] == ["sources recovered)", "LLM analysis failing)"]
 
 
 class TestHeartbeatTransitionIsAtomic:

@@ -20,6 +20,7 @@ from app.models import (
     DashboardStats,
     DeliveryStatus,
     FeedHealth,
+    HeartbeatKind,
     KnowledgeRevision,
     KnowledgeState,
     NotificationKind,
@@ -1139,23 +1140,26 @@ def list_recent_check_stage_errors(
     conn: sqlite3.Connection,
     topic_id: int,
     limit: int,
-) -> list[tuple[int, str | None]]:
-    """Return ``(id, stage_error)`` for a topic's newest ``limit`` checks, newest first.
+) -> list[tuple[int, str | None, str | None]]:
+    """Return ``(id, stage_error, notify_disposition)`` for the newest ``limit`` checks, newest first.
 
-    Only the two columns are selected, so the Silence Heartbeat never ships the
+    ``notify_disposition`` is what says whether a check called the LLM: it is written
+    only by checks that did, and stays when ``llm_response`` is cleared by age.
+
+    Only these columns are selected, so the Silence Heartbeat never ships the
     ``llm_response`` blobs that ``list_check_results`` carries, and ties on
     ``checked_at`` break by ``id`` so back-to-back checks order deterministically
     (AUG-258). The id travels with the streak because the heartbeat's latch write
     is fenced to the exact check its decision was computed from (AUG-131).
     """
     rows = conn.execute(
-        f"""SELECT id, stage_error FROM check_results
+        f"""SELECT id, stage_error, notify_disposition FROM check_results
            WHERE topic_id = ?
            {_LATEST_CHECK_ORDER}
            LIMIT ?""",  # noqa: S608 - fixed ORDER BY constant
         (topic_id, limit),
     ).fetchall()
-    return [(int(row["id"]), row["stage_error"]) for row in rows]
+    return [(int(row["id"]), row["stage_error"], row["notify_disposition"]) for row in rows]
 
 
 def sum_check_tokens(conn: sqlite3.Connection, topic_id: int) -> tuple[int, int]:
@@ -1379,7 +1383,9 @@ def reset_all_heartbeat_state(conn: sqlite3.Connection) -> int:
     either suppresses the newly enabled outage alert or fires a recovery for an
     outage nobody was told about (AUG-260). Returns the number of latches cleared.
     """
-    cursor = conn.execute("UPDATE topics SET heartbeat_alerted_at = NULL WHERE heartbeat_alerted_at IS NOT NULL")
+    cursor = conn.execute(
+        "UPDATE topics SET heartbeat_alerted_at = NULL, heartbeat_kind = NULL WHERE heartbeat_alerted_at IS NOT NULL"
+    )
     cleared = cursor.rowcount
     placeholders = ",".join("?" for _ in HEARTBEAT_INTENT_KINDS)
     conn.execute(
@@ -1973,8 +1979,9 @@ def claim_heartbeat_alert(
     *,
     generation: str | None = None,
     head_check_id: int | None = None,
+    kind: HeartbeatKind = HeartbeatKind.SOURCES,
 ) -> bool:
-    """Atomically claim the right to announce a source outage for a topic.
+    """Atomically claim the right to announce an outage (of ``kind``) for a topic.
 
     Returns True only for the caller that won (rowcount == 1). The guard is
     ``heartbeat_alerted_at IS NULL``, so an outage already announced — by this
@@ -1983,8 +1990,8 @@ def claim_heartbeat_alert(
     commits. ``generation`` and ``head_check_id`` add the lifecycle fences
     described above.
     """
-    sql = "UPDATE topics SET heartbeat_alerted_at = ? WHERE id = ? AND heartbeat_alerted_at IS NULL"
-    params: list = [to_db_utc(alerted_at), topic_id]
+    sql = "UPDATE topics SET heartbeat_alerted_at = ?, heartbeat_kind = ? WHERE id = ? AND heartbeat_alerted_at IS NULL"
+    params: list = [to_db_utc(alerted_at), kind.value, topic_id]
     sql, params = _heartbeat_fence(sql, params, generation, head_check_id)
     cursor = conn.execute(sql, params)
     return cursor.rowcount == 1
@@ -2007,6 +2014,14 @@ def get_heartbeat_latch_raw(conn: sqlite3.Connection, topic_id: int) -> str | No
     return str(row["heartbeat_alerted_at"])
 
 
+def get_heartbeat_kind(conn: sqlite3.Connection, topic_id: int) -> HeartbeatKind:
+    """What the outstanding alert is about. Meaningful only while the latch is set."""
+    row = conn.execute("SELECT heartbeat_kind FROM topics WHERE id = ?", (topic_id,)).fetchone()
+    if row is not None and row["heartbeat_kind"] == HeartbeatKind.ANALYSIS:
+        return HeartbeatKind.ANALYSIS
+    return HeartbeatKind.SOURCES
+
+
 def clear_heartbeat_alert(
     conn: sqlite3.Connection,
     topic_id: int,
@@ -2014,13 +2029,16 @@ def clear_heartbeat_alert(
     generation: str | None = None,
     head_check_id: int | None = None,
 ) -> bool:
-    """Clear an outstanding source-outage alert. True only if one was set.
+    """Clear an outstanding outage alert. True only if one was set.
 
     The ``IS NOT NULL`` guard makes the recovery notice exactly-once for the same
     reason the claim makes the alert exactly-once. The caller commits. Fenced by
     the same optional lifecycle conjuncts as :func:`claim_heartbeat_alert`.
     """
-    sql = "UPDATE topics SET heartbeat_alerted_at = NULL WHERE id = ? AND heartbeat_alerted_at IS NOT NULL"
+    sql = (
+        "UPDATE topics SET heartbeat_alerted_at = NULL, heartbeat_kind = NULL "
+        "WHERE id = ? AND heartbeat_alerted_at IS NOT NULL"
+    )
     params: list = [topic_id]
     sql, params = _heartbeat_fence(sql, params, generation, head_check_id)
     cursor = conn.execute(sql, params)

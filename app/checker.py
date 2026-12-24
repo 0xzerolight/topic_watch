@@ -75,6 +75,7 @@ from app.models import (
     PendingWebhook,
     Topic,
     TopicStatus,
+    join_stage_error,
     next_attempt_at,
     to_db_utc,
 )
@@ -567,7 +568,7 @@ async def _check_topic_inner(
     # as the safe default plus a populated ``error``. Record it distinctly so a
     # broken analysis is not byte-identical to a clean "nothing new" run.
     if novelty.error:
-        result.stage_error = f"analysis_failed: {novelty.error}"
+        result.stage_error = join_stage_error(result.stage_error, f"analysis_failed: {novelty.error}")
 
     # Why this check will or will not notify, recorded truthfully on the row so
     # "we chose not to send" is never indistinguishable from "we sent" (m026).
@@ -654,8 +655,9 @@ async def _check_topic_inner(
                     # as new, and used to look identical to a clean update
                     # (TW-AUD-003).
                     knowledge_stale = True
-                    result.stage_error = (
-                        "knowledge_insufficient: findings too vague to merge; knowledge state unchanged"
+                    result.stage_error = join_stage_error(
+                        result.stage_error,
+                        "knowledge_insufficient: findings too vague to merge; knowledge state unchanged",
                     )
                     logger.warning(
                         "Topic '%s': knowledge merge refused as insufficient; baseline unchanged",
@@ -673,7 +675,9 @@ async def _check_topic_inner(
                 # re-attempts the knowledge update (no silent drift).
                 knowledge_stale = True
                 provider_outage = is_provider_failure(exc)
-                result.stage_error = f"knowledge_update_failed: {_summarize_exc(exc)}"
+                result.stage_error = join_stage_error(
+                    result.stage_error, f"knowledge_update_failed: {_summarize_exc(exc)}"
+                )
             if should_notify:
                 notification = format_notification(topic.name, novelty)
                 if knowledge_stale:
@@ -768,9 +772,8 @@ async def _check_topic_inner(
                 result.notification_error = stored.notification_error
                 result.notify_disposition = stored.notify_disposition
 
-    # Reaching analysis proves the sources are alive: clear any outstanding
-    # Silence Heartbeat (and announce the recovery once). The CheckResult was
-    # committed at the C3 boundary above, so the streak query sees it.
+    # Announce or clear an outage, of the sources or of the analysis. The CheckResult
+    # was committed at the C3 boundary above, so the streak query sees it.
     await _run_heartbeat(db_path, topic, result.id, settings)
 
     logger.info(
@@ -825,7 +828,7 @@ async def _run_heartbeat(
     check_result_id: int | None,
     settings: Settings,
 ) -> None:
-    """Announce (or clear) a source outage for this topic. Never raises.
+    """Announce (or clear) a source or analysis outage for this topic. Never raises.
 
     The heartbeat is an observability guarantee layered on top of the pipeline, so
     a failure here must not turn a recorded check into a lost one.
@@ -879,12 +882,18 @@ async def _run_heartbeat(
             # topic that recycled the rowid (AUG-020), and a decision from check N
             # must not land once check N+1 exists (AUG-131).
             if decision.kind == "alert":
+                if decision.latch_value is not None:
+                    # The latch holds a different outage that this one replaces.
+                    clear_heartbeat_alert(
+                        conn, topic.id, generation=topic.generation, head_check_id=decision.head_check_id
+                    )
                 won = claim_heartbeat_alert(
                     conn,
                     topic.id,
                     alerted_at,
                     generation=topic.generation,
                     head_check_id=decision.head_check_id,
+                    kind=decision.outage,
                 )
             else:
                 won = clear_heartbeat_alert(

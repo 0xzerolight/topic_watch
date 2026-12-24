@@ -498,8 +498,17 @@ class TestCheckResultCRUD:
         topic = create_topic(db_conn, Topic(name="Streak", description="d"))
         stamp = datetime(2026, 8, 3, 12, 0, tzinfo=UTC)
         # Identical timestamps: ordering must fall back to id DESC, not scan order.
-        for stage_error in ("sources_failed: a", None, "sources_failed: b"):
-            create_check_result(db_conn, CheckResult(topic_id=topic.id, checked_at=stamp, stage_error=stage_error))
+        for stage_error, disposition in (
+            ("sources_failed: a", None),
+            (None, "no_new_info"),
+            ("sources_failed: b", None),
+        ):
+            create_check_result(
+                db_conn,
+                CheckResult(
+                    topic_id=topic.id, checked_at=stamp, stage_error=stage_error, notify_disposition=disposition
+                ),
+            )
         db_conn.commit()
 
         ids = [row[0] for row in db_conn.execute("SELECT id FROM check_results ORDER BY id").fetchall()]
@@ -507,13 +516,13 @@ class TestCheckResultCRUD:
         # Each row travels with its id, so the heartbeat can fence its latch write
         # to the exact check it decided from.
         assert list_recent_check_stage_errors(db_conn, topic.id, limit=10) == [
-            (last, "sources_failed: b"),
-            (middle, None),
-            (first, "sources_failed: a"),
+            (last, "sources_failed: b", None),
+            (middle, None, "no_new_info"),
+            (first, "sources_failed: a", None),
         ]
         assert list_recent_check_stage_errors(db_conn, topic.id, limit=2) == [
-            (last, "sources_failed: b"),
-            (middle, None),
+            (last, "sources_failed: b", None),
+            (middle, None, "no_new_info"),
         ]
         assert list_recent_check_stage_errors(db_conn, 9999, limit=10) == []
 

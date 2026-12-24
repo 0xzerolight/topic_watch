@@ -359,11 +359,14 @@ class Topic(SQLiteModel):
     importance_threshold: int | None = None
     init_attempts: int = 0
     # Silence Heartbeat latch: when the checker last announced that this topic's
-    # sources are failing. NULL = no outstanding alert. Written only by
+    # sources, or the LLM analysis of its articles, are failing. NULL = no outstanding alert. Written only by
     # ``crud.claim_heartbeat_alert`` / ``clear_heartbeat_alert`` and intentionally
     # excluded from the create_topic/update_topic column lists (mirroring
     # CheckResult.seen_at), so a topic edit carrying a stale Topic cannot reset it.
     heartbeat_alerted_at: datetime | None = None
+    # Which of the two (a ``HeartbeatKind`` value). Same owner and same rules as the
+    # latch; NULL beside a set latch reads as 'sources'.
+    heartbeat_kind: str | None = None
     # Never-reused lifecycle identity (see ``new_generation``). Written once by
     # ``crud.create_topic`` and deliberately absent from ``update_topic``'s column
     # list, so an edit carrying a stale Topic can never rotate or blank it.
@@ -568,7 +571,9 @@ class KnowledgeRevision(SQLiteModel):
 #
 # These three mean "this check could not see the news".
 # ``analysis_failed`` / ``knowledge_update_failed`` are deliberately excluded:
-# articles were fetched, so the sources themselves are healthy.
+# articles were fetched, so the sources themselves are healthy. A check whose
+# sources failed while it re-analyzed stored articles keeps the source prefix and
+# has the later failure appended.
 SOURCE_FAILURE_PREFIXES: tuple[str, ...] = (
     "sources_failed:",
     "scrape_failed:",
@@ -588,9 +593,26 @@ def is_source_failure(stage_error: str | None) -> bool:
     return stage_error is not None and stage_error.startswith(SOURCE_FAILURE_PREFIXES)
 
 
+def join_stage_error(existing: str | None, new: str) -> str:
+    """Add a later stage's failure without losing the earlier one's prefix.
+
+    A check whose sources all failed can still analyze articles an earlier check
+    left behind. Overwriting ``sources_failed`` with what happened next made that
+    check look like proof that the sources were back.
+    """
+    return f"{existing}; {new}" if existing else new
+
+
 def is_internal_failure(stage_error: str | None) -> bool:
     """True when a check failed inside the pipeline without observing its sources."""
     return stage_error is not None and stage_error.startswith(INTERNAL_FAILURE_PREFIXES)
+
+
+class HeartbeatKind(StrEnum):
+    """What an outstanding Silence Heartbeat alert is about: ``topics.heartbeat_kind``."""
+
+    SOURCES = "sources"
+    ANALYSIS = "analysis"
 
 
 class NotifyDisposition(StrEnum):
