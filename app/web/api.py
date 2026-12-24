@@ -24,7 +24,7 @@ from app.crud import (
     update_topic,
 )
 from app.database import get_db
-from app.models import KnowledgeState, NotifyFrequency, Topic, TopicStatus, normalize_tag
+from app.models import FeedMode, KnowledgeState, NotifyDisposition, NotifyFrequency, Topic, TopicStatus, normalize_tag
 from app.web.csrf import verify_api_csrf
 from app.web.dependencies import get_db_conn, get_settings
 from app.web.findings import stored_findings
@@ -35,6 +35,8 @@ router = APIRouter(prefix="/api/v1", tags=["api"])
 
 # SQLite binds signed 64-bit integers; anything larger raises at bind time.
 _SQLITE_MAX_INT = 2**63 - 1
+
+_DIGEST_DISPOSITIONS = frozenset({NotifyDisposition.DIGEST_QUEUED, NotifyDisposition.DIGESTED})
 
 
 class CheckTriggerResponse(BaseModel):
@@ -72,6 +74,7 @@ class Finding(BaseModel):
     confidence: float | None
     relevance: float | None
     importance: int | None
+    digest: bool = Field(description="Reported in the topic's daily or weekly digest instead of its own message")
 
 
 class FindingsResponse(BaseModel):
@@ -160,8 +163,9 @@ async def api_list_findings(
 ) -> FindingsResponse:
     """New information across every topic, for polling.
 
-    Only findings whose notification was intended are listed, the same gate as the
-    dashboard's unseen badge: one that a threshold muted is not news here either.
+    Only findings the user was meant to hear about are listed: one that a threshold
+    muted is not news here either. A finding of a daily or weekly topic is listed as
+    soon as it is recorded, not when its digest goes out, and has ``digest`` set.
 
     Without ``after_id`` the newest ``limit`` findings come back. Pass ``last_id``
     as the next request's ``after_id`` to receive every later finding once. It is
@@ -171,7 +175,7 @@ async def api_list_findings(
     """
     limit = max(1, min(limit, 100))
     findings = []
-    for check, topic_name in list_findings(conn, after_id=after_id, limit=limit):
+    for check, topic_name in list_findings(conn, after_id=after_id, limit=limit, include_queued=True):
         assert check.id is not None
         novelty = stored_findings(check)
         findings.append(
@@ -186,6 +190,7 @@ async def api_list_findings(
                 confidence=novelty.confidence if novelty else None,
                 relevance=novelty.relevance if novelty else None,
                 importance=novelty.importance if novelty else None,
+                digest=check.notify_disposition in _DIGEST_DISPOSITIONS,
             )
         )
     last_id = findings[-1].id if findings else min(after_id or 0, max_check_result_id(conn) or 0)
@@ -230,6 +235,10 @@ async def api_create_topic(
 
     422 lists what is wrong with the submission; 409 means the name is taken.
     """
+    # The form keeps the URLs of a mode the user switched away from, so its validator
+    # ignores them. Here they were sent on purpose.
+    if body.feed_mode in (FeedMode.AUTO, FeedMode.EXA) and any(url.strip() for url in body.feed_urls):
+        raise HTTPException(status_code=422, detail=["feed_urls needs feed_mode manual or hybrid."])
     db_path = getattr(request.app.state, "db_path", None)
     try:
         return await create_topic_from_form(conn, body.as_form(), settings, background_tasks, db_path)

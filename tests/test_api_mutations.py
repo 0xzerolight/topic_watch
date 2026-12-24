@@ -105,6 +105,29 @@ class TestScriptAuth:
         assert await self._status(client, topic, browser) == 200
         assert await self._status(client, topic, {**browser, **SCRIPT}) == 200
 
+    async def test_a_cookie_jar_does_not_lock_the_script_out(self, client: httpx.AsyncClient, topic: Topic) -> None:
+        """A stored CSRF cookie would make the next call look like a browser's."""
+        assert (await client.get("/api/v1/topics", headers=SCRIPT)).status_code == 200
+        assert not client.cookies
+        assert await self._status(client, topic, SCRIPT) == 200
+        assert await self._status(client, topic, SCRIPT) == 200
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {},
+            {"X-Topic-Watch": "0"},
+            {**SCRIPT, "Origin": "http://test"},
+            {**SCRIPT, "Sec-Fetch-Site": "same-origin"},
+            {**SCRIPT, "Cookie": f"csrf_token={issue_token()}"},
+        ],
+    )
+    async def test_everyone_else_still_gets_the_cookie(
+        self, client: httpx.AsyncClient, headers: dict[str, str]
+    ) -> None:
+        response = await client.get("/api/v1/topics", headers=headers)
+        assert "csrf_token" in response.cookies
+
     async def test_header_does_nothing_outside_the_api(self, client: httpx.AsyncClient, topic: Topic) -> None:
         response = await client.post(f"/topics/{topic.id}/toggle-active", data={"active": "false"}, headers=SCRIPT)
         assert response.status_code == 403
@@ -264,3 +287,35 @@ class TestCreateTopic:
     @pytest.mark.parametrize("body", [{"name": "x"}, {**_BODY, "description": ""}, {**_BODY, "mute_term": ["typo"]}])
     async def test_malformed_body_is_a_422(self, client: httpx.AsyncClient, body: dict) -> None:
         assert (await client.post("/api/v1/topics", json=body, headers=SCRIPT)).status_code == 422
+
+    @pytest.mark.parametrize(
+        ("content", "content_type", "loc"),
+        [
+            (
+                b'{"name": "x", "description": "d", "confidence_threshold": NaN, "extra": NaN}',
+                "application/json",
+                "extra",
+            ),
+            (b"\xff\xfe", "text/plain", None),
+        ],
+    )
+    async def test_a_value_json_cannot_carry_is_still_a_422(
+        self, client: httpx.AsyncClient, content: bytes, content_type: str, loc: str | None
+    ) -> None:
+        headers = {**SCRIPT, "Content-Type": content_type}
+        response = await client.post("/api/v1/topics", content=content, headers=headers)
+        assert response.status_code == 422
+        (error,) = response.json()["detail"]
+        assert error.keys() == {"type", "loc", "msg"}
+        assert error["loc"] == (["body", loc] if loc else ["body"])
+
+    @pytest.mark.parametrize("mode", [{}, {"feed_mode": "auto"}, {"feed_mode": "exa"}])
+    async def test_feed_urls_need_a_mode_that_reads_them(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection, mode: dict[str, str]
+    ) -> None:
+        app.dependency_overrides[get_settings] = lambda: _settings(exa=ExaSettings(enabled=True, api_key="exa-key"))
+        body = {**_BODY, **mode, "feed_urls": ["https://example.com/feed.xml"]}
+        response = await client.post("/api/v1/topics", json=body, headers=SCRIPT)
+        assert response.status_code == 422
+        assert response.json()["detail"] == ["feed_urls needs feed_mode manual or hybrid."]
+        assert get_topic_by_name(db_conn, "Scripted") is None

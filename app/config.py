@@ -276,12 +276,13 @@ class NotificationSettings(BaseModel):
 
         Commenting out every list item leaves ``urls:`` with a null value, and a
         single target is easily written without the dash. Both used to fail
-        validation, which stops the app from starting.
+        validation, which stops the app from starting. A blank entry is no target
+        either: kept, it would be a delivery that fails on every alert.
         """
-        if value is None:
-            return []
-        if isinstance(value, str):
-            return [value]
+        if value is None or isinstance(value, str):
+            value = [value]
+        if isinstance(value, list):
+            return [item for item in value if item is not None and str(item).strip()]
         return value
 
     @field_validator("urls", "webhook_urls", mode="after")

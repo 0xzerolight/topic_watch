@@ -192,7 +192,10 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
 async def validation_exception_handler(request: Request, exc: RequestValidationError) -> HTMLResponse | JSONResponse:
     """Render validation errors as HTML for browsers, JSON for API clients."""
     if _wants_json(request):
-        return JSONResponse({"detail": exc.errors()}, status_code=422)
+        # Only these keys: ``input`` and ``ctx`` echo the request, and can hold bytes or
+        # NaN, which JSON cannot carry.
+        detail = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
+        return JSONResponse({"detail": detail}, status_code=422)
 
     from app import __version__
 

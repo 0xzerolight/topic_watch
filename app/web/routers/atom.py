@@ -98,6 +98,12 @@ def build_atom_feed(topic: Topic, checks: list[CheckResult]) -> bytes:
     return _XML_ILLEGAL_RE.sub("", xml).encode()
 
 
+def _not_found() -> PlainTextResponse:
+    """Plain text, not the HTML error page: that one carries a CSRF token and the app
+    version, and this answer can go to anyone."""
+    return PlainTextResponse("Not found\n", status_code=404, headers=_HEADERS)
+
+
 @router.get("/atom/{token}.xml")
 async def atom_feed(
     request: Request,
@@ -107,9 +113,7 @@ async def atom_feed(
     """The newest findings of the topic this token names, as an Atom feed."""
     topic = get_topic_by_feed_token(conn, token)
     if topic is None:
-        # Plain text, not the HTML error page: that one carries a CSRF token and
-        # the app version, and this answer can go to anyone.
-        return PlainTextResponse("Not found\n", status_code=404, headers=_HEADERS)
+        return _not_found()
 
     checks = [check for check, _ in reversed(list_findings(conn, topic_id=topic.id, limit=_MAX_ENTRIES))]
     last_modified = format_datetime(checks[0].checked_at if checks else topic.created_at, usegmt=True)
@@ -120,6 +124,12 @@ async def atom_feed(
     if request.headers.get("if-modified-since") == last_modified:
         return Response(status_code=304, headers=headers)
     return Response(build_atom_feed(topic, checks), media_type="application/atom+xml", headers=headers)
+
+
+@router.get("/atom/{rest:path}", include_in_schema=False)
+async def atom_not_found(rest: str) -> PlainTextResponse:
+    """Any other path under ``/atom/``. Must stay registered after ``atom_feed``."""
+    return _not_found()
 
 
 @router.post("/topics/{topic_id}/feed/{action}", dependencies=[Depends(verify_csrf)])

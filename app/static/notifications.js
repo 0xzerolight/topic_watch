@@ -111,7 +111,9 @@
     function refreshTopicRow(topicId) {
         var row = document.getElementById("topic-" + topicId);
         if (row && window.htmx) {
-            window.htmx.ajax("GET", "/topics/" + topicId + "/row", { target: row, swap: "outerHTML" });
+            // Without a source, htmx issues the request from <body>: every indicator on the
+            // page lights up, and of several refreshes at once only two are ever sent.
+            window.htmx.ajax("GET", "/topics/" + topicId + "/row", { source: row, target: row, swap: "outerHTML" });
         }
     }
 
@@ -135,7 +137,8 @@
             refreshTopicRow(finding.topic_id);
         });
 
-        var fresh = data.findings.filter(function (finding) { return finding.id > announced; });
+        // A digest finding is reported by its topic's digest, not by an alert of its own.
+        var fresh = data.findings.filter(function (finding) { return finding.id > announced && !finding.digest; });
         if (fresh.length > FINDINGS_BURST) {
             show("Topic Watch", fresh.length + " new findings", { url: "/", tag: "findings-" + data.last_id });
             return;

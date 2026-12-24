@@ -118,10 +118,11 @@ class TestFeedContent:
         assert "PRIVATE" not in body
         assert "tok-1" not in body
 
-    async def test_same_gate_as_findings_and_this_topic_only(self, client, db_conn, topic) -> None:
+    async def test_same_gate_as_the_unseen_badge_and_this_topic_only(self, client, db_conn, topic) -> None:
         other = crud.create_topic(db_conn, Topic(name="Other", description="d", status=TopicStatus.READY))
         _finding(db_conn, other, summary="other topic")
         _finding(db_conn, topic, summary="muted", disposition=NotifyDisposition.SUPPRESSED_IMPORTANCE)
+        _finding(db_conn, topic, summary="queued", disposition=NotifyDisposition.DIGEST_QUEUED)
         _finding(db_conn, topic, summary="kept")
         assert [e.findtext("a:title", namespaces=NS) for e in await _entries(client)] == ["kept"]
 
@@ -186,6 +187,14 @@ class TestCapabilityUrl:
     async def test_disabled_feed_is_404(self, client, db_conn, topic) -> None:
         crud.set_topic_feed_token(db_conn, topic.id, None)
         assert (await client.get("/atom/tok-1.xml")).status_code == 404
+
+    @pytest.mark.parametrize("path", ["", "tok-1", "tok-1.rss", "a/b.xml", "tok-1.xml/"])
+    async def test_every_other_path_is_the_same_plain_404(self, client, topic, path) -> None:
+        response = await client.get(f"/atom/{path}", headers={"Accept": "text/html"})
+        assert response.status_code == 404
+        assert response.headers["content-type"].startswith("text/plain")
+        assert response.headers["cache-control"] == "private, no-cache"
+        assert response.text == "Not found\n"
 
     @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
     async def test_get_only(self, client, topic, method) -> None:
@@ -272,6 +281,11 @@ class TestTokenStaysPrivate:
         assert "tok-1" not in response.text
         assert "/atom/***" in caplog.text
         assert "tok-1" not in caplog.text
+
+    def test_topic_repr(self, db_conn, topic) -> None:
+        loaded = crud.get_topic(db_conn, topic.id)
+        assert loaded is not None and loaded.feed_token == "tok-1"
+        assert "tok-1" not in repr(loaded)
 
     def test_redact_url(self) -> None:
         token = "A" * 43

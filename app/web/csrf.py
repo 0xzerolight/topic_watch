@@ -76,6 +76,16 @@ def token_payload(value: str) -> str | None:
     return payload if hmac.compare_digest(signature, expected) else None
 
 
+def _is_script_request(request: Request) -> bool:
+    """True for the script header with nothing only a browser sends; see verify_api_csrf."""
+    return (
+        request.headers.get(SCRIPT_HEADER) == SCRIPT_HEADER_VALUE
+        and COOKIE_NAME not in request.cookies
+        and "origin" not in request.headers
+        and "sec-fetch-site" not in request.headers
+    )
+
+
 class CSRFMiddleware(BaseHTTPMiddleware):
     """Issues, upgrades and re-sends the signed CSRF token cookie."""
 
@@ -100,8 +110,10 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         # flipping secure_cookies rewrites the attribute on a cookie the browser
         # already holds instead of waiting for it to expire (AUG-018). Static
         # assets are skipped: they are cacheable and carry no token. So are Atom
-        # feeds, which go to readers that have no business with the console.
-        if not request.url.path.startswith(("/static/", "/atom/")):
+        # feeds, which go to readers that have no business with the console, and
+        # scripts: one with a cookie jar would send the cookie back on its next
+        # call, and verify_api_csrf would refuse that call.
+        if not request.url.path.startswith(("/static/", "/atom/")) and not _is_script_request(request):
             secure = getattr(getattr(request.app.state, "settings", None), "secure_cookies", False)
             response.set_cookie(
                 COOKIE_NAME,
@@ -162,11 +174,6 @@ async def verify_api_csrf(request: Request) -> None:
     content: an empty or ``null`` Origin is a browser too. Use only on
     ``/api/v1/`` routes.
     """
-    if (
-        request.headers.get(SCRIPT_HEADER) == SCRIPT_HEADER_VALUE
-        and COOKIE_NAME not in request.cookies
-        and "origin" not in request.headers
-        and "sec-fetch-site" not in request.headers
-    ):
+    if _is_script_request(request):
         return
     await verify_csrf(request)

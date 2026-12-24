@@ -12,6 +12,7 @@ from app.crud import (
     create_check_result,
     create_topic,
     get_feed_health,
+    get_topic_by_name,
     upsert_feed_health_failure,
     upsert_feed_health_success,
 )
@@ -229,6 +230,22 @@ class TestRetryNow:
         health = get_feed_health(db_conn, self._URL)
         assert health is not None and health.consecutive_failures == 0
         assert health.last_error_message == "boom"
+
+    async def test_the_topic_page_does_not_call_it_healthy_yet(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        self._back_off(db_conn)
+        await client.post("/feeds/retry", data={"feed_url": self._URL})
+        topic = get_topic_by_name(db_conn, "Dead Feed Owner")
+        assert topic is not None
+
+        waiting = (await client.get(f"/topics/{topic.id}/feed-source")).text
+        assert "Awaiting retry" in waiting
+        assert "Healthy" not in waiting
+
+        upsert_feed_health_success(db_conn, self._URL)
+        db_conn.commit()
+        assert "Healthy" in (await client.get(f"/topics/{topic.id}/feed-source")).text
 
     async def test_an_unknown_feed_creates_no_row(self, client: httpx.AsyncClient, db_conn: sqlite3.Connection) -> None:
         response = await client.post("/feeds/retry", data={"feed_url": "https://nobody.example/feed"})

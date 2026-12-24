@@ -1180,8 +1180,13 @@ def list_findings(
     topic_id: int | None = None,
     after_id: int | None = None,
     limit: int = 50,
+    include_queued: bool = False,
 ) -> list[tuple[CheckResult, str]]:
     """Findings (see :data:`_FINDING_SQL`) with their topic's name, oldest first.
+
+    ``include_queued`` adds the ones still waiting for their topic's digest. A
+    caller that keeps an ``after_id`` cursor needs it: by the time the digest goes
+    out, the finding's id is below the cursor.
 
     With ``after_id`` the page starts right after that check id, so a caller that
     passes the last id it saw walks every finding exactly once however many landed
@@ -1191,6 +1196,8 @@ def list_findings(
     """
     where = [_FINDING_SQL]
     params: list = [*_FINDING_PARAMS]
+    if include_queued:
+        where = [f"({_FINDING_SQL} OR (has_new_info = 1 AND notify_disposition = 'digest_queued'))"]
     if topic_id is not None:
         where.append("cr.topic_id = ?")
         params.append(topic_id)
