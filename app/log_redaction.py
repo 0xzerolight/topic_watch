@@ -11,6 +11,7 @@ string, and any long path segments that are likely the secret.
 """
 
 import hashlib
+import re
 from urllib.parse import urlparse
 
 # Path segments shorter than this are treated as routing context (e.g.
@@ -35,6 +36,15 @@ _MAX_PREFIX_SEGMENTS = 2
 # before ever sending one (SSRF-gated in ``_generic_http_target``), so their
 # host is a genuine server address, not a token.
 _HTTP_SCHEMES = frozenset({"http", "https", "json", "jsons", "form", "forms", "xml", "xmls"})
+
+# Everything after ``/atom/`` in a request path: the segment is a topic's feed token,
+# the only thing protecting that feed. Unanchored, for an app served under a prefix.
+_FEED_PATH_RE = re.compile(r"/atom/.+", re.DOTALL)
+
+
+def redact_feed_path(path: str) -> str:
+    """Return a request path with an Atom feed token masked, for logging."""
+    return _FEED_PATH_RE.sub("/atom/***", path)
 
 
 def _scheme_fingerprint(scheme: str, url: str) -> str:

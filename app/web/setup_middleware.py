@@ -3,7 +3,9 @@
 from starlette.responses import JSONResponse, RedirectResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-ALLOWED_PREFIXES = ("/setup", "/health", "/static")
+# /atom: a feed reader polls it unattended, and it only needs the database. A
+# redirect would hand the setup form to whoever holds a feed link.
+ALLOWED_PREFIXES = ("/setup", "/health", "/static", "/atom")
 
 API_PREFIX = "/api"
 
@@ -31,8 +33,8 @@ def _is_api(path: str) -> bool:
 class SetupRedirectMiddleware:
     """Redirects all HTTP requests to /setup when app.state.setup_required is True.
 
-    Exempt paths: /setup, /health, /static and their sub-paths (so the setup
-    page itself, health checks, and CSS/JS assets still work). Matching is
+    Exempt paths: /setup, /health, /static, /atom and their sub-paths (so the
+    setup page itself, health checks, CSS/JS assets and Atom feeds still work). Matching is
     segment-aware: /setupx, /healthz, /static-leak are not exempt.
 
     Unsafe methods redirect with 303, not 307: 307 preserves the method and the

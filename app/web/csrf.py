@@ -93,8 +93,9 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         # Re-sent on every response rather than only when newly minted, so that
         # flipping secure_cookies rewrites the attribute on a cookie the browser
         # already holds instead of waiting for it to expire (AUG-018). Static
-        # assets are skipped: they are cacheable and carry no token.
-        if not request.url.path.startswith("/static/"):
+        # assets are skipped: they are cacheable and carry no token. So are Atom
+        # feeds, which go to readers that have no business with the console.
+        if not request.url.path.startswith(("/static/", "/atom/")):
             secure = getattr(getattr(request.app.state, "settings", None), "secure_cookies", False)
             response.set_cookie(
                 COOKIE_NAME,
