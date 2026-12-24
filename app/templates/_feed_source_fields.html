@@ -30,6 +30,7 @@
             <label for="feed_urls">RSS Feed URLs (one per line)</label>
             <textarea id="feed_urls" name="feed_urls" rows="4"
                       placeholder="https://example.com/feed.xml">{{ current_feed_urls }}</textarea>
+            <small class="help">A site address works too: Validate URLs finds its feed. It also knows the feeds of a GitHub repository, a YouTube channel (its /channel/ address), an arXiv category and Hacker News.</small>
         </div>
         <button type="button"
                 hx-post="/feeds/validate"

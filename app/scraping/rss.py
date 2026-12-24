@@ -343,6 +343,16 @@ def _parse_entry(raw_entry: dict, source_feed: str) -> FeedEntry | None:
     )
 
 
+def is_feed_document(response: httpx.Response) -> bool:
+    """True when a fetched document is RSS or Atom, whatever its media type claims.
+
+    feedparser sets ``version`` only for a document it recognised. CPU-bound, so
+    callers run it in a worker thread.
+    """
+    parsed = feedparser.parse(io.BytesIO(response.content), response_headers=_parser_headers(response))
+    return bool(parsed.get("version"))
+
+
 def _parse_body(response: httpx.Response, feed_url: str) -> tuple[feedparser.FeedParserDict, list[FeedEntry]]:
     """Parse a feed document and its entries. CPU-bound, so it runs in a worker thread."""
     # A stream, never the bytes themselves: feedparser first tries to open() a bytes
@@ -524,7 +534,7 @@ async def fetch_feed_outcome(
                             "Feed parse error (bozo) with no entries: %s — %s", redact_url(feed_url), bozo_exc
                         )
                         _report(health_callback, feed_url, FetchStatus.FAILED, f"Feed parse error: {bozo_exc}")
-                        return FeedFetchResult(status=FetchStatus.FAILED)
+                        return FeedFetchResult(status=FetchStatus.FAILED, not_a_feed=not getattr(parsed, "version", ""))
                     logger.debug(
                         "Feed flagged bozo but %d entries recovered: %s — %s",
                         len(entries),
@@ -537,7 +547,7 @@ async def fetch_feed_outcome(
                 if not parsed.entries and not getattr(parsed, "version", ""):
                     logger.warning("Not an RSS/Atom feed: %s", redact_url(feed_url))
                     _report(health_callback, feed_url, FetchStatus.FAILED, "Not an RSS/Atom feed")
-                    return FeedFetchResult(status=FetchStatus.FAILED)
+                    return FeedFetchResult(status=FetchStatus.FAILED, not_a_feed=True)
                 status = _classify_parsed_feed(feed_url, len(parsed.entries), entries)
                 if status.is_source_failure:
                     _report(

@@ -595,6 +595,9 @@ class FeedFetchResult:
 
     entries: list[FeedEntry] = field(default_factory=list)
     status: FetchStatus = FetchStatus.EMPTY
+    not_a_feed: bool = False
+    """The source answered with a document that is not RSS or Atom, a web page
+    typically. Tells a wrong address apart from a feed that is down or broken."""
 
 
 @dataclass(frozen=True)
