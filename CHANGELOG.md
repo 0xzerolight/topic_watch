@@ -15,6 +15,8 @@ reliable signal of change scope; historical tags are not renumbered.
 - Digest Mode. A topic can collect its findings and send them as one message, daily or weekly (Mondays), at 08:00 in the server's time zone (UTC in Docker unless `TZ` is set). Webhooks stay instant, and Notify on a queued finding sends it at once
 - Conditional notify routing. A notification URL can carry a tag (`phone=ntfy://...`) and a topic can set a minimum importance per tag, so only its more important findings reach those targets. Untagged targets, outage alerts and the budget alert go everywhere
 - Monthly LLM token limit (`llm_monthly_token_limit`, default 0 = no limit). When a UTC calendar month reaches it, scheduled checks and research of new topics pause until the next month, with one alert and a dashboard banner. Check Now, the API and the CLI still run
+- "Automatic + my feeds" mode, which checks the news search and a topic's own feeds together. OPML exports keep the mode
+- Paste a site address as a feed URL and Validate URLs finds its feed. It also knows the feeds of GitHub repositories, YouTube channels, arXiv categories and Hacker News
 - Mute Filter. Per-topic title keywords; a matching feed entry is dropped before it is stored or analyzed
 - Per-topic search query that replaces the one built from the topic name and description, for Bing News, Google News and Exa
 - Per-topic Atom feed of findings behind a secret link, off by default. Turn it on from the topic page; Rotate and Disable revoke the old link
