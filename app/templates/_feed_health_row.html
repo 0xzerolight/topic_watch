@@ -21,7 +21,9 @@
         {% endif %}
     </td>
     <td class="cell-stack" data-label="Health">
-        {%- if feed.consecutive_failures == 0 -%}
+        {%- if feed.consecutive_failures == 0 and feed.last_error_at and (not feed.last_success_at or feed.last_error_at > feed.last_success_at) -%}
+            {{ feed_status("degraded", "The last fetch did not succeed; the next check tries again", "Awaiting retry") }}
+        {%- elif feed.consecutive_failures == 0 -%}
             {{ feed_status("healthy", "Healthy") }}
         {%- elif feed.consecutive_failures <= 2 -%}
             {{ feed_status("degraded", "Degraded (%d consecutive failures)" % feed.consecutive_failures) }}
@@ -41,6 +43,11 @@
         {% set backoff = backoff_map.get(feed.feed_url) if backoff_map is defined else None %}
         {% if backoff %}
             <span title="Persistently failing — automatically backing off, then retried">Backing off ({{ backoff }})</span>
+            <form method="post" action="/feeds/retry" style="margin: 0;">
+                <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+                <input type="hidden" name="feed_url" value="{{ feed.feed_url }}">
+                <button type="submit" class="btn-sm outline secondary" aria-label="Retry {{ feed.feed_url|feed_source_name }} now" title="Ends the backoff; the topic's next check fetches this feed">Retry now</button>
+            </form>
         {% else %}
             -
         {% endif %}

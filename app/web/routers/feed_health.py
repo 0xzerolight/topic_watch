@@ -5,11 +5,11 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, Form, Request
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.config import Settings
-from app.crud import list_all_feed_health, list_topics
+from app.crud import clear_feed_failure_streak, list_all_feed_health, list_topics
 from app.feed_backoff import feed_backoff_until
 from app.models import FeedHealth, FeedMode, Topic
 from app.scraping.exa import exa_search_endpoint
@@ -100,6 +100,18 @@ async def feed_health_page(
         "feed_health.html",
         {"rows": rows, "backoff_map": backoff_map},
     )
+
+
+@router.post("/feeds/retry", dependencies=[Depends(verify_csrf)])
+async def retry_feed(
+    feed_url: str = Form(...),
+    conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
+):
+    """End a feed's backoff, so the next check of its topic fetches it again."""
+    if not clear_feed_failure_streak(conn, feed_url):
+        raise HTTPException(status_code=404, detail="Feed not found")
+    conn.commit()
+    return RedirectResponse(url="/feeds", status_code=303)
 
 
 _MAX_VALIDATION_ERROR_CHARS = 150

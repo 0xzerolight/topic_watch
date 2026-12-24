@@ -1730,6 +1730,16 @@ def upsert_feed_health_aborted(conn: sqlite3.Connection, feed_url: str, error_ms
     )
 
 
+def clear_feed_failure_streak(conn: sqlite3.Connection, feed_url: str) -> bool:
+    """Lift a feed's backoff so its next check fetches it. False when untracked.
+
+    Backoff is derived from the streak alone, so zeroing it is all there is to do.
+    The last error stays: the feed has not succeeded, it is only allowed to try.
+    """
+    cursor = conn.execute("UPDATE feed_health SET consecutive_failures = 0 WHERE feed_url = ?", (feed_url,))
+    return cursor.rowcount == 1
+
+
 def get_feed_health(conn: sqlite3.Connection, feed_url: str) -> FeedHealth | None:
     """Get health info for a specific feed URL."""
     row = conn.execute("SELECT * FROM feed_health WHERE feed_url = ?", (feed_url,)).fetchone()
