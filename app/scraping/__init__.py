@@ -65,13 +65,15 @@ _CONTENT_FETCH_CONCURRENCY = 3
 _CUTOFF_MARGIN = timedelta(hours=48)
 """Slack around the publication cutoff, for stories a feed carries late."""
 
-_CJK = (
+_UNSPACED = (
     r"\u1100-\u11ff\u3005-\u3007\u3040-\u30ff\u3400-\u4dbf"
     r"\u4e00-\u9fff\uac00-\ud7ff\uf900-\ufaff\U00020000-\U0003ffff"
+    r"\u0e00-\u0eff\u1000-\u109f\ua9e0-\ua9ff\uaa60-\uaa7f\u1780-\u17ff"
 )
-"""Regex class body for Han, kana and Hangul."""
+"""Regex class body for scripts matched without word boundaries: Han, kana and
+Hangul, then Thai, Lao, Burmese and Khmer."""
 
-_WORD = rf"[^\W{_CJK}]"
+_WORD = rf"[^\W{_UNSPACED}]"
 """Regex for one word character of a script that separates words."""
 
 
@@ -329,13 +331,13 @@ def _mute_pattern(term: str) -> str:
     """The regex source for one mute term: escaped literal text, whole words only.
 
     A boundary is asked for only where the term itself ends in a word character,
-    so "c++" and ".com" still match. A CJK character beside the term counts as a
+    so "c++" and ".com" still match. An ``_UNSPACED`` character beside the term counts as a
     boundary, and a term containing one matches anywhere, because those scripts
     put no spaces between words.
     """
     text = _mute_text(term)
     pattern = re.escape(text)
-    if re.search(f"[{_CJK}]", text):
+    if re.search(f"[{_UNSPACED}]", text):
         return pattern
     before = f"(?<!{_WORD})" if re.match(_WORD, text) else ""
     after = f"(?!{_WORD})" if re.match(_WORD, text[-1:]) else ""

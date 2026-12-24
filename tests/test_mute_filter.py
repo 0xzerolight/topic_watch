@@ -40,6 +40,11 @@ class TestMuteMatching:
             ("Acme Widget™ review", "widget"),
             ("Acme Widget℠ Pro review", "Widget Pro"),
             ("Acme Widget review", "Widget™"),
+            ("ข่าวลือเรื่องใหม่วันนี้", "เรื่องใหม่"),
+            ("ข่าวiPhoneใหม่", "iphone"),
+            ("ຂ່າວລືເລື່ອງໃໝ່ມື້ນີ້", "ເລື່ອງໃໝ່"),
+            ("ព័ត៌មានថ្មីថ្ងៃនេះ", "ថ្មី"),
+            ("ယနေ့သတင်းအသစ်များ", "သတင်း"),
         ],
     )
     def test_matches(self, title: str, term: str) -> None:
