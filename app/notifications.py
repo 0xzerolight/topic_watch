@@ -6,6 +6,7 @@ come from the application settings (Apprise URL format).
 
 import asyncio
 import logging
+import re
 from datetime import datetime
 from urllib.parse import urlparse, urlunparse
 
@@ -20,7 +21,7 @@ from app.config import Settings
 # scheme+host form against secret leakage. Re-exported so existing
 # ``from app.notifications import redact_url`` call sites keep working.
 from app.log_redaction import redact_url as redact_url
-from app.models import NotificationDelivery
+from app.models import NOTIFY_TAG_PATTERN, NotificationDelivery
 from app.url_validation import validate_outbound_url
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,37 @@ _GENERIC_HTTP_SCHEMES: dict[str, str] = {
     "xml": "http",
     "xmls": "https",
 }
+
+
+# ``tag=url``. A real Apprise URL is never read as tagged: it has a ``:`` before any
+# ``=`` of its own, and the tag grammar has no ``:``.
+_TAGGED_TARGET = re.compile(rf"\s*({NOTIFY_TAG_PATTERN.pattern})\s*=\s*(.*)")
+
+
+def split_target(line: str) -> tuple[str | None, str]:
+    """Split a ``notifications.urls`` line into its optional tag and the bare Apprise URL.
+
+    Every reader of that list goes through here: with the tag still on it, the line
+    is not a URL.
+    """
+    match = _TAGGED_TARGET.fullmatch(line)
+    return (match[1], match[2]) if match else (None, line)
+
+
+def route_targets(lines: list[str], rules: dict[str, int], importance: int | None) -> list[str]:
+    """The bare URLs a finding of ``importance`` goes to, under a topic's ``notify_rules``.
+
+    A rule is the lowest importance its tag receives. An untagged target, and a tag
+    without a rule, receive everything. ``importance=None`` is a message without a
+    rating, such as an outage alert, and goes to every target. So does a finding the
+    rules would send nowhere: they pick a channel, they do not mute the topic.
+    """
+    targets = [split_target(line) for line in lines]
+    chosen = [
+        url for tag, url in targets if tag is None or importance is None or importance >= rules.get(tag, importance)
+    ]
+    # Two tags can name the same URL, which still gets one message.
+    return list(dict.fromkeys(chosen or [url for _, url in targets]))
 
 
 def _generic_http_target(url: str) -> str | None:
@@ -154,7 +186,14 @@ def _fit(text: str, limit: int) -> str:
     return text[: limit - len(_TRUNCATION_SUFFIX)] + _TRUNCATION_SUFFIX
 
 
-def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple[str, str]:
+def topic_link(topic_url: str | None) -> str:
+    """The closing lines that link a message body to its topic, or nothing."""
+    return f"\n\n{topic_url}" if topic_url else ""
+
+
+def format_notification(
+    topic_name: str, novelty_result: NoveltyResult, topic_url: str | None = None
+) -> tuple[str, str]:
     """Format a NoveltyResult into a bounded notification title and body.
 
     The LLM contract puts no length bound on the summary, the fact list or the
@@ -178,6 +217,7 @@ def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple
     Args:
         topic_name: The name of the topic.
         novelty_result: A NoveltyResult with has_new_info=True.
+        topic_url: Link that ends the body (``Settings.topic_url``), if any.
 
     Returns:
         Tuple of (title, body) strings, each within its channel-limit constant.
@@ -201,6 +241,8 @@ def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple
     parts: list[str] = []
     used = 0
     omitted = False
+    link = topic_link(topic_url)
+    budget = max(budget - len(link), 0)
 
     if novelty_result.summary:
         summary = _fit(novelty_result.summary, budget)
@@ -232,7 +274,7 @@ def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple
         parts.extend(["", _OMISSION_LINE])
     parts.extend(footer)
 
-    return title, "\n".join(parts)
+    return title, "\n".join(parts) + link
 
 
 # The least room worth giving one finding in a digest, and its summary: below these
@@ -406,7 +448,7 @@ async def send_notification_per_url(
         One NotificationDelivery per attempted URL (empty if none configured).
         Never raises.
     """
-    urls = [url] if url is not None else list(settings.notifications.urls)
+    urls = [url] if url is not None else [split_target(line)[1] for line in settings.notifications.urls]
     if not urls:
         logger.debug("No notification URLs configured, skipping notification")
         return []

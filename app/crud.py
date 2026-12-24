@@ -1095,7 +1095,8 @@ def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None
                           GROUP BY url)
            UNION ALL
            SELECT url, status, last_error FROM pending_webhooks
-            WHERE id IN (SELECT MAX(id) FROM pending_webhooks WHERE check_result_id = :check_id GROUP BY url)""",
+            WHERE id IN (SELECT MAX(id) FROM pending_webhooks
+                          WHERE check_result_id = :check_id AND kind = :kind GROUP BY url)""",
         {"check_id": check_result_id, "kind": NotificationKind.NOVELTY.value},
     ).fetchall()
     if not rows:
@@ -1577,6 +1578,22 @@ def list_sent_heartbeat_alert_targets(conn: sqlite3.Connection, topic_id: int, l
     return {row["url"] for row in rows}
 
 
+def list_sent_heartbeat_alert_webhooks(conn: sqlite3.Connection, topic_id: int, latch_value: str | None) -> set[str]:
+    """``list_sent_heartbeat_alert_targets`` for the webhook endpoints.
+
+    Apart rather than merged: one URL can be configured in both lists, and an alert
+    that reached it one way does not address the recovery on the other.
+    """
+    if latch_value is None:
+        return set()
+    rows = conn.execute(
+        "SELECT DISTINCT url FROM pending_webhooks "
+        "WHERE topic_id = ? AND kind = ? AND latch_value = ? AND status = 'sent'",
+        (topic_id, NotificationKind.HEARTBEAT_ALERT.value, latch_value),
+    ).fetchall()
+    return {row["url"] for row in rows}
+
+
 def reset_all_heartbeat_state(conn: sqlite3.Connection) -> int:
     """Clear every latch and revoke every queued heartbeat message. NO commit.
 
@@ -1596,11 +1613,16 @@ def reset_all_heartbeat_state(conn: sqlite3.Connection) -> int:
         f"WHERE status = 'pending' AND kind IN ({placeholders})",
         HEARTBEAT_INTENT_KINDS,
     )
+    conn.execute(
+        "UPDATE pending_webhooks SET status = 'revoked', claimed_at = NULL, claim_token = NULL "
+        f"WHERE status = 'pending' AND kind IN ({placeholders})",
+        HEARTBEAT_INTENT_KINDS,
+    )
     return cleared
 
 
 def revoke_heartbeat_intents(conn: sqlite3.Connection, topic_id: int, kinds: tuple[str, ...]) -> int:
-    """Revoke a topic's undelivered heartbeat intents of the given kinds.
+    """Revoke a topic's undelivered heartbeat intents of the given kinds, webhooks included.
 
     A queued outage alert that has not left yet must not be delivered after the
     recovery that contradicts it, and neither survives the feature being switched
@@ -1610,12 +1632,17 @@ def revoke_heartbeat_intents(conn: sqlite3.Connection, topic_id: int, kinds: tup
     if not kinds:
         return 0
     placeholders = ",".join("?" for _ in kinds)
-    cursor = conn.execute(
+    revoked = conn.execute(
         "UPDATE pending_notifications SET status = 'revoked', claimed_at = NULL, claim_token = NULL "
         f"WHERE topic_id = ? AND status = 'pending' AND kind IN ({placeholders})",
         (topic_id, *kinds),
-    )
-    return cursor.rowcount
+    ).rowcount
+    revoked += conn.execute(
+        "UPDATE pending_webhooks SET status = 'revoked', claimed_at = NULL, claim_token = NULL "
+        f"WHERE topic_id = ? AND status = 'pending' AND kind IN ({placeholders})",
+        (topic_id, *kinds),
+    ).rowcount
+    return revoked
 
 
 def _live_claim_exclusion(live_tokens: Sequence[str]) -> tuple[str, list[str]]:
@@ -1696,10 +1723,10 @@ def delete_old_delivery_intents(conn: sqlite3.Connection, days: int) -> int:
     still owes a run (AUG-286). The accepted-check ledger ages out on the same
     daily tick as the delivery ledger, so it needs no job and no window of its own.
 
-    One terminal row outlives the window: a delivered heartbeat alert whose outage is
-    still open. The recovery notice goes to the targets that row names
-    (``list_sent_heartbeat_alert_targets``), so pruning it at 30 days made the end of
-    every longer outage silent. It ages out normally once the latch is cleared.
+    One terminal row per target outlives the window: a delivered heartbeat alert whose
+    outage is still open. The recovery notice goes to the targets those rows name
+    (``list_sent_heartbeat_alert_targets`` and its webhook twin), so pruning them at 30 days made the end of
+    every longer outage silent. They age out normally once the latch is cleared.
     """
     cutoff = to_db_utc(datetime.now(UTC) - timedelta(days=days))
     removed = conn.execute(
@@ -1712,8 +1739,13 @@ def delete_old_delivery_intents(conn: sqlite3.Connection, days: int) -> int:
         (cutoff, NotificationKind.HEARTBEAT_ALERT.value),
     ).rowcount
     removed += conn.execute(
-        "DELETE FROM pending_webhooks WHERE status IN ('sent', 'abandoned', 'revoked') AND created_at < ?",
-        (cutoff,),
+        """DELETE FROM pending_webhooks
+            WHERE status IN ('sent', 'abandoned', 'revoked') AND created_at < ?
+              AND NOT (status = 'sent' AND kind = ? AND EXISTS (
+                  SELECT 1 FROM topics
+                   WHERE topics.id = pending_webhooks.topic_id
+                     AND topics.heartbeat_alerted_at = pending_webhooks.latch_value))""",
+        (cutoff, NotificationKind.HEARTBEAT_ALERT.value),
     ).rowcount
     removed += conn.execute(
         "DELETE FROM check_intents WHERE status IN ('done', 'abandoned') AND created_at < ?",
@@ -1729,9 +1761,10 @@ def delete_old_delivery_intents(conn: sqlite3.Connection, days: int) -> int:
 
 _WEBHOOK_INTENT_INSERT = """INSERT INTO pending_webhooks
     (topic_id, check_result_id, url, payload, created_at, retry_count,
-     max_retries, status, next_attempt_at, last_error)
+     max_retries, status, next_attempt_at, last_error, kind, latch_value)
     VALUES (:topic_id, :check_result_id, :url, :payload, :created_at,
-     :retry_count, :max_retries, :status, :next_attempt_at, :last_error)"""
+     :retry_count, :max_retries, :status, :next_attempt_at, :last_error, :kind,
+     :latch_value)"""
 
 _WEBHOOK_DUE = "status = 'pending' AND retry_count < max_retries AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
 

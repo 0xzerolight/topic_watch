@@ -378,6 +378,8 @@ def _render_config(settings: Settings) -> list[str]:
     key via a *denylist* (``_SECRET_CONFIG_KEYS``), so a newly-added setting is
     surfaced automatically rather than silently dropped from bug reports.
     """
+    from app.notifications import split_target
+
     lines: list[str] = []
     llm = settings.llm
     lines.append(f"  llm.model: {llm.model or '(unset)'}")
@@ -398,7 +400,7 @@ def _render_config(settings: Settings) -> list[str]:
         lines.append(f"  exa.base_url: {redact_url(exa.base_url)}")
 
     for label, urls in (
-        ("notifications.urls", settings.notifications.urls),
+        ("notifications.urls", [split_target(line)[1] for line in settings.notifications.urls]),
         ("notifications.webhook_urls", settings.notifications.webhook_urls),
     ):
         if urls:
@@ -412,12 +414,15 @@ def _render_config(settings: Settings) -> list[str]:
         else:
             lines.append(f"  {label}: none")
 
+    # Not its value: this report is pasted into public issues, and the app behind that
+    # address has no login of its own.
+    lines.append(f"  public_url: {'set' if settings.public_url else 'not set'}")
     lines.append(f"  is_configured: {'yes' if settings.is_configured() else 'no'}")
 
     dumped = settings.model_dump()
     for key, value in dumped.items():
-        if key in ("llm", "notifications", "exa"):
-            continue  # sub-models rendered above
+        if key in ("llm", "notifications", "exa", "public_url"):
+            continue  # rendered above
         if isinstance(value, (str, int, float, bool)):
             lines.append(f"  {key}: {value}")
     # Nested llm.* scalars beyond the three handled above (forward-compatible).

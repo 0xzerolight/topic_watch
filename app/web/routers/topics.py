@@ -1122,7 +1122,7 @@ async def force_notify(
     own_conn = None if db_path is not None else conn
     try:
         novelty = NoveltyResult.model_validate_json(check_result.llm_response)
-        title, body = format_notification(topic.name, novelty)
+        title, body = format_notification(topic.name, novelty, settings.topic_url(topic_id))
         intents = build_notification_intents(title, body, settings, topic_id, check_result_id=check_id)
         webhook_intents = build_webhook_intents(topic.name, novelty, settings, topic_id, check_id)
 

@@ -19,6 +19,7 @@ from app.crud import (
     delete_old_delivery_intents,
     get_check_result,
     list_sent_heartbeat_alert_targets,
+    list_sent_heartbeat_alert_webhooks,
     refresh_check_delivery,
 )
 from app.models import (
@@ -156,6 +157,8 @@ def test_a_heartbeat_message_does_not_describe_the_check_that_triggered_it(
 ) -> None:
     heartbeat = _notification(check, kind=NotificationKind.HEARTBEAT_RECOVERY, status=DeliveryStatus.SENT)
     create_notification_intents(db_conn, [heartbeat])
+    hook = _webhook(check, kind=NotificationKind.HEARTBEAT_ALERT, status=DeliveryStatus.ABANDONED)
+    create_webhook_intents(db_conn, [hook])
     refresh_check_delivery(db_conn, check.id)
     refresh_check_delivery(db_conn, None)
 
@@ -187,10 +190,15 @@ def test_the_live_outage_alert_outlives_ledger_retention(db_conn: sqlite3.Connec
             _notification(check, latch_value=earlier, **alert),
         ],
     )
+    create_webhook_intents(
+        db_conn,
+        [_webhook(check, latch_value=to_db_utc(began), **alert), _webhook(check, latch_value=earlier, **alert)],
+    )
 
-    assert delete_old_delivery_intents(db_conn, 30) == 1
+    assert delete_old_delivery_intents(db_conn, 30) == 2
     assert list_sent_heartbeat_alert_targets(db_conn, check.topic_id, to_db_utc(began)) == {"json://a.example"}
+    assert list_sent_heartbeat_alert_webhooks(db_conn, check.topic_id, to_db_utc(began)) == {"https://h.example/hook"}
 
     # Once the outage is over the row is ordinary history again.
     assert clear_heartbeat_alert(db_conn, check.topic_id)
-    assert delete_old_delivery_intents(db_conn, 30) == 1
+    assert delete_old_delivery_intents(db_conn, 30) == 2

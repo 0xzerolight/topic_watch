@@ -47,13 +47,22 @@ notifications:
     # - "discord://webhook_id/webhook_token"
     # - "tgram://bot_token/chat_id"
     # - "slack://token_a/token_b/token_c/channel"
+    # A tag in front lets a topic send only its more important findings there:
+    # - "phone=ntfy://your-topic-name"
 
   # Custom webhook URLs for JSON POST notifications
   # Each URL receives a POST with JSON body:
-  # {"topic": "name", "reasoning": "...", "summary": "...", "key_facts": [...], "source_urls": [...], "confidence": 0.85, "relevance": 0.88, "importance": 3, "timestamp": "..."}
+  # {"event": "novelty", "topic_id": 1, "check_result_id": 42, "topic": "name", "reasoning": "...", "summary": "...", "key_facts": [...], "source_urls": [...], "confidence": 0.85, "relevance": 0.88, "importance": 3, "timestamp": "..."}
+  # When a topic's sources or analysis stop or resume working, "event" is "heartbeat_alert" or
+  # "heartbeat_recovery" and the body is:
+  # {"event": "...", "topic_id": 1, "check_result_id": 42, "topic": "name", "outage": "sources" or "analysis", "summary": "...", "timestamp": "..."}
   webhook_urls: []
     # - "https://your-server.com/webhook/topic-watch"
     # - "https://hooks.example.com/trigger"
+
+# The address you open Topic Watch at. When set, notifications and webhooks link
+# to the topic's page there.
+# public_url: "https://watch.example.com"
 
 # Default check interval (how often to check each topic for updates)
 # Supported units: m (minutes), h (hours), d (days), w (weeks), M (months)

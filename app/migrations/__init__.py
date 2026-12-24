@@ -49,6 +49,7 @@ from app.migrations.m034_revision_thin_baseline import up as m034_up
 from app.migrations.m035_seen_backfill import up as m035_up
 from app.migrations.m036_topic_feature_columns import up as m036_up
 from app.migrations.m037_digest_findings import up as m037_up
+from app.migrations.m038_webhook_heartbeats import up as m038_up
 from app.migrations.m039_llm_usage import up as m039_up
 
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
@@ -89,5 +90,6 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (35, "acknowledge findings that predate the unseen count", m035_up),
     (36, "add topics mute_terms, search_query, notify_frequency, notify_rules, feed_token", m036_up),
     (37, "add digest_findings and the digest queue index", m037_up),
+    (38, "add kind and latch_value columns to pending_webhooks", m038_up),
     (39, "add llm_usage: monthly LLM token totals", m039_up),
 ]

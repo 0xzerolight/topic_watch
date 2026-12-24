@@ -958,3 +958,41 @@ class TestKeylessProviders:
         with caplog.at_level(logging.WARNING, logger="app.config"):
             Settings(llm={"model": "ollama_chat/llama3.3", "api_key": ""})
         assert not [r for r in caplog.records if "Unknown LLM provider" in r.message]
+
+
+class TestPublicUrl:
+    """``public_url`` is what notification links are built from."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("https://watch.example.com/", "https://watch.example.com"),
+            (" http://192.168.1.5:8000 ", "http://192.168.1.5:8000"),
+            ("https://example.com/topic-watch/", "https://example.com/topic-watch"),
+            ("", ""),
+            (None, ""),
+        ],
+    )
+    def test_accepted_and_normalized(self, value: str | None, expected: str) -> None:
+        assert Settings(public_url=value).public_url == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "watch.example.com",
+            "/topics",
+            "ftp://example.com",
+            "https://",
+            "https://example.com/?a=1",
+            "https://example.com/#top",
+            "https://exa mple.com",
+            "https://user:secret@example.com",
+        ],
+    )
+    def test_anything_a_link_cannot_be_built_on_is_refused(self, value: str) -> None:
+        with pytest.raises(ValidationError, match="public_url"):
+            Settings(public_url=value)
+
+    def test_topic_url(self) -> None:
+        assert Settings(public_url="https://watch.example.com").topic_url(7) == "https://watch.example.com/topics/7"
+        assert Settings().topic_url(7) is None

@@ -27,7 +27,7 @@ from app.config import (
     strip_env_owned,
 )
 from app.crud import reset_all_heartbeat_state
-from app.notifications import NotificationDelivery, send_notification_per_url
+from app.notifications import NotificationDelivery, send_notification_per_url, split_target
 from app.web.csrf import verify_csrf
 from app.web.dependencies import get_db_conn, get_settings
 from app.web.routers._validation import format_validation_errors, normalize_base_url
@@ -43,7 +43,7 @@ router = APIRouter()
 _setup_lock = asyncio.Lock()
 
 
-# A masked delivery target the settings page rendered: "scheme://**** [3]".
+# A masked delivery target the settings page rendered: "scheme://**** [3]", its tag split off.
 _MASKED_TARGET = re.compile(r"^(?P<mask>\S+) \[(?P<index>\d+)\]$")
 
 # Scalar Settings fields the settings form edits 1:1 (name on form == name on model).
@@ -70,6 +70,7 @@ _SCALAR_FORM_FIELDS: tuple[str, ...] = (
     "scheduler_jitter_seconds",
     "llm_max_retries",
     "llm_temperature",
+    "public_url",
 )
 
 
@@ -144,16 +145,21 @@ def mask_targets(urls: list[str]) -> list[str]:
     Apprise and webhook URLs routinely carry a token in the userinfo or the path,
     and the settings page put them on screen verbatim (AUG-127). Each entry
     becomes ``scheme://**** [n]``; the index is what lets a placeholder the user
-    left alone be resolved back to the URL it stands for on save.
+    left alone be resolved back to the URL it stands for on save. A ``tag=`` in
+    front is not a secret and stays readable.
     """
-    return [f"{_mask_url(url)} [{index}]" for index, url in enumerate(urls, start=1)]
+    return [
+        f"{f'{tag}=' if tag else ''}{_mask_url(url)} [{index}]"
+        for index, (tag, url) in enumerate(map(split_target, urls), start=1)
+    ]
 
 
 def restore_masked_targets(submitted: list[str], stored: list[str], *, field: str) -> list[str]:
     """Turn masked placeholders back into the URLs they stand for.
 
     A line the user left untouched resolves to its stored URL; a line they
-    deleted is gone; anything else is taken as typed.
+    deleted is gone; anything else is taken as typed. The tag comes from the
+    submitted line, so it can be changed without typing the hidden URL again.
 
     Raises ``ValueError`` when a line looks like a placeholder but resolves to
     nothing — never resolve it to a different entry, and never store the
@@ -162,11 +168,13 @@ def restore_masked_targets(submitted: list[str], stored: list[str], *, field: st
     """
     restored: list[str] = []
     for line in submitted:
-        match = _MASKED_TARGET.match(line)
+        tag, url = split_target(line)
+        match = _MASKED_TARGET.match(url)
         if match:
             index = int(match.group("index")) - 1
-            if 0 <= index < len(stored) and match.group("mask") == _mask_url(stored[index]):
-                restored.append(stored[index])
+            stored_url = split_target(stored[index])[1] if 0 <= index < len(stored) else None
+            if stored_url is not None and match.group("mask") == _mask_url(stored_url):
+                restored.append(f"{tag}={stored_url}" if tag else stored_url)
                 continue
             raise ValueError(
                 f"{field}: '{line}' does not match a saved URL. Delete the line to remove that "
@@ -846,6 +854,7 @@ async def test_notification(
         return _result(error_title="Nothing was sent.", error=str(exc))
 
     payload = {
+        "event": "test",
         "topic": "Topic Watch Test",
         "summary": "This is a test webhook from Topic Watch.",
         "test": True,

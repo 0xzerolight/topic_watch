@@ -768,6 +768,24 @@ class TestApiKeyRetention:
         assert app.state.settings.llm.api_key == "sk-new-explicit"
 
 
+class TestPublicUrlField:
+    async def test_saved_and_shown(self, client: httpx.AsyncClient) -> None:
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            await client.post("/settings", data=valid_form_data(public_url="https://watch.example.com/"))
+        assert app.state.settings.public_url == "https://watch.example.com"
+        assert 'value="https://watch.example.com"' in (await client.get("/settings")).text
+
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            await client.post("/settings", data=valid_form_data(public_url=""))
+        assert app.state.settings.public_url == ""
+
+    async def test_a_relative_url_is_refused(self, client: httpx.AsyncClient) -> None:
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            response = await client.post("/settings", data=valid_form_data(public_url="watch.example.com"))
+        assert response.status_code == 422
+        assert "full http:// or https:// address" in response.text
+
+
 class TestDeliveryUrlMasking:
     """AUG-127: saved Apprise/webhook URLs are never rendered in clear text."""
 
@@ -809,6 +827,32 @@ class TestDeliveryUrlMasking:
             )
         assert app.state.settings.notifications.urls == [self._SECRET_APPRISE, "discord://id/other-token"]
         assert app.state.settings.notifications.webhook_urls == [self._SECRET_WEBHOOK]
+
+    async def test_a_tag_stays_visible_and_survives_an_untouched_save(self, client: httpx.AsyncClient) -> None:
+        app.state.settings = _make_settings(notifications=NotificationSettings(urls=[f"phone={self._SECRET_APPRISE}"]))
+        page = (await client.get("/settings")).text
+        assert "phone=ntfy://**** [1]" in page
+        assert "s3cr3t-token" not in page
+        assert "To send only important findings somewhere" in page
+
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            await client.post("/settings", data=valid_form_data(notification_urls="phone=ntfy://**** [1]"))
+        assert app.state.settings.notifications.urls == [f"phone={self._SECRET_APPRISE}"]
+
+    @pytest.mark.parametrize(
+        ("submitted", "saved"),
+        [
+            ("desk=ntfy://**** [1]", "desk=ntfy://user:s3cr3t-token@ntfy.example.com/alerts"),
+            ("ntfy://**** [1]", "ntfy://user:s3cr3t-token@ntfy.example.com/alerts"),
+        ],
+    )
+    async def test_a_tag_can_change_without_retyping_the_url(
+        self, client: httpx.AsyncClient, submitted: str, saved: str
+    ) -> None:
+        app.state.settings = _make_settings(notifications=NotificationSettings(urls=[f"phone={self._SECRET_APPRISE}"]))
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            await client.post("/settings", data=valid_form_data(notification_urls=submitted))
+        assert app.state.settings.notifications.urls == [saved]
 
     async def test_deleting_a_masked_line_removes_that_target(self, client: httpx.AsyncClient) -> None:
         self._with_targets()
@@ -1467,8 +1511,8 @@ class TestHeartbeatDisableResetsState:
     def _latched_topic(self, db_conn: sqlite3.Connection):
         from datetime import UTC, datetime
 
-        from app.crud import claim_heartbeat_alert, create_notification_intents, create_topic
-        from app.models import NotificationKind, PendingNotification, Topic, TopicStatus
+        from app.crud import claim_heartbeat_alert, create_notification_intents, create_topic, create_webhook_intents
+        from app.models import NotificationKind, PendingNotification, PendingWebhook, Topic, TopicStatus
 
         topic = create_topic(db_conn, Topic(name="Outage", description="d", status=TopicStatus.READY))
         claim_heartbeat_alert(db_conn, topic.id, datetime.now(UTC))
@@ -1485,6 +1529,8 @@ class TestHeartbeatDisableResetsState:
                 )
             ],
         )
+        hook = PendingWebhook(topic_id=topic.id, url="https://h.example", kind=NotificationKind.HEARTBEAT_ALERT)
+        create_webhook_intents(db_conn, [hook])
         db_conn.commit()
         return topic
 
@@ -1493,7 +1539,9 @@ class TestHeartbeatDisableResetsState:
         statuses = [
             row[0]
             for row in db_conn.execute(
-                "SELECT status FROM pending_notifications WHERE topic_id = ?", (topic_id,)
+                "SELECT status FROM pending_notifications WHERE topic_id = :id "
+                "UNION ALL SELECT status FROM pending_webhooks WHERE topic_id = :id",
+                {"id": topic_id},
             ).fetchall()
         ]
         return latch, statuses
@@ -1510,7 +1558,7 @@ class TestHeartbeatDisableResetsState:
 
         latch, statuses = self._state(db_conn, topic.id)
         assert latch is None
-        assert statuses == ["revoked"]
+        assert statuses == ["revoked", "revoked"]
 
     async def test_saving_a_positive_value_leaves_state_alone(
         self, client: httpx.AsyncClient, db_conn: sqlite3.Connection, tmp_path: Path
@@ -1524,4 +1572,4 @@ class TestHeartbeatDisableResetsState:
 
         latch, statuses = self._state(db_conn, topic.id)
         assert latch is not None
-        assert statuses == ["pending"]
+        assert statuses == ["pending", "pending"]

@@ -28,8 +28,10 @@ from app.notifications import (
     _is_placeholder_url,
     format_notification,
     redact_url,
+    route_targets,
     send_notification,
     send_notification_per_url,
+    split_target,
 )
 
 
@@ -108,6 +110,56 @@ class TestTargetDeduplication:
 
 
 # --- format_notification ---
+
+
+class TestSplitTarget:
+    """An optional ``tag=`` in front of a target line."""
+
+    @pytest.mark.parametrize(
+        ("line", "expected"),
+        [
+            ("phone=ntfy://alerts", ("phone", "ntfy://alerts")),
+            ("on-call_2 = tgram://bot/chat", ("on-call_2", "tgram://bot/chat")),
+            ("phone=ntfys://u:p@host/t?priority=high", ("phone", "ntfys://u:p@host/t?priority=high")),
+            # An Apprise URL has "://" before any "=" of its own, so it is never tagged.
+            ("ntfy://alerts?priority=high", (None, "ntfy://alerts?priority=high")),
+            ("mailto://me:a=b@example.com", (None, "mailto://me:a=b@example.com")),
+            ("json://host/?+X-Token=abc", (None, "json://host/?+X-Token=abc")),
+            # Outside the tag grammar, so the line stays whole and is reported as invalid.
+            ("Phone=ntfy://alerts", (None, "Phone=ntfy://alerts")),
+            ("a tag=ntfy://alerts", (None, "a tag=ntfy://alerts")),
+            ("=ntfy://alerts", (None, "=ntfy://alerts")),
+        ],
+    )
+    def test_split(self, line: str, expected: tuple[str | None, str]) -> None:
+        assert split_target(line) == expected
+
+
+class TestRouteTargets:
+    LINES = ("ntfy://all", "phone=ntfy://phone", "mail=mailto://me")  # noqa: RUF012
+
+    @pytest.mark.parametrize(
+        ("rules", "importance", "expected"),
+        [
+            ({}, 1, ["ntfy://all", "ntfy://phone", "mailto://me"]),
+            ({"phone": 4}, 3, ["ntfy://all", "mailto://me"]),
+            ({"phone": 4}, 4, ["ntfy://all", "ntfy://phone", "mailto://me"]),
+            ({"gone": 5}, 1, ["ntfy://all", "ntfy://phone", "mailto://me"]),
+            # A message without a rating, such as an outage alert, goes everywhere.
+            ({"phone": 4}, None, ["ntfy://all", "ntfy://phone", "mailto://me"]),
+        ],
+    )
+    def test_rules(self, rules: dict[str, int], importance: int | None, expected: list[str]) -> None:
+        assert route_targets(list(self.LINES), rules, importance) == expected
+
+    def test_rules_that_would_silence_everything_fall_back_to_all(self) -> None:
+        assert route_targets(["phone=ntfy://a", "mail=mailto://b"], {"phone": 4, "mail": 3}, 2) == [
+            "ntfy://a",
+            "mailto://b",
+        ]
+
+    def test_one_url_under_two_tags_is_sent_to_once(self) -> None:
+        assert route_targets(["phone=ntfy://a", "night=ntfy://a"], {"phone": 4}, 5) == ["ntfy://a"]
 
 
 class TestFormatNotification:
@@ -270,6 +322,25 @@ class TestFormatNotification:
 
 
 # --- send_notification ---
+
+
+class TestTopicLink:
+    """``topic_url`` closes the message, inside the same length limit."""
+
+    LINK = "https://watch.example.com/topics/7"
+
+    def test_the_link_is_the_last_line(self) -> None:
+        plain = format_notification("T", NoveltyResult(has_new_info=True, summary="News", confidence=0.9))[1]
+        linked = format_notification("T", NoveltyResult(has_new_info=True, summary="News", confidence=0.9), self.LINK)[
+            1
+        ]
+        assert linked == f"{plain}\n\n{self.LINK}"
+
+    def test_the_link_survives_an_oversized_finding(self) -> None:
+        novelty = NoveltyResult(has_new_info=True, summary="x" * 5000, key_facts=["f" * 300] * 9, confidence=0.9)
+        body = format_notification("T", novelty, self.LINK)[1]
+        assert len(body) <= NOTIFICATION_BODY_CHAR_LIMIT
+        assert body.endswith(f"\n{self.LINK}")
 
 
 class TestSendNotification:
@@ -566,6 +637,14 @@ class TestSendNotificationPerUrl:
         instances["json://good"].notify.assert_called_once()
         # The invalid URL was never notify()'d (add failed first).
         instances["::invalid::"].notify.assert_not_called()
+
+    async def test_a_tagged_line_is_sent_to_its_bare_url(self) -> None:
+        settings = _make_settings(notifications=NotificationSettings(urls=["phone=json://a", "json://b"]))
+        with patch(
+            "app.notifications._deliver_one", side_effect=lambda _t, _b, url: NotificationDelivery(url=url, ok=True)
+        ):
+            results = await send_notification_per_url("T", "B", settings)
+        assert [r.url for r in results] == ["json://a", "json://b"]
 
     @patch("app.notifications.apprise.Apprise")
     async def test_only_named_url_sent_when_url_given(self, mock_apprise: MagicMock) -> None:
