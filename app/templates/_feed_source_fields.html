@@ -1,6 +1,6 @@
 {# Feed Source card of the topic add and edit forms. The caller sets current_mode
    (a FeedMode value), current_feed_urls (one URL per line) and needs_exa_key. #}
-{% set url_modes = ('manual',) %}
+{% set url_modes = ('manual', 'hybrid') %}
 <section class="card">
     <span class="card-kicker" id="feed-source-kicker">Feed Source</span>
 
@@ -8,6 +8,7 @@
         {% for value, label in [
             ('auto', 'Automatic (news search)'),
             ('manual', 'Manual (provide RSS URLs)'),
+            ('hybrid', 'Automatic + my feeds'),
             ('exa', 'Exa AI search'),
         ] %}
         <label>
@@ -21,7 +22,7 @@
         {% if needs_exa_key %}
         <small class="help">Exa AI search requires an Exa API key — configure it in <a href="/settings">Settings</a>.</small>
         {% endif %}
-        <small class="help">Automatic builds a news-search feed from the topic name (Bing News, falling back to Google News). Manual lets you supply your own RSS/Atom feed URLs. Exa AI search uses a semantic web-search API — each check runs one paid Exa search, so mind your check interval.</small>
+        <small class="help">Automatic builds a news-search feed from the topic name (Bing News, falling back to Google News). Manual lets you supply your own RSS/Atom feed URLs. Automatic + my feeds does both. Exa AI search uses a semantic web-search API — each check runs one paid Exa search, so mind your check interval.</small>
     </fieldset>
 
     {% set shows_urls = current_mode in url_modes %}

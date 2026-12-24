@@ -39,6 +39,7 @@ from app.scraping.source import (
     collapse_duplicate_entries,
     host_matches,
     register_source,
+    story_identity,
     url_hostname,
 )
 from app.scraping.source import FeedEntry as FeedEntry
@@ -861,7 +862,29 @@ async def _fetch_manual(topic: Topic, request: SourceRequest) -> FeedResponse:
     )
 
 
+async def _fetch_hybrid(topic: Topic, request: SourceRequest) -> FeedResponse:
+    """HYBRID mode: news search and the topic's own feeds, sharing one deadline.
+
+    Each half behaves as it does alone, and the counters are summed, so a check is
+    degraded while one half fails and failed only once both do. A story both carry is
+    kept from the own feeds: a search may stop listing it before it is stored.
+    """
+    searched, own = await asyncio.gather(_fetch_auto(topic, request), _fetch_manual(topic, request))
+    held = {story_identity(entry) for entry in own.entries}
+    extra = [entry for entry in searched.entries if story_identity(entry) not in held]
+    for entry in extra:
+        entry.provider = searched.provider_name
+    return FeedResponse(
+        entries=own.entries + extra,
+        needs_url_resolution=searched.needs_url_resolution,
+        feeds_total=searched.feeds_total + own.feeds_total,
+        feeds_failed=searched.feeds_failed + own.feeds_failed,
+        feeds_skipped=own.feeds_skipped,
+    )
+
+
 # Registered at import: the package's __init__ imports this module (and exa), so
 # every mode has a fetcher before the first dispatch.
 register_source(FeedMode.AUTO, _fetch_auto)
 register_source(FeedMode.MANUAL, _fetch_manual)
+register_source(FeedMode.HYBRID, _fetch_hybrid)

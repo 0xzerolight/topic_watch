@@ -77,11 +77,12 @@ async def feed_health_page(
     topics = list_topics(conn)
     rows = _build_feed_health_rows(feeds, topics, exa_search_endpoint(settings.exa))
 
-    # AUG-213: feed_backoff_until() is a MANUAL-feed-only formula (its own module
-    # docstring says so) — AUTO uses separate provider cooldown state and EXA is
+    # AUG-213: feed_backoff_until() is a formula for the user's own feeds only (its
+    # module docstring says so) — AUTO uses separate provider cooldown state and EXA is
     # attempted without this backoff, so applying it to every row could label an
     # AUTO/EXA source as "backing off" until a time the runtime never honors.
-    manual_urls = {url for topic in topics if topic.feed_mode == FeedMode.MANUAL for url in topic.feed_urls}
+    own_feed_modes = (FeedMode.MANUAL, FeedMode.HYBRID)
+    manual_urls = {url for topic in topics if topic.feed_mode in own_feed_modes for url in topic.feed_urls}
 
     now = datetime.now(UTC)
     backoff_map: dict[str, str] = {}

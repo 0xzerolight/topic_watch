@@ -208,7 +208,7 @@ def _feed_source_context(conn: sqlite3.Connection, topic: Topic, topic_id: int) 
     auto_feed_url = None
     auto_feed_urls: list[str] = []
     feed_health_map = {}
-    if topic.feed_mode == FeedMode.AUTO:
+    if topic.feed_mode in (FeedMode.AUTO, FeedMode.HYBRID):
         auto_feed_url = provider_router.get_provider().build_feed_url(topic)
         auto_feed_urls = [p.build_feed_url(topic) for p in provider_router.providers]
         # Show health for all provider URLs, not just the active one.
@@ -216,7 +216,7 @@ def _feed_source_context(conn: sqlite3.Connection, topic: Topic, topic_id: int) 
             health = get_feed_health(conn, url)
             if health:
                 feed_health_map[url] = health
-    else:
+    if topic.feed_mode != FeedMode.AUTO:
         for url in topic.feed_urls:
             health = get_feed_health(conn, url)
             if health:

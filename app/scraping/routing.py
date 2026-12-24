@@ -213,10 +213,13 @@ def topic_owned_feed_urls(topic: Topic, exa_endpoint: str) -> list[str]:
     those rows are read.
 
     An AUTO topic owns every provider's URL, not just the one currently serving
-    it, so a standby provider's health still traces back to its topic.
+    it, so a standby provider's health still traces back to its topic. A HYBRID
+    topic owns those and its own feeds.
     """
-    if topic.feed_mode == FeedMode.AUTO:
-        return [provider.build_feed_url(topic) for provider in router.providers]
+    if topic.feed_mode in (FeedMode.AUTO, FeedMode.HYBRID):
+        searched = [provider.build_feed_url(topic) for provider in router.providers]
+        own = topic.feed_urls if topic.feed_mode == FeedMode.HYBRID else []
+        return list(dict.fromkeys([*searched, *own]))
     if topic.feed_mode == FeedMode.EXA:
         return [exa_endpoint]
     return list(topic.feed_urls)

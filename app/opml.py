@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from urllib.parse import urlparse
 
-from app.models import normalize_tags
+from app.models import FeedMode, normalize_tags
 from app.url_validation import (
     MAX_FEED_URLS_PER_TOPIC,
     VALIDATION_CONCURRENCY,
@@ -47,9 +47,11 @@ MAX_TOPIC_NAME_CHARS = 120
 # their presence — makes two outlines part of the same topic, so third-party
 # display text is never treated as stable identity (AUG-204). ``TOPIC_ATTR``
 # names the owning topic; ``TAGS_ATTR`` carries the full tag list as JSON, which
-# the folder structure alone cannot express (TW-AUD-026).
+# the folder structure alone cannot express (TW-AUD-026). ``MODE_ATTR`` tells a
+# hybrid topic, which also searches the news, from a manual one.
 TOPIC_ATTR = "topicWatchTopic"
 TAGS_ATTR = "topicWatchTags"
+MODE_ATTR = "topicWatchMode"
 
 # Bound on concurrent feed-URL validations (each does a blocking getaddrinfo).
 # Caps both wall-clock time and resolver fan-out for a large import so a handful
@@ -87,6 +89,7 @@ class _Candidate:
     group: str | None = None
     """Owning Topic Watch topic, from ``TOPIC_ATTR``. ``None`` for third-party
     OPML, whose outlines are never merged with each other."""
+    feed_mode: FeedMode = FeedMode.MANUAL
 
 
 def _derive_name_from_url(url: str) -> str:
@@ -155,6 +158,8 @@ def _walk_outlines(
                     url=xml_url,
                     tags=own_tags if own_tags is not None else normalize_tags(parent_tags),
                     group=outline.get(TOPIC_ATTR),
+                    # Every other mode leaves this outline's feed unfetched.
+                    feed_mode=(FeedMode.HYBRID if outline.get(MODE_ATTR) == FeedMode.HYBRID.value else FeedMode.MANUAL),
                 )
             )
         else:
@@ -309,6 +314,7 @@ def parse_opml(
             "tags": list(candidate.tags),
             # From our own export: the route must not drop feeds other topics use.
             "restored": bool(candidate.group),
+            "feed_mode": candidate.feed_mode,
         }
         result.topics.append(topic)
         if candidate.group:
@@ -341,17 +347,18 @@ def parse_opml(
 def _feed_outline(parent: ET.Element, topic: dict, url: str) -> None:
     """Write one feed outline, carrying its topic identity and full tag list.
 
-    ``text``/``xmlUrl``/``type`` are what any RSS reader consumes. The two extra
+    ``text``/``xmlUrl``/``type`` are what any RSS reader consumes. The extra
     attributes are Topic Watch's own round-trip extension: they say which topic
     the outline belongs to (so re-import merges exactly the feeds that were one
-    topic, and nothing else — AUG-204) and carry every tag, which the one-folder
-    -per-topic structure cannot express (TW-AUD-026).
+    topic, and nothing else — AUG-204), carry every tag, which the one-folder
+    -per-topic structure cannot express (TW-AUD-026), and name the feed mode.
     """
     attrs = {
         "text": topic["name"],
         "xmlUrl": url,
         "type": "rss",
         TOPIC_ATTR: topic["name"],
+        MODE_ATTR: topic.get("feed_mode", FeedMode.MANUAL).value,
     }
     tags = topic.get("tags", [])
     if tags:
@@ -363,7 +370,8 @@ def export_opml(topics: list[dict], omitted_count: int = 0) -> str:
     """Export topics as OPML XML string.
 
     Args:
-        topics: List of dicts with 'name', 'feed_urls', and 'tags' keys.
+        topics: List of dicts with 'name', 'feed_urls', 'tags' and optionally
+               'feed_mode' (MANUAL when absent) keys.
                Typically from [t.model_dump() for t in topic_list].
         omitted_count: Topics the caller could not represent because they have
                no stored feed URLs (AUTO and Exa sources). Recorded as a comment

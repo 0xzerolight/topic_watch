@@ -52,17 +52,17 @@ async def validate_topic_form(
     """
     from app.interval import parse_interval
 
-    # Strict three-way map: an unknown mode is an error, not a silent MANUAL fallback
+    # Strict map: an unknown mode is an error, not a silent MANUAL fallback
     # (which would build a never-fetching EXA-as-MANUAL topic with empty feed_urls).
-    mode_map = {"auto": FeedMode.AUTO, "manual": FeedMode.MANUAL, "exa": FeedMode.EXA}
+    mode_map = {"auto": FeedMode.AUTO, "manual": FeedMode.MANUAL, "exa": FeedMode.EXA, "hybrid": FeedMode.HYBRID}
     mode = mode_map.get(feed_mode, FeedMode.AUTO)
 
     urls: list[str] = []
     errors: list[str] = []
     if feed_mode not in mode_map:
         errors.append(f"Invalid feed mode: {feed_mode!r}")
-    # AUTO and EXA carry no manual feed URLs; only MANUAL validates them.
-    if mode == FeedMode.MANUAL:
+    # AUTO and EXA carry no feed URLs of the user's own; MANUAL and HYBRID do.
+    if mode in (FeedMode.MANUAL, FeedMode.HYBRID):
         # Ordered dedup before anything touches the network: every distinct URL
         # costs one blocking resolution here and one fetch on every later check,
         # and the same line pasted twice bought both twice (AUG-193). The count
@@ -74,7 +74,9 @@ async def validate_topic_form(
             # An empty MANUAL list used to be accepted and persisted, producing a
             # topic with no source at all that failed its first initialization
             # with a source-unavailable error. Fail here instead (AUG-097).
-            errors.append("Manual mode needs at least one feed URL.")
+            # HYBRID without one is AUTO under a misleading name.
+            label = "Manual" if mode == FeedMode.MANUAL else "Automatic + my feeds"
+            errors.append(f"{label} mode needs at least one feed URL.")
 
     parsed_interval: int | None = None
     if check_interval.strip():

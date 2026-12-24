@@ -311,6 +311,8 @@ class FeedMode(StrEnum):
     AUTO = "auto"
     MANUAL = "manual"
     EXA = "exa"
+    HYBRID = "hybrid"
+    """AUTO's news search and the topic's own feed URLs, fetched in one check."""
 
 
 class KnowledgeRevisionSource(StrEnum):

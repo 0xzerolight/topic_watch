@@ -406,13 +406,21 @@ def _select_candidates(
     Entries are ranked by the date ``assign_ranking_dates`` settled for them
     (AUG-184), not by the one they claim. Ties keep source order, since the sort
     is stable.
+
+    A hybrid topic's own feeds are promised half the slots (rounded up), because a
+    news search returns enough fresh results to take every one. Slots either side
+    leaves unused go to the other; a topic with one kind of source is unaffected.
     """
     all_candidates: list[tuple[FeedEntry, str, str | None, str | None]] = [
         (e, h, c, p) for e, h, c, p in reuse_entries
     ] + [(e, h, None, None) for e, h in new_entries]
     all_candidates.sort(key=lambda t: ranking_date(t[0]), reverse=True)
-    truncated_feeds = frozenset(entry.source_feed for entry, _, _, _ in all_candidates[max_articles:])
-    all_candidates = all_candidates[:max_articles]
+    own_feeds = [index for index, (entry, _, _, _) in enumerate(all_candidates) if entry.provider is None]
+    reserved = own_feeds[: (max_articles + 1) // 2]
+    others = [index for index in range(len(all_candidates)) if index not in reserved]
+    chosen = {*reserved, *others[: max(0, max_articles - len(reserved))]}
+    truncated_feeds = frozenset(c[0].source_feed for index, c in enumerate(all_candidates) if index not in chosen)
+    all_candidates = [c for index, c in enumerate(all_candidates) if index in chosen]
 
     reuse_batch: list[tuple[FeedEntry, str, str | None, str | None]] = [
         (e, h, c, p) for e, h, c, p in all_candidates if c is not None
@@ -603,7 +611,7 @@ def _drop_unchanged_representations(
         if not offered:
             settled = True
         elif _is_prefetched(entry):
-            known = by_source.get((story, origin_provider if origin_provider is not None else provider_name), set())
+            known = by_source.get((story, origin_provider or entry.provider or provider_name), set())
             settled = offered in (known or by_story.get(story, set()))
         else:
             settled = offered in by_story.get(story, set())
@@ -652,8 +660,9 @@ def _store_articles(
             raw_content=resolved_content,
             source_feed=entry.source_feed,
             # OVH-114: reused rows keep the originating provider; fresh rows (None)
-            # are attributed to the provider that produced this topic's feed.
-            source_provider=origin_provider if origin_provider is not None else provider_name,
+            # are attributed to the provider that produced this topic's feed, which
+            # a hybrid topic knows per entry.
+            source_provider=origin_provider or entry.provider or provider_name,
             # Publication date is a property of the article itself, so even reused
             # rows take THIS feed entry's parsed date (not the originating row's) —
             # unlike source_provider above, which is about the origin fetch.

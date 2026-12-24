@@ -24,7 +24,7 @@
     </div>
     {% endif %}
     <h2>Feed Source</h2>
-    {% if topic.feed_mode.value == "auto" %}
+    {% if topic.feed_mode.value in ("auto", "hybrid") %}
     {% if auto_feed_urls %}
     <ul>
         {% for url in auto_feed_urls %}
@@ -49,9 +49,10 @@
         {% endfor %}
     </ul>
     {% endif %}
-    {% elif topic.feed_mode.value == "exa" %}
+    {% endif %}
+    {% if topic.feed_mode.value == "exa" %}
     <p>Uses Exa AI semantic search — no fixed RSS feeds. Matching articles are found via the Exa search API on each check.</p>
-    {% else %}
+    {% elif topic.feed_mode.value != "auto" %}
     {% if topic.feed_urls %}
     <ul>
         {% for url in topic.feed_urls %}

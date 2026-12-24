@@ -1,7 +1,8 @@
 """Neutral source layer: the types every article source shares, and the registry.
 
 A "source" is anything that can answer "what is new about this topic": the RSS
-providers (AUTO), a topic's own feed URLs (MANUAL), or the Exa search API (EXA).
+providers (AUTO), a topic's own feed URLs (MANUAL), both of those (HYBRID), or
+the Exa search API (EXA).
 They differ only in how they reach the network, so everything they exchange with
 the pipeline lives here rather than in any one source's module (TW-AUD-022):
 
@@ -299,6 +300,11 @@ class FeedEntry(BaseModel):
     Assigned by the pipeline, never by a source: it is what the entry's place in
     the feed says about its recency, which is not the same as the date it claims.
     ``None`` until ``assign_ranking_dates`` has run."""
+    provider: str | None = None
+    """The search provider this entry came from, in a response that mixes sources.
+
+    Set by HYBRID on its news-search half only: ``None`` there means one of the
+    topic's own feeds. Other modes have one source, named on the ``FeedResponse``."""
 
 
 # --- Article identity ---------------------------------------------------------
@@ -624,7 +630,7 @@ class FeedResponse:
     pipeline can distinguish a healthy partial yield from a degraded check where
     some sources silently dropped out (OVH-130). For AUTO mode a single provider
     is fetched (with at most one cascade), so the counts reflect that attempt;
-    for MANUAL mode they count the topic's explicit feed URLs.
+    for MANUAL mode they count the topic's explicit feed URLs; HYBRID sums both.
     """
 
     entries: list[FeedEntry] = field(default_factory=list)
@@ -717,12 +723,13 @@ async def fetch_feeds_for_topic(
 
     For AUTO mode: uses the router to select a provider, with within-cycle
     fallback (max 1 retry with the next provider). For MANUAL mode: fetches all
-    explicit feed URLs concurrently, skipping any in a backoff window. For EXA
+    explicit feed URLs concurrently, skipping any in a backoff window. HYBRID mode
+    does both at once. For EXA
     mode: queries the Exa search API (``exa_settings`` required; ``max_results``
     bounds the paid result count).
 
     ``feed_state_loader`` supplies the stored ``FeedHealth`` per URL, used to skip
-    backed-off feeds (MANUAL only; AUTO provider backoff is owned by
+    backed-off feeds (the topic's own feeds only; AUTO provider backoff is owned by
     ``ProviderRouter``). ``validator_loader`` supplies this topic's conditional-GET
     validators per URL (both RSS modes); without one every request is unconditional.
 
