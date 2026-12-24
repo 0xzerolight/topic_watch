@@ -22,6 +22,8 @@ Cookies issued before the signature existed are unsigned. Rather than logging
 every open session out mid-flight, an unsigned cookie is adopted: its value
 becomes the payload of a freshly signed cookie, so the token embedded in the
 already-rendered page keeps validating while the browser is upgraded in place.
+
+The JSON API uses verify_api_csrf, which also admits scripts without a token.
 """
 
 import hashlib
@@ -36,6 +38,10 @@ from starlette.responses import Response
 COOKIE_NAME = "csrf_token"
 HEADER_NAME = "x-csrf-token"
 FORM_FIELD = "csrf_token"
+
+# What a script sends to the JSON API in place of a token; see verify_api_csrf.
+SCRIPT_HEADER = "x-topic-watch"
+SCRIPT_HEADER_VALUE = "1"
 
 # Sec-Fetch-Site values that may carry a state-changing request: a same-origin
 # fetch/form post, or a direct user navigation. "same-site" (a sibling
@@ -142,3 +148,24 @@ async def verify_csrf(request: Request) -> None:
     accepted = [cookie_token] if payload is None else [cookie_token, payload]
     if not submitted or not any(hmac.compare_digest(candidate, submitted) for candidate in accepted):
         raise HTTPException(status_code=403, detail="CSRF token invalid")
+
+
+async def verify_api_csrf(request: Request) -> None:
+    """``verify_csrf`` for the JSON API, which scripts may call without a token.
+
+    CSRF needs a browser to carry the request, and no page can make a browser
+    send this one. A page on another site can only add a custom header after a
+    CORS preflight, which this app never approves; a form cannot add one at all.
+    Browsers also put ``Origin`` on every POST, so a proxy that answers the
+    preflight for us still does not open this path. Header *presence* counts, not
+    content: an empty or ``null`` Origin is a browser too. Use only on
+    ``/api/v1/`` routes.
+    """
+    if (
+        request.headers.get(SCRIPT_HEADER) == SCRIPT_HEADER_VALUE
+        and COOKIE_NAME not in request.cookies
+        and "origin" not in request.headers
+        and "sec-fetch-site" not in request.headers
+    ):
+        return
+    await verify_csrf(request)

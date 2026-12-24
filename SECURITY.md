@@ -125,6 +125,10 @@ Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Topic Wa
 
 ## JSON API
 
-The `/api/v1/` JSON API endpoints are unauthenticated, the same as the web UI. GET endpoints provide read access to all topic data including knowledge states. The single mutation endpoint (`POST /api/v1/topics/{id}/check`) is protected by CSRF.
+The `/api/v1/` JSON API endpoints are unauthenticated, the same as the web UI. GET endpoints provide read access to all topic data including knowledge states. POST endpoints are protected by CSRF, with one exception for scripts: a request that sends `X-Topic-Watch: 1` needs no token, as long as it carries no `csrf_token` cookie, `Origin` or `Sec-Fetch-Site` header. A web page cannot make a browser send that. Do not store cookies between calls, and do not let your reverse proxy strip `Origin`.
+
+```bash
+curl -X POST -H "X-Topic-Watch: 1" http://localhost:8000/api/v1/topics/1/check
+```
 
 If you expose Topic Watch to a network, apply the same reverse proxy authentication to API endpoints as you do to the web UI.
