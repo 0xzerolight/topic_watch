@@ -287,3 +287,24 @@ class TestCreateTopic:
     @pytest.mark.parametrize("body", [{"name": "x"}, {**_BODY, "description": ""}, {**_BODY, "mute_term": ["typo"]}])
     async def test_malformed_body_is_a_422(self, client: httpx.AsyncClient, body: dict) -> None:
         assert (await client.post("/api/v1/topics", json=body, headers=SCRIPT)).status_code == 422
+
+    @pytest.mark.parametrize(
+        ("content", "content_type", "loc"),
+        [
+            (
+                b'{"name": "x", "description": "d", "confidence_threshold": NaN, "extra": NaN}',
+                "application/json",
+                "extra",
+            ),
+            (b"\xff\xfe", "text/plain", None),
+        ],
+    )
+    async def test_a_value_json_cannot_carry_is_still_a_422(
+        self, client: httpx.AsyncClient, content: bytes, content_type: str, loc: str | None
+    ) -> None:
+        headers = {**SCRIPT, "Content-Type": content_type}
+        response = await client.post("/api/v1/topics", content=content, headers=headers)
+        assert response.status_code == 422
+        (error,) = response.json()["detail"]
+        assert error.keys() == {"type", "loc", "msg"}
+        assert error["loc"] == (["body", loc] if loc else ["body"])
