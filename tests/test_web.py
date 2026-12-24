@@ -3367,6 +3367,37 @@ class TestDashboardWarnings:
         assert '<option value="attention">' in (await client.get("/")).text
 
 
+class TestDescriptionTextarea:
+    """W-I8: a description gets room to be written, and is stored as the one line it always was."""
+
+    async def test_line_breaks_are_collapsed_on_create_and_edit(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        assert '<textarea id="description"' in (await client.get("/topics/new")).text
+        form = {"name": "Long", "feed_mode": "auto", "description": "  First line,\r\n\r\nsecond   line. "}
+        with patch("app.web.routers.background._run_init", new_callable=AsyncMock):
+            await client.post("/topics", data=form)
+        topic = get_topic_by_name(db_conn, "Long")
+        assert topic is not None and topic.description == "First line, second line."
+
+        assert ">First line, second line.</textarea>" in (await client.get(f"/topics/{topic.id}/edit")).text
+        await client.post(f"/topics/{topic.id}/edit", data={**form, "description": "New\r\ntext"})
+        topic = get_topic_by_name(db_conn, "Long")
+        assert topic is not None and topic.description == "New text"
+
+
+async def test_toggle_button_keeps_focus_across_the_row_swap(
+    client: httpx.AsyncClient, db_conn: sqlite3.Connection
+) -> None:
+    """W-I9: htmx refocuses by element id, so the button must keep the same one."""
+    topic = _make_topic(db_conn)
+    response = await client.post(
+        f"/topics/{topic.id}/toggle-active", data={"active": "false"}, headers={"HX-Request": "true"}
+    )
+    for html in ((await client.get("/")).text, response.text):
+        assert html.count(f'id="toggle-{topic.id}"') == 1
+
+
 class TestCheckProgress:
     """W-I2: an accepted check is visible wherever the user lands after asking for it."""
 

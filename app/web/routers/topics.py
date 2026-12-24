@@ -170,7 +170,7 @@ async def create_topic_handler(
 
     topic = Topic(
         name=name,
-        description=description,
+        description=" ".join(description.split()),
         feed_urls=urls,
         feed_mode=mode,
         status=TopicStatus.RESEARCHING,
@@ -991,7 +991,7 @@ async def edit_topic_handler(
         return _render_errors()
 
     topic.name = name
-    topic.description = description
+    topic.description = " ".join(description.split())
     topic.feed_urls = urls
     topic.feed_mode = mode
     topic.check_interval_minutes = parsed_interval

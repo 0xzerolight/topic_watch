@@ -96,7 +96,8 @@
         {# The desired state travels with the request, so replaying the POST after
            an ambiguous network failure re-applies it instead of flipping it back
            (AUG-290). #}
-        <button
+        {# htmx restores keyboard focus after the row swap only to an element with an id. #}
+        <button id="toggle-{{ topic.id }}"
             hx-post="/topics/{{ topic.id }}/toggle-active"
             hx-vals='{"active": "{{ 'false' if topic.is_active else 'true' }}"}'
             hx-target="#topic-{{ topic.id }}"

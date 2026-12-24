@@ -31,9 +31,8 @@
 
         <div class="field-group">
             <label for="description">Description (what you care about)</label>
-            <input type="text" id="description" name="description" required
-                   value="{{ description or '' }}"
-                   placeholder="e.g., Release date, pricing, and new content">
+            <textarea id="description" name="description" rows="3" required
+                      placeholder="e.g., Release date, pricing, and new content">{{ description or '' }}</textarea>
             <small class="help">Be specific. The AI only reports on aspects you describe here. "Release date and pricing" works better than "any news."</small>
         </div>
     </section>
