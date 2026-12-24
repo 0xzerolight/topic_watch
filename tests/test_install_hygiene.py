@@ -231,3 +231,19 @@ def test_dockerfile_build_inputs_are_pinned() -> None:
     assert f"## gosu {gosu_pin.group(1)}" in notices
     assert "Apache License" in notices
     assert "Version 2.0" in notices
+
+
+def test_ci_pytest_step_cannot_pass_on_failing_tests() -> None:
+    """The hosted test step pipes pytest into ``tee``. GitHub's default shell is
+    ``bash -e`` with no pipefail, so the step took ``tee``'s exit status and
+    stayed green on failing tests. An explicit ``shell: bash`` adds pipefail."""
+    workflow = yaml.safe_load((_ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    piped = [
+        step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps", [])
+        if "|" in str(step.get("run", "")) and "pytest" in str(step.get("run", ""))
+    ]
+    assert piped, "expected the pytest step to pipe into tee"
+    for step in piped:
+        assert step.get("shell") == "bash", f"step {step.get('name')!r} pipes pytest without pipefail"

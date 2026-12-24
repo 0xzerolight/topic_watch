@@ -78,6 +78,9 @@ jobs:
 
       - name: Run tests
         id: pytest
+        # An explicit shell runs with pipefail. The default (`bash -e`) takes the
+        # pipeline's status from `tee`, so failing tests left this step green.
+        shell: bash
         run: pytest --tb=short --junitxml=pytest-results.xml --cov-report=xml:coverage.xml | tee pytest-output.log
         env:
           TOPIC_WATCH_LLM__MODEL: "openai/gpt-4o-mini"
