@@ -147,9 +147,9 @@ async def validate_feed_url(
     """Validate feed URLs by attempting to fetch them. Returns HTMX partial."""
     client_ip = request.client.host if request.client else "unknown"
     if not _check_rate_limit(client_ip):
+        # 200, not 429: htmx does not swap a 4xx body, so the message never showed.
         return HTMLResponse(
-            '<div style="color: var(--pico-del-color, red);"><small>Rate limit exceeded. Please wait before validating again.</small></div>',
-            status_code=429,
+            '<div style="color: var(--pico-del-color, red);"><small>Rate limit exceeded. Please wait before validating again.</small></div>'
         )
 
     # Ordered dedup + the same per-topic cap the save path applies: the box used

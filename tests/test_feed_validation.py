@@ -157,7 +157,10 @@ async def test_validate_private_url(client: httpx.AsyncClient):
 
 
 async def test_validate_rate_limit_exceeded(client: httpx.AsyncClient):
-    """After 10 requests the endpoint returns 429."""
+    """After 10 requests the endpoint refuses, in a body htmx will actually swap in.
+
+    The vendored htmx does not swap 4xx responses, so a 429 left the button looking dead.
+    """
     # httpx.ASGITransport reports the client IP as "127.0.0.1"
     test_ip = "127.0.0.1"
     _rate_limit_store.pop(test_ip, None)
@@ -170,7 +173,7 @@ async def test_validate_rate_limit_exceeded(client: httpx.AsyncClient):
         data={"feed_urls": "https://example.com/feed.xml"},
     )
 
-    assert response.status_code == 429
+    assert response.status_code == 200
     assert "Rate limit exceeded" in response.text
 
 
