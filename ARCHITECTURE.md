@@ -72,7 +72,7 @@ All application code lives under `app/`.
 | `analysis/llm.py` | LiteLLM + Instructor wrappers. `NoveltyResponse` is the strict live provider contract (`relevance`/`importance` required, no defaults); `analyze_articles` decodes into it and converts to `NoveltyResult`, the permissive internal/stored shape every scoring field defaults on (so pre-existing `llm_response` blobs still re-parse). Also defines `KnowledgeStateUpdate` and `TokenUsage`. Token counting, rate limit backoff with exponential delay. Returns safe default (`has_new_info=False`, `confidence=0.0`) on analysis failure. `is_provider_failure()` tells a provider outage from a batch that cannot be analyzed. |
 | `analysis/prompts.py` | System and user prompt builders for novelty detection and knowledge init/update/compress. Articles truncated to 1500 chars in prompts. |
 | `analysis/knowledge.py` | Knowledge state initialization and updates with DB persistence. Token budget enforcement via summary compression. |
-| `analysis/restatement.py` | Pure phrase-matching filter (`filter_restated_key_facts`, re-exported by `llm.py`). Drops a key fact only when it is a clear restatement of the existing knowledge summary (normalized verbatim or long contiguous n-gram match), so already-known facts aren't re-flagged as new. Conservative by design. |
+| `analysis/restatement.py` | Pure phrase-matching filter (`filter_restated_key_facts`, re-exported by `llm.py`). Drops a key fact only when the whole fact appears in the existing knowledge summary as one contiguous run (after normalization), so already-known facts aren't re-flagged as new while a fact that differs in a single value is kept. Conservative by design. |
 | `analysis/citations.py` | `strip_index_citations()` removes ephemeral `(Article [N])`-style citations from LLM output before it's persisted — they reference one run's article list and cause coherence drift if stored. |
 | `analysis/knowledge_diff.py` | Pure `difflib` diffing for the revision timeline. `split_segments()` breaks a knowledge summary into sentence/bullet segments; `diff_segments()` returns `DiffSegment` records (added / removed / unchanged). No DB access, no LLM call — diffs are computed on read and never stored. |
 
@@ -96,7 +96,7 @@ All application code lives under `app/`.
 |--------|---------------|
 | `models.py` | Pydantic models: `Topic`, `Article`, `KnowledgeState`, `KnowledgeRevision`, `CheckResult`, `FeedHealth`, `DashboardStats`, `PendingNotification`, `PendingWebhook`, `CheckIntent`. Enums: `TopicStatus` (new/researching/ready/error), `FeedMode` (auto/manual/exa/hybrid), `KnowledgeRevisionSource` (init/update, plus unknown for an unrecognized stored value), `NotifyFrequency` (instant/daily/weekly), `NotifyDisposition`, `NotificationKind`, `HeartbeatKind`, `DeliveryStatus`, `CheckIntentStatus`. Each persisted model has `from_row()` and `to_insert_dict()` for SQLite interop; datetime cells are coerced defensively. |
 | `crud.py` | All SQL (parameterized), grouped by model: CRUD, feed-health upserts, per-topic feed validators, notification + webhook retry queues, digest queue, check-intent admission/claim/apply/release, monthly LLM usage, dashboard aggregation, article retention cleanup, stuck-topic recovery. |
-| `database.py` | SQLite connection factory (WAL mode, foreign keys, busy timeout). Schema init (`init_db`). `backup_database()` uses the sqlite3 backup API (not a file copy — safe under WAL) and runs `PRAGMA integrity_check`, discarding and raising `BackupVerificationError` on a bad backup. Backups land in `backups/` beside the database under a prefix per kind: `topic_watch.*` before migrations (newest 5 kept), `weekly.*` (newest 2 kept), `manual.*` from `topic-watch backup` (never pruned). Migration runner (`run_migrations`) backs up the DB first, validates `schema_version` is an exact contiguous prefix of the registry (else `SchemaLedgerError`), then applies each pending migration's `up()` plus its ledger row inside one `BEGIN IMMEDIATE` per version. |
+| `database.py` | SQLite connection factory (WAL mode, foreign keys, busy timeout). Schema init (`init_db`). `backup_database()` uses the sqlite3 backup API (not a file copy — safe under WAL) and runs `PRAGMA integrity_check`, discarding and raising `BackupVerificationError` on a bad backup. Backups land in `backups/` beside the database under a prefix per kind: `topic_watch.*` before migrations (newest 5 kept, pruned only after the run succeeds; a retry's identical backup replaces the previous one), `weekly.*` (newest 2 kept), `manual.*` from `topic-watch backup` (never pruned). Migration runner (`run_migrations`) backs up the DB first, validates `schema_version` is an exact contiguous prefix of the registry (else `SchemaLedgerError`), then applies each pending migration's `up()` plus its ledger row inside one `BEGIN IMMEDIATE` per version. |
 | `migrations/` | 39 sequential migrations (`m001`–`m039`) registered in `__init__.py` as `(version, description, up_function)` tuples. Tracked in `schema_version`. Append-only. |
 | `interval.py` | Human-readable interval parsing/formatting (`m`/`h`/`d`/`w`/`M`, combined syntax like `"1w 3d 2h"`). Enforces min/max interval bounds. |
 | `opml.py` | OPML import/export. Parses feeds from RSS readers (FreshRSS, Miniflux, TT-RSS), validates feed URLs, and exports topics as OPML. |
@@ -111,7 +111,7 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 | `web/routers/dashboard.py` | Dashboard page, `/health` check (liveness plus a `scheduler` block reporting background-monitoring freshness; the status code reflects liveness only), and topic search. Computes dashboard stats directly on each request via `get_dashboard_stats()` — no cache; a TTL cache here used to lag every stat card for up to 60s after a mutation. |
 | `web/routers/topics.py` | Topic CRUD, detail/articles pages, manual check + init triggers, re-sending a past finding, and the knowledge revision timeline — `GET /topics/{topic_id}/knowledge-diff/{revision_id}` returns one revision's diff against its predecessor as an HTMX partial. `GET /topics/{topic_id}/check-progress` is what the detail page polls while a check is accepted or running. |
 | `web/routers/_topic_create.py` | `create_topic_from_form()`: validates a submission, stores the topic and queues its research. Shared by the form and `POST /api/v1/topics`. |
-| `web/routers/atom.py` | Per-topic Atom feed (`GET /atom/{token}.xml`) and the POST that enables, rotates or disables its link. |
+| `web/routers/atom.py` | Per-topic Atom feed (`GET /atom/{token}.xml`) and the POST that enables, rotates or disables its link. Any other `/atom/` path is a plain-text 404. |
 | `web/routers/exports.py` | Data export endpoints: all-topics JSON (`/export/topics/json`) and per-topic JSON/CSV (`/topics/{id}/export/json`, `/topics/{id}/export/csv`). |
 | `web/routers/settings.py` | Setup wizard, settings editor, and the LLM-test and notification-test endpoints (they test the values in the form, saved or not). Reads/writes config via `load_settings()` / `save_settings_to_yaml()`. |
 | `web/routers/feed_health.py` | Global feed-health dashboard, `POST /feeds/retry` (ends a feed's backoff), and the feed-URL validation endpoint (rate-limited), which suggests the feeds of a URL that is a web page. |
@@ -122,7 +122,7 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 | `web/api.py` | JSON API v1 (`/api/v1`). Read endpoints (topics, checks, knowledge, findings) plus three mutations behind `verify_api_csrf`: create a topic, enable or disable one, trigger a check. Reuses CRUD and Pydantic models. |
 | `web/findings.py` | `stored_findings()`: reads a check's recorded novelty findings back for the pages, the API and the Atom feed. |
 | `web/state.py` | Process-global web state: `CheckingState` (in-progress check tracking with stale-lock detection), the claim tokens of sends in flight, and the in-memory feed-validation rate limiter. No cache — dashboard stats are queried at render time. |
-| `web/csrf.py` | Signed double-submit cookie CSRF middleware + `verify_csrf` dependency. Sets an HMAC-signed token cookie on responses other than `/static/` and `/atom/` (an unsigned legacy cookie is adopted and upgraded in place), validates POST/PUT/DELETE via `Sec-Fetch-Site` first, then the `X-CSRF-Token` header (HTMX) or `csrf_token` form field. `verify_api_csrf`, for the JSON API, also admits a script that sends `X-Topic-Watch: 1` and nothing only a browser would send. |
+| `web/csrf.py` | Signed double-submit cookie CSRF middleware + `verify_csrf` dependency. Sets an HMAC-signed token cookie on responses other than `/static/`, `/atom/` and script requests (`X-Topic-Watch: 1` with no cookie, `Origin` or `Sec-Fetch-Site`) (an unsigned legacy cookie is adopted and upgraded in place), validates POST/PUT/DELETE via `Sec-Fetch-Site` first, then the `X-CSRF-Token` header (HTMX) or `csrf_token` form field. `verify_api_csrf`, for the JSON API, also admits a script that sends `X-Topic-Watch: 1` and nothing only a browser would send. |
 | `web/dependencies.py` | FastAPI dependency injection: `get_db_conn` (per-request connection with auto-commit/rollback), `get_settings` (from `app.state`). |
 | `web/setup_middleware.py` | ASGI middleware that redirects all routes to `/setup` while `app.state.setup_required` is set (exempts `/setup`, `/health`, `/static`, `/atom`; API paths get a JSON 503). |
 | `web/host_allowlist.py` | `HostAllowlistMiddleware`: rejects a `Host` header that is not a local name, an IP literal or listed in `TOPIC_WATCH_ALLOWED_HOSTS`. |
@@ -151,7 +151,7 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 - `static/themes.css` - Color themes (Nord, Dracula, Solarized, High Contrast, Tokyo Night).
 - `static/components.css` - Component styles (cards, badges, tables) layered on Pico.
 - `static/theme.js` - Theme switcher with localStorage persistence.
-- `static/notifications.js` - Browser notifications: polls `/api/v1/findings` from any open tab. Also the htmx error toast.
+- `static/notifications.js` - Browser notifications: polls `/api/v1/findings` from any open tab and skips alerts for digest findings. Also the htmx error toast.
 - `static/localtime.js` - Shows server-rendered UTC times in the browser's time zone.
 - `static/feed_source.js` - Feed Source fieldset of the topic forms: shows the feed URL box, applies a discovered feed.
 - `static/vendor/` - Vendored Pico CSS + HTMX. No build tooling.
@@ -166,7 +166,7 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 
 **Safe defaults on LLM failure.** `analyze_articles()` returns `has_new_info=False` on any error. Users miss an update rather than get a false alert. Knowledge operations raise because correctness is critical there.
 
-**Knowledge state with token budget.** When a summary would exceed `knowledge_state_max_tokens`, the LLM is asked to compress it while preserving every fact; deterministic sentence-level truncation is only the fallback when that call fails or still overflows. Prevents unbounded context growth. Compression failure is swallowed, not raised — only the primary init/update generation raises.
+**Knowledge state with token budget.** When a summary would exceed `knowledge_state_max_tokens`, the LLM is asked to compress it to three quarters of the budget while preserving every fact; deterministic sentence-level truncation is only the fallback when that call fails or still overflows. Prevents unbounded context growth. Compression failure is swallowed, not raised — only the primary init/update generation raises.
 
 **Knowledge revisions with capped retention.** Every knowledge write also appends a row to `knowledge_revisions` inside the SAME transaction as the state write (see C3 in Request Lifecycle below), not after it — a revision-append failure takes the state write down with it rather than leaving knowledge with no recorded history. Rows are never rewritten, only pruned oldest-first to `knowledge_revision_limit`, both on each write and once at startup for topics that have gone quiet. The checker never reads the table. Diffs are computed on read with `difflib`; no diff is ever stored.
 
@@ -383,7 +383,7 @@ Environment-only settings (no YAML equivalent):
 
 ### JSON API v1
 
-A JSON API lives under `/api/v1`. Interactive docs are at `/docs` (OpenAPI/Swagger). `POST` requests need the `X-CSRF-Token` header or, from a script, `X-Topic-Watch: 1` (see [SECURITY.md](SECURITY.md#json-api)).
+A JSON API lives under `/api/v1`. Interactive docs are at `/docs` (OpenAPI/Swagger). `POST` requests need the `X-CSRF-Token` header or, from a script, `X-Topic-Watch: 1` sent on every request (see [SECURITY.md](SECURITY.md#json-api)).
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
@@ -392,7 +392,7 @@ A JSON API lives under `/api/v1`. Interactive docs are at `/docs` (OpenAPI/Swagg
 | `GET` | `/api/v1/topics/{id}` | One topic plus its knowledge state |
 | `GET` | `/api/v1/topics/{id}/checks` | Check history, paginated (`page`, `per_page`; `per_page` capped at 100). Pass the returned `cutoff_id` back to keep pages stable while new checks land |
 | `GET` | `/api/v1/topics/{id}/knowledge` | Current knowledge state |
-| `GET` | `/api/v1/findings` | Findings across all topics, oldest first, without those a threshold muted or a digest still holds. `after_id` returns only those after a check id (pass back `last_id`); `limit` is capped at 100 |
+| `GET` | `/api/v1/findings` | Findings across all topics, oldest first, without those a threshold muted. `digest` marks one that a daily or weekly digest reports; it is listed as soon as it is recorded. `after_id` returns only those after a check id (pass back `last_id`); `limit` is capped at 100 |
 | `POST` | `/api/v1/topics/{id}/active` | Enable or disable a topic: `{"active": true}` |
 | `POST` | `/api/v1/topics/{id}/check` | Trigger a check. Runs synchronously. Returns `409` unless the topic status is `ready` and no check of it is running, `504` when it exceeds the 540-second limit |
 
@@ -441,6 +441,7 @@ Payload:
   "topic": "Topic Name",
   "reasoning": "Brief explanation of why this was flagged as new...",
   "summary": "...",
+  "corrects": null,
   "key_facts": ["...", "..."],
   "source_urls": ["https://..."],
   "confidence": 0.92,
@@ -450,7 +451,7 @@ Payload:
 }
 ```
 
-`topic_url` is present only when `public_url` is set.
+`topic_url` is present only when `public_url` is set. `corrects` holds the previously reported fact when the finding replaces one, and is `null` otherwise.
 
 `importance` is the model's 1-5 significance rating (1 = trivial, 5 = major). A
 topic with an `importance_threshold` set only delivers findings that meet it;

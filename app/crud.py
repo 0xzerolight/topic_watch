@@ -324,7 +324,9 @@ policy declines ``started_at``/``completed_at``.
 # disposition (rows older than migration 026) counts as intended there and here.
 # Shared by the unseen badge, the findings API and the
 # detail page's latest-finding card, so the badge and an alert can never disagree
-# about what a finding is (AUG-129). Bind :data:`_FINDING_PARAMS` for it.
+# about what a finding is (AUG-129). The API alone also lists a finding still
+# waiting for its digest (``list_findings(include_queued=True)``), marked as such.
+# Bind :data:`_FINDING_PARAMS` for it.
 _FINDING_PARAMS: tuple[str, ...] = tuple(sorted(_SUPPRESSED_DISPOSITIONS))
 _FINDING_SQL = (
     "has_new_info = 1 AND (notify_disposition IS NULL "

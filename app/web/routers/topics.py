@@ -442,8 +442,8 @@ def _knowledge_basis_stale(topic: Topic, revisions: list[KnowledgeRevision]) -> 
     """True when the stored knowledge was built for a different topic scope.
 
     Novelty is judged against the summary, and the summary answers the question
-    the topic asked when it was written. Editing the name, description, feeds or
-    novelty instruction changes that question while the baseline stays put, so
+    the topic asked when it was written. Editing the name, description, feeds,
+    search query or novelty instruction changes that question while the baseline stays put, so
     the topic keeps measuring against a scope the user has moved on from
     (TW-AUD-017). Comparing the live scope with the newest revision's recorded
     basis is enough to say so on screen; nothing is rewritten or discarded, and
