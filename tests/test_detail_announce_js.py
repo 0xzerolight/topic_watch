@@ -74,3 +74,18 @@ def test_a_poll_that_does_not_reload_stashes_nothing() -> None:
     """
     )
     assert result == {"text": ""}
+
+
+def test_a_resend_result_is_announced() -> None:
+    result = run_scenario(
+        _PAGE
+        + """
+    loadPage();
+    const cell = harness.document.createElement("span");
+    cell.id = "notify-result-3";
+    cell.textContent = " No delivery target configured ";
+    harness.document.body.dispatchEvent({ type: "htmx:afterSwap", detail: { target: cell } });
+    result = { text: region.textContent };
+    """
+    )
+    assert result == {"text": "No delivery target configured"}

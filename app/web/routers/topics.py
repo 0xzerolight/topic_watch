@@ -63,6 +63,7 @@ from app.notifications import format_notification
 from app.scraping.routing import router as provider_router
 from app.web.csrf import verify_csrf
 from app.web.dependencies import get_db_conn, get_settings
+from app.web.findings import stored_findings
 from app.web.routers import background
 from app.web.routers._validation import (
     parse_importance,
@@ -345,14 +346,7 @@ async def check_detail(
     if check_result is None or check_result.topic_id != topic_id:
         raise HTTPException(status_code=404, detail="Check result not found")
 
-    novelty: NoveltyResult | None = None
-    if check_result.llm_response:
-        try:
-            novelty = NoveltyResult.model_validate_json(check_result.llm_response)
-        except Exception:
-            logger.warning("Could not parse llm_response for check %d", check_id, exc_info=True)
-
-    return templates.TemplateResponse(request, "_check_detail.html", {"novelty": novelty})
+    return templates.TemplateResponse(request, "_check_detail.html", {"novelty": stored_findings(check_result)})
 
 
 @router.get("/topics/{topic_id}/status", response_class=HTMLResponse)
@@ -1082,17 +1076,13 @@ async def force_notify(
     if check_result is None or check_result.topic_id != topic_id:
         raise HTTPException(status_code=404, detail="Check result not found")
 
+    # Refusals answer 200, like /notifications/test: htmx swaps nothing on a 4xx,
+    # so the reason was replaced by a generic "Request failed" toast.
     if not check_result.has_new_info or not check_result.llm_response:
-        return HTMLResponse(
-            '<span style="color: var(--pico-del-color, red);">No new info to notify about</span>',
-            status_code=400,
-        )
+        return HTMLResponse('<span style="color: var(--pico-del-color, red);">No new info to notify about</span>')
 
     if not settings.notifications.urls and not settings.notifications.webhook_urls:
-        return HTMLResponse(
-            '<span style="color: var(--pico-del-color, red);">No delivery target configured</span>',
-            status_code=400,
-        )
+        return HTMLResponse('<span style="color: var(--pico-del-color, red);">No delivery target configured</span>')
 
     db_path = getattr(request.app.state, "db_path", None)
     # Every write below is a short, await-free block, so reusing the request

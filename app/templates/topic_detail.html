@@ -168,8 +168,12 @@
         "check-none": "The check ended without a result."
     };
 
+    function say(text) {
+        document.getElementById("status-announce").textContent = text;
+    }
+
     function announce(outcome) {
-        document.getElementById("status-announce").textContent = messages[outcome] || "";
+        say(messages[outcome] || "");
     }
 
     // Research and checks both end with an HX-Refresh, which reloads the page
@@ -183,10 +187,11 @@
         } catch (e) {}
     });
 
-    // The one end state that swaps instead of reloading: the topic is gone.
     document.body.addEventListener("htmx:afterSwap", function (event) {
         var target = event.detail && event.detail.target;
+        if (target && target.id.startsWith("notify-result-")) say(target.textContent.trim());
         if (!target || target.id !== "status-area") return;
+        // The one end state that swaps instead of reloading: the topic is gone.
         var terminal = target.querySelector("[data-status-terminal]");
         if (terminal) announce(terminal.getAttribute("data-status-terminal"));
     });
