@@ -5,6 +5,7 @@ Environment variables use the prefix TOPIC_WATCH_ with double underscore
 for nested keys (e.g., TOPIC_WATCH_LLM__API_KEY).
 """
 
+import difflib
 import hashlib
 import logging
 import os
@@ -136,6 +137,7 @@ CLOUD_PROVIDERS: frozenset[str] = frozenset(
         "mistral",
         "xai",
         "perplexity",
+        "openrouter",
     }
 )
 
@@ -266,6 +268,21 @@ class NotificationSettings(BaseModel):
         description="List of webhook URLs for JSON POST notifications",
     )
 
+    @field_validator("urls", "webhook_urls", mode="before")
+    @classmethod
+    def _accept_empty_or_single(cls, value: Any) -> Any:
+        """Read an empty ``urls:`` as no targets and a bare string as one target.
+
+        Commenting out every list item leaves ``urls:`` with a null value, and a
+        single target is easily written without the dash. Both used to fail
+        validation, which stops the app from starting.
+        """
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        return value
+
     @field_validator("urls", "webhook_urls", mode="after")
     @classmethod
     def _dedupe_targets(cls, value: list[str]) -> list[str]:
@@ -328,6 +345,9 @@ class Settings(BaseSettings):
         # Forward-compat: a stale/renamed top-level YAML key must not crash startup
         # (OVH-004). Unknown keys are dropped; the model_validator below logs a warning.
         extra="ignore",
+        # A validation error is printed to the log at startup, and the rejected
+        # value can be an API key or a notification URL with a token in it.
+        hide_input_in_errors=True,
     )
 
     llm: LLMSettings = LLMSettings()
@@ -463,7 +483,9 @@ class Settings(BaseSettings):
             # LiteLLM is case-insensitive, so a capitalized but valid provider is fine (OVH-105).
             provider = model_str.split("/")[0]
             if provider.lower() not in known_providers:
-                close = [p for p in sorted(known_providers) if _is_close(provider, p)]
+                # LiteLLM supports far more providers than are listed here, so only a
+                # near-identical name is a typo; anything looser "corrects" valid ones.
+                close = difflib.get_close_matches(provider.lower(), sorted(known_providers), n=1, cutoff=0.8)
                 if close:
                     logger.warning(
                         "Unknown LLM provider '%s'. Did you mean '%s'? Model string: '%s'",
@@ -512,14 +534,6 @@ def _unknown_key_paths(data: Mapping[str, Any], model: type[BaseModel], prefix: 
         if nested is not None and isinstance(value, Mapping):
             unknown.extend(_unknown_key_paths(value, nested, prefix=f"{path}."))
     return unknown
-
-
-def _is_close(a: str, b: str) -> bool:
-    """Check if two strings are likely typos of each other (case-insensitive, OVH-105)."""
-    a, b = a.lower(), b.lower()
-    if abs(len(a) - len(b)) > 2:
-        return False
-    return bool(a and b and a[0] == b[0] and abs(len(a) - len(b)) <= 1)
 
 
 def resolve_db_path(settings: Settings) -> Path:

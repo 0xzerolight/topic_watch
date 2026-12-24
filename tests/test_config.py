@@ -455,30 +455,53 @@ class TestBaseUrlModelHonored:
 class TestProviderTypoCaseInsensitive:
     """OVH-105: provider-typo suggestion must match case-insensitively."""
 
-    def test_is_close_case_insensitive(self) -> None:
-        """_is_close treats case-mismatched-but-identical strings as close."""
-        from app.config import _is_close
-
-        assert _is_close("OpenAI", "openai") is True
-        assert _is_close("ANTHROPIC", "anthropic") is True
-
-    def test_is_close_real_typo_still_matches(self) -> None:
-        """A genuine typo of differing length still registers as close."""
-        from app.config import _is_close
-
-        assert _is_close("opena", "openai") is True
-
     def test_capitalized_known_provider_recognized_no_warning(self, caplog: pytest.LogCaptureFixture) -> None:
         """A case-mismatched valid provider ('OpenAI') is recognized — no typo warning."""
         with caplog.at_level(logging.WARNING, logger="app.config"):
             Settings(llm={"model": "OpenAI/gpt-4o", "api_key": "sk"})  # type: ignore[call-arg]
         assert not any("Did you mean" in r.message for r in caplog.records)
 
-    def test_typo_provider_still_suggests(self, caplog: pytest.LogCaptureFixture) -> None:
-        """A genuine typo ('opena') still produces a suggestion."""
+    @pytest.mark.parametrize(
+        ("typo", "expected"),
+        [("opena", "openai"), ("OpenIA", "openai"), ("antropic", "anthropic"), ("deepsek", "deepseek")],
+    )
+    def test_typo_provider_still_suggests(self, typo: str, expected: str, caplog: pytest.LogCaptureFixture) -> None:
+        """A genuine typo produces the matching suggestion, whatever its casing."""
         with caplog.at_level(logging.WARNING, logger="app.config"):
-            Settings(llm={"model": "opena/gpt-4o", "api_key": "sk"})  # type: ignore[call-arg]
-        assert any("Did you mean" in r.message for r in caplog.records)
+            Settings(llm={"model": f"{typo}/some-model", "api_key": "sk"})  # type: ignore[call-arg]
+        assert any(f"Did you mean '{expected}'" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("provider", ["openrouter", "gigachat", "maritalk", "cerebras", "azure_ai", "minimax"])
+    def test_valid_provider_gets_no_wrong_suggestion(self, provider: str, caplog: pytest.LogCaptureFixture) -> None:
+        """D-B7: a provider LiteLLM supports was "corrected" to one sharing its first letter and length."""
+        with caplog.at_level(logging.WARNING, logger="app.config"):
+            Settings(llm={"model": f"{provider}/some-model", "api_key": "sk"})  # type: ignore[call-arg]
+        assert not any("Did you mean" in r.getMessage() for r in caplog.records)
+
+
+class TestForgivingNotificationTargets:
+    """D-I5: the two ways people naturally hand-write a target list must not stop startup."""
+
+    @pytest.mark.parametrize("key", ["urls", "webhook_urls"])
+    def test_empty_key_means_no_targets(self, key: str, tmp_path: Path) -> None:
+        config = tmp_path / "config.yml"
+        config.write_text(f"notifications:\n  {key}:\n")
+        assert getattr(load_settings(config_path=config).notifications, key) == []
+
+    @pytest.mark.parametrize("key", ["urls", "webhook_urls"])
+    def test_single_string_means_one_target(self, key: str, tmp_path: Path) -> None:
+        config = tmp_path / "config.yml"
+        config.write_text(f'notifications:\n  {key}: "https://hooks.example.com/x"\n')
+        assert getattr(load_settings(config_path=config).notifications, key) == ["https://hooks.example.com/x"]
+
+    def test_validation_error_never_quotes_the_rejected_value(self, tmp_path: Path) -> None:
+        """Startup prints this error, and the rejected value can be a credential."""
+        config = tmp_path / "config.yml"
+        config.write_text("notifications:\n  urls:\n    - tgram: SECRET-TOKEN\n")
+        with pytest.raises(ValidationError) as excinfo:
+            load_settings(config_path=config)
+        assert "SECRET-TOKEN" not in str(excinfo.value)
+        assert "notifications.urls.0" in str(excinfo.value)
 
 
 class TestExaConfig:
