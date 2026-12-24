@@ -311,6 +311,32 @@ class TestSendDueDigests:
         send_due_digests(_settings(), db_path, now=datetime(2026, 1, 13, 15, 0, tzinfo=UTC))
         assert [d.title for d in _digests(db_conn)] == ["Chips: 1 update"] * 2 + ["Weekly: 1 update"] * 2
 
+    async def test_a_check_that_straddles_the_boundary_waits_for_the_next_digest(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        """It started before 08:00 and committed after that morning's digest had gone."""
+        topic = _topic(db_conn)
+        _queue(db_conn, topic, summary="On time")
+        just_after = datetime(2026, 1, 7, 8, 1, tzinfo=UTC)
+        send_due_digests(_settings(), db_path, now=just_after)
+        _queue(db_conn, topic, datetime(2026, 1, 7, 7, 59, tzinfo=UTC), summary="Straggler")
+
+        send_due_digests(_settings(), db_path, now=just_after + timedelta(minutes=1))
+        assert len(_digests(db_conn)) == 2
+
+        send_due_digests(_settings(), db_path, now=just_after + timedelta(days=1))
+        later = _digests(db_conn)[2:]
+        assert len(later) == 2
+        assert "Straggler" in later[0].body
+
+        # A topic set back to instant does not wait, whatever went out that morning.
+        _queue(db_conn, topic, just_after + timedelta(days=1))
+        topic.notify_frequency = NotifyFrequency.INSTANT
+        crud.update_topic_config(db_conn, topic)
+        db_conn.commit()
+        send_due_digests(_settings(), db_path, now=just_after + timedelta(days=1, minutes=1))
+        assert len(_digests(db_conn)) == 6
+
     async def test_switching_back_to_instant_flushes_the_queue(
         self, db_conn: sqlite3.Connection, db_path: Path
     ) -> None:

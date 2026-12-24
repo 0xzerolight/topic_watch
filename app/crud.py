@@ -1465,6 +1465,15 @@ def list_digest_queues(conn: sqlite3.Connection) -> list[tuple[Topic, str]]:
     return [(Topic.from_row(row), row["oldest_queued"]) for row in rows]
 
 
+def digest_created_since(conn: sqlite3.Connection, topic_id: int, since_iso: str) -> bool:
+    """Whether a digest was created for this topic at or after ``since_iso``."""
+    row = conn.execute(
+        "SELECT 1 FROM pending_notifications WHERE topic_id = ? AND kind = ? AND created_at >= ? LIMIT 1",
+        (topic_id, NotificationKind.DIGEST.value, since_iso),
+    ).fetchone()
+    return row is not None
+
+
 def list_digest_queue_findings(conn: sqlite3.Connection, topic_id: int) -> list[CheckResult]:
     """A topic's queued findings, oldest first."""
     rows = conn.execute(
