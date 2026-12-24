@@ -24,6 +24,7 @@ from app.crud import (
     claim_topic_for_init,
     count_articles_for_topic,
     count_check_results,
+    count_unseen_findings,
     create_check_intents,
     create_notification_intents,
     create_topic,
@@ -308,12 +309,12 @@ async def mark_check_seen_handler(
     check_id: int,
     conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
 ) -> Response:
-    """Acknowledge one displayed check result (TW-AUD-024).
+    """Acknowledge everything up to the newest displayed check (TW-AUD-024).
 
     Fired by the detail page itself once its content has rendered (see the
     hidden ``hx-trigger="load"`` element near Check History) instead of the old
-    GET-time mutation. Idempotent and keyed to ``check_id``: a stale page (a
-    newer check has since landed) is a no-op rather than acking the wrong row.
+    GET-time mutation. Idempotent and keyed to ``check_id``: a check that landed
+    after the page rendered has a higher id and keeps its badge.
     """
     mark_check_seen(conn, topic_id, check_id)
     conn.commit()
@@ -563,6 +564,7 @@ def _topic_row_context(conn: sqlite3.Connection, topic: Topic, topic_id: int) ->
         "topic": topic,
         "last_check": checks[0] if checks else None,
         "article_count": count_articles_for_topic(conn, topic_id),
+        "unseen_count": count_unseen_findings(conn, topic_id),
     }
 
 

@@ -635,6 +635,21 @@ class TestNewInfoSeenBadge:
         after = await client.get("/")
         assert "badge--signal" in after.text
 
+    async def test_badge_survives_a_later_quiet_check(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        """W-B3: reading only the newest check made the badge vanish at the next quiet
+        one. Every render path — page, search partial, single row — keeps it."""
+        topic = _make_topic(db_conn, name="Quiet Later", status=TopicStatus.READY)
+        now = datetime.now(UTC)
+        for found, at in ((True, now - timedelta(hours=1)), (False, now)):
+            create_check_result(db_conn, CheckResult(topic_id=topic.id, has_new_info=found, checked_at=at))
+        db_conn.commit()
+
+        for url in ("/", "/topics/search?q=Quiet", f"/topics/{topic.id}/row"):
+            response = await client.get(url, headers={"HX-Request": "true"})
+            assert "badge--signal" in response.text, url
+
     async def test_filtered_search_drops_badge_after_ack(
         self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
     ) -> None:

@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 from app.models import (
+    _SUPPRESSED_DISPOSITIONS,
     Article,
     CheckIntent,
     CheckIntentStatus,
@@ -283,6 +284,21 @@ rowid), so it is the tie-break everywhere. No new columns: the wave-A ordering
 policy declines ``started_at``/``completed_at``.
 """
 
+# What counts as a finding the user was meant to hear about: new info whose send
+# was intended. The SQL twin of ``CheckResult.notification_intended``; a NULL
+# disposition (rows older than migration 026) counts as intended there and here.
+# Shared by the unseen badge, the findings API and the
+# detail page's latest-finding card, so the badge and an alert can never disagree
+# about what a finding is (AUG-129). Bind :data:`_FINDING_PARAMS` for it.
+_FINDING_PARAMS: tuple[str, ...] = tuple(sorted(_SUPPRESSED_DISPOSITIONS))
+_FINDING_SQL = (
+    "has_new_info = 1 AND (notify_disposition IS NULL "
+    f"OR notify_disposition NOT IN ({', '.join('?' * len(_FINDING_PARAMS))}))"
+)
+# ``has_new_info = 1 AND seen_at IS NULL`` is spelled exactly as in
+# idx_check_results_unseen (migration 035), or SQLite will not use that index.
+_UNSEEN_COUNT_SQL = f"SELECT COUNT(*) FROM check_results WHERE {_FINDING_SQL} AND seen_at IS NULL AND topic_id = "
+
 _DASHBOARD_SELECT = f"""
     SELECT t.*,
            cr.id AS cr_id,
@@ -296,7 +312,8 @@ _DASHBOARD_SELECT = f"""
            cr.stage_error AS cr_stage_error,
            cr.seen_at AS cr_seen_at,
            cr.notify_disposition AS cr_notify_disposition,
-           (SELECT COUNT(*) FROM articles WHERE articles.topic_id = t.id) AS article_count
+           (SELECT COUNT(*) FROM articles WHERE articles.topic_id = t.id) AS article_count,
+           ({_UNSEEN_COUNT_SQL} t.id) AS unseen_count
     FROM topics t
     LEFT JOIN check_results cr ON cr.id = (
         SELECT id FROM check_results
@@ -318,7 +335,7 @@ def _query_dashboard_rows(
     """
     rows = conn.execute(
         f"{_DASHBOARD_SELECT}{where_sql} ORDER BY t.name",
-        params,
+        [*_FINDING_PARAMS, *params],
     ).fetchall()
 
     result = []
@@ -336,6 +353,7 @@ def _query_dashboard_rows(
                 "topic": topic,
                 "last_check": last_check,
                 "article_count": row["article_count"],
+                "unseen_count": row["unseen_count"],
             }
         )
     return result
@@ -963,60 +981,33 @@ def update_check_result_delivery(
     )
 
 
-def mark_latest_check_seen(conn: sqlite3.Connection, topic_id: int) -> None:
-    """Stamp ``seen_at`` on a topic's latest check when it carries unseen new info.
-
-    Called when the topic detail page is opened, to clear the dashboard's "new
-    info" badge (gated on ``has_new_info AND seen_at IS NULL``). The WHERE clause
-    scopes the write to the single latest row and guards on ``has_new_info = 1 AND
-    seen_at IS NULL`` so re-views are no-ops (the timestamp never churns) and older
-    rows are never touched. Uses a Python UTC-ISO timestamp for parity with every
-    other datetime column (SQLite ``datetime('now')`` would diverge). The caller
-    commits.
-    """
-    conn.execute(
-        f"""
-        UPDATE check_results SET seen_at = ?
-        WHERE id = (
-            SELECT id FROM check_results
-            WHERE topic_id = ?
-            {_LATEST_CHECK_ORDER} LIMIT 1
-        )
-          AND has_new_info = 1
-          AND seen_at IS NULL
-        """,  # noqa: S608 - the interpolated fragment is a fixed ORDER BY constant
-        (to_db_utc(datetime.now(UTC)), topic_id),
-    )
-
-
 def mark_check_seen(conn: sqlite3.Connection, topic_id: int, check_id: int) -> None:
-    """Stamp ``seen_at`` on one specific check result (TW-AUD-024).
+    """Acknowledge every unseen finding of a topic up to and including ``check_id``.
 
-    Companion to :func:`mark_latest_check_seen`, keyed to an explicit ``check_id``
-    instead of "whichever row is latest right now". The detail GET route no
-    longer mutates on read (a prefetch, retry, or failed render used to clear the
-    dashboard badge before the user ever saw the detail); this is called instead,
-    once the page has actually rendered, acknowledging the exact check it
-    displayed. The extra ``id =`` subquery guard means a check that lands after
-    render is never silently marked seen by a late-arriving ack for a stale page.
-    Same ``has_new_info`` / ``seen_at IS NULL`` guards as the sibling function
-    keep re-acks a no-op. The caller commits.
+    The detail GET route never mutates on read (a prefetch, retry, or failed
+    render used to clear the dashboard badge before the user ever saw the detail,
+    TW-AUD-024); this is called once the page has rendered, naming the newest
+    check it displayed. The badge counts every unacknowledged finding, so opening
+    the topic has to clear the older ones too. A check that lands after the render
+    has a higher id and stays unseen. ``seen_at IS NULL`` keeps a repeat a no-op,
+    so the timestamp never churns. The caller commits.
     """
     conn.execute(
-        f"""
+        """
         UPDATE check_results SET seen_at = ?
-        WHERE id = ?
-          AND topic_id = ?
+        WHERE topic_id = ?
+          AND id <= ?
           AND has_new_info = 1
           AND seen_at IS NULL
-          AND id = (
-              SELECT id FROM check_results
-              WHERE topic_id = ?
-              {_LATEST_CHECK_ORDER} LIMIT 1
-          )
-        """,  # noqa: S608 - the interpolated fragment is a fixed ORDER BY constant
-        (to_db_utc(datetime.now(UTC)), check_id, topic_id, topic_id),
+        """,
+        (to_db_utc(datetime.now(UTC)), topic_id, check_id),
     )
+
+
+def count_unseen_findings(conn: sqlite3.Connection, topic_id: int) -> int:
+    """How many findings of one topic the user has not opened yet."""
+    row = conn.execute(f"{_UNSEEN_COUNT_SQL} ?", (*_FINDING_PARAMS, topic_id)).fetchone()
+    return int(row[0])
 
 
 def get_check_result(conn: sqlite3.Connection, check_id: int) -> CheckResult | None:

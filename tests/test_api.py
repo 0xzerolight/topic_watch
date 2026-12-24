@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import LLMSettings, Settings
-from app.crud import create_check_result, create_knowledge_state, create_topic, mark_latest_check_seen
+from app.crud import create_check_result, create_knowledge_state, create_topic, mark_check_seen
 from app.main import app
 from app.models import CheckResult, KnowledgeState, Topic, TopicStatus
 
@@ -251,10 +251,10 @@ class TestAPIChecksSeenAt:
         # Seen/acknowledged is a separate field: the API must still report the raw
         # has_new_info, and expose the new nullable seen_at, after a topic is opened.
         topic = _seed_topic(db_conn)
-        _seed_check(db_conn, topic.id, has_new_info=True)
+        check = _seed_check(db_conn, topic.id, has_new_info=True)
         db_conn.commit()
 
-        mark_latest_check_seen(db_conn, topic.id)
+        mark_check_seen(db_conn, topic.id, check.id)
         db_conn.commit()
 
         from app.web.dependencies import get_db_conn

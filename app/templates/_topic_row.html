@@ -44,7 +44,9 @@
     </td>
     <td data-label="Status">
         {% if topic.status.value == "ready" %}
-            {% if last_check and last_check.has_new_info and not last_check.seen_at %}
+            {# Every unopened finding, not just the newest check's: reading only that
+               row made the badge vanish at the next quiet check. #}
+            {% if unseen_count %}
                 <span class="badge badge--signal"><span class="badge-dot"></span>Ready &middot; new info</span>
             {% else %}
                 <span class="badge badge--ok"><span class="badge-dot"></span>Ready</span>
