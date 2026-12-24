@@ -37,55 +37,9 @@
     </section>
 
     {% set current_mode = feed_mode if feed_mode is defined else topic.feed_mode.value %}
-    <section class="card">
-        <span class="card-kicker" id="feed-source-kicker">Feed Source</span>
-
-        <fieldset aria-labelledby="feed-source-kicker">
-            <label>
-                <input type="radio" name="feed_mode" value="auto"
-                       {{ 'checked' if current_mode == 'auto' }}
-                       aria-controls="manual-feeds"
-                       onchange="document.getElementById('manual-feeds').style.display='none'; document.getElementById('manual-feeds').setAttribute('aria-hidden','true')">
-                Automatic (news search)
-            </label>
-            <label>
-                <input type="radio" name="feed_mode" value="manual"
-                       {{ 'checked' if current_mode == 'manual' }}
-                       aria-controls="manual-feeds"
-                       onchange="document.getElementById('manual-feeds').style.display='block'; document.getElementById('manual-feeds').setAttribute('aria-hidden','false')">
-                Manual (provide RSS URLs)
-            </label>
-            <label>
-                <input type="radio" name="feed_mode" value="exa"
-                       {{ 'checked' if current_mode == 'exa' }}
-                       aria-controls="manual-feeds"
-                       onchange="document.getElementById('manual-feeds').style.display='none'; document.getElementById('manual-feeds').setAttribute('aria-hidden','true')">
-                Exa AI search
-            </label>
-            {% if not exa_enabled and current_mode != 'exa' %}
-            <small class="help">Exa AI search requires an Exa API key — configure it in <a href="/settings">Settings</a>.</small>
-            {% endif %}
-            <small class="help">Automatic builds a news-search feed from the topic name (Bing News, falling back to Google News). Manual lets you supply your own RSS/Atom feed URLs. Exa AI search uses a semantic web-search API — each check runs one paid Exa search, so mind your check interval.</small>
-        </fieldset>
-
-        <div id="manual-feeds" aria-hidden="{{ 'false' if current_mode == 'manual' else 'true' }}" style="{{ 'display:block' if current_mode == 'manual' else 'display:none' }}">
-            <div class="field-group">
-                <label for="feed_urls">RSS Feed URLs (one per line)</label>
-                <textarea id="feed_urls" name="feed_urls" rows="4">{{ feed_urls if feed_urls is defined else topic.feed_urls | join('\n') }}</textarea>
-            </div>
-            <button type="button"
-                    hx-post="/feeds/validate"
-                    hx-include="#feed_urls"
-                    hx-target="#feed-validation-results"
-                    hx-swap="innerHTML"
-                    hx-disabled-elt="this"
-                    class="secondary outline"
-                    style="margin-top: 0.5em;">
-                Validate URLs <span class="htmx-indicator spinner"></span>
-            </button>
-            <div id="feed-validation-results" role="status" aria-live="polite" aria-atomic="true"></div>
-        </div>
-    </section>
+    {% set current_feed_urls = feed_urls if feed_urls is defined else topic.feed_urls | join('\n') %}
+    {% set needs_exa_key = not exa_enabled and current_mode != 'exa' %}
+    {% include "_feed_source_fields.html" %}
 
     <section class="card">
         <span class="card-kicker">Schedule &amp; Tags</span>

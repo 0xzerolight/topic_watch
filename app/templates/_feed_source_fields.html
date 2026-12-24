@@ -1,0 +1,47 @@
+{# Feed Source card of the topic add and edit forms. The caller sets current_mode
+   (a FeedMode value), current_feed_urls (one URL per line) and needs_exa_key. #}
+{% set url_modes = ('manual',) %}
+<section class="card">
+    <span class="card-kicker" id="feed-source-kicker">Feed Source</span>
+
+    <fieldset aria-labelledby="feed-source-kicker">
+        {% for value, label in [
+            ('auto', 'Automatic (news search)'),
+            ('manual', 'Manual (provide RSS URLs)'),
+            ('exa', 'Exa AI search'),
+        ] %}
+        <label>
+            <input type="radio" name="feed_mode" value="{{ value }}"
+                   {{ 'checked' if current_mode == value }}
+                   aria-controls="manual-feeds"
+                   onchange="showFeedUrlBox({{ 'true' if value in url_modes else 'false' }})">
+            {{ label }}
+        </label>
+        {% endfor %}
+        {% if needs_exa_key %}
+        <small class="help">Exa AI search requires an Exa API key — configure it in <a href="/settings">Settings</a>.</small>
+        {% endif %}
+        <small class="help">Automatic builds a news-search feed from the topic name (Bing News, falling back to Google News). Manual lets you supply your own RSS/Atom feed URLs. Exa AI search uses a semantic web-search API — each check runs one paid Exa search, so mind your check interval.</small>
+    </fieldset>
+
+    {% set shows_urls = current_mode in url_modes %}
+    <div id="manual-feeds" aria-hidden="{{ 'false' if shows_urls else 'true' }}" style="display:{{ 'block' if shows_urls else 'none' }}">
+        <div class="field-group">
+            <label for="feed_urls">RSS Feed URLs (one per line)</label>
+            <textarea id="feed_urls" name="feed_urls" rows="4"
+                      placeholder="https://example.com/feed.xml">{{ current_feed_urls }}</textarea>
+        </div>
+        <button type="button"
+                hx-post="/feeds/validate"
+                hx-include="#feed_urls"
+                hx-target="#feed-validation-results"
+                hx-swap="innerHTML"
+                hx-disabled-elt="this"
+                class="secondary outline"
+                style="margin-top: 0.5em;">
+            Validate URLs <span class="htmx-indicator spinner"></span>
+        </button>
+        <div id="feed-validation-results" role="status" aria-live="polite" aria-atomic="true"></div>
+    </div>
+</section>
+<script src="/static/feed_source.js?v=1"></script>
