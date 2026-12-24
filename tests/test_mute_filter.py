@@ -37,6 +37,9 @@ class TestMuteMatching:
             ("【速報】新製品を発表", "速報"),
             ("삼성전자가 발표했다", "삼성전자"),
             ("新型iPhoneの噂まとめ", "iPhoneの噂"),
+            ("Acme Widget™ review", "widget"),
+            ("Acme Widget℠ Pro review", "Widget Pro"),
+            ("Acme Widget review", "Widget™"),
         ],
     )
     def test_matches(self, title: str, term: str) -> None:
@@ -51,6 +54,7 @@ class TestMuteMatching:
             ("Anything at all", ".*"),
             ("A report on the leak", "leak report"),
             ("新製品を発表", "速報"),
+            ("Anything at all", "™"),
         ],
     )
     def test_does_not_match(self, title: str, term: str) -> None:

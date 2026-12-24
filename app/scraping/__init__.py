@@ -320,7 +320,9 @@ def _prepare_entries(entries: list[FeedEntry]) -> list[FeedEntry]:
 
 def _mute_text(text: str) -> str:
     """The form titles and mute terms are compared in: case, width and spacing folded."""
-    return " ".join(unicodedata.normalize("NFKC", text.casefold()).split())
+    # NFKC spells these marks out as letters, which would join the word before them.
+    unmarked = text.translate({ord("™"): " ", ord("℠"): " "})
+    return " ".join(unicodedata.normalize("NFKC", unmarked.casefold()).split())
 
 
 def _mute_pattern(term: str) -> str:
@@ -346,9 +348,11 @@ def _drop_muted(entries: list[FeedEntry], terms: list[str]) -> list[FeedEntry]:
     Nothing is stored for a muted entry, so a feed that keeps listing it has it
     dropped here again on each check, before anything is spent on it.
     """
-    if not terms:
+    # A term of nothing but a trademark sign folds to "", which would match every title.
+    patterns = [_mute_pattern(term) for term in terms if _mute_text(term)]
+    if not patterns:
         return entries
-    muted = re.compile("|".join(_mute_pattern(term) for term in terms))
+    muted = re.compile("|".join(patterns))
     return [entry for entry in entries if not muted.search(_mute_text(entry.title))]
 
 
