@@ -54,7 +54,7 @@ from app.crud import (
     max_check_result_id,
     note_unconfirmed_send,
     record_article_analysis_failure,
-    refresh_check_delivery,
+    refresh_notification_delivery,
     release_stale_check_intent_claims,
     release_stale_notification_claims,
     revoke_heartbeat_intents,
@@ -63,6 +63,7 @@ from app.crud import (
     update_topic_init_status,
 )
 from app.database import get_db, short_conn
+from app.digest import send_due_digests
 from app.heartbeat import HeartbeatDecision, evaluate_heartbeat
 from app.models import (
     Article,
@@ -73,6 +74,7 @@ from app.models import (
     NotificationDelivery,
     NotificationKind,
     NotifyDisposition,
+    NotifyFrequency,
     PendingNotification,
     PendingWebhook,
     Topic,
@@ -222,7 +224,7 @@ class CheckOutcome:
     attempt, so the next cycle re-analyzes them and a hopeless one is eventually
     abandoned (see ``crud.record_article_analysis_failure``)."""
     alerted_article_ids: list[int] = field(default_factory=list)
-    """Articles the delivery intents below announce."""
+    """Articles the delivery intents below announce, or the topic's next digest will."""
     notify_disposition: str | None = None
     intents: list[PendingNotification] = field(default_factory=list)
     """Per-target notification delivery intents, inserted in the same commit as the
@@ -732,8 +734,17 @@ async def _check_topic_inner(
     if should_notify and notification is not None:
         title, body = notification
         intents = build_notification_intents(title, body, settings, topic_id)
+        if intents and topic.notify_frequency is not NotifyFrequency.INSTANT:
+            # The finding waits for the topic's digest (``app/digest.py``) instead of
+            # going out alone. ``intents`` is empty for a webhook-only setup, which
+            # has no message to hold back.
+            intents = []
+            disposition = NotifyDisposition.DIGEST_QUEUED
         webhook_intents = build_webhook_intents(topic.name, novelty, settings, topic_id)
 
+    # A queued finding is owed to the user as much as a sent one, so the retry of a
+    # failed merge must not queue it again.
+    announced = bool(intents or webhook_intents) or disposition == NotifyDisposition.DIGEST_QUEUED
     outcome = CheckOutcome(
         result=result,
         knowledge_plan=knowledge_plan,
@@ -741,7 +752,7 @@ async def _check_topic_inner(
         knowledge_change_note=novelty.summary,
         article_ids=article_ids,
         failed_article_ids=failed_article_ids,
-        alerted_article_ids=[a.id for a in alert_subjects if a.id is not None] if intents or webhook_intents else [],
+        alerted_article_ids=[a.id for a in alert_subjects if a.id is not None] if announced else [],
         notify_disposition=disposition,
         intents=intents,
         webhook_intents=webhook_intents,
@@ -1073,7 +1084,7 @@ async def _deliver_one_notification_intent(
                 error="intent has no target URL",
                 terminal=True,
             )
-            refresh_check_delivery(apply_conn, intent.check_result_id)
+            refresh_notification_delivery(apply_conn, intent)
             apply_conn.commit()
         return None
 
@@ -1112,7 +1123,7 @@ async def _send_claimed_notification_intent(
             )
             with short_conn(conn, db_path) as note_conn:
                 if note_unconfirmed_send(note_conn, intent_id, claim_token, delivery.error or "timed out"):
-                    refresh_check_delivery(note_conn, intent.check_result_id)
+                    refresh_notification_delivery(note_conn, intent)
                 note_conn.commit()
             return delivery
 
@@ -1129,7 +1140,7 @@ async def _send_claimed_notification_intent(
                 terminal=terminal,
             )
             if applied:
-                refresh_check_delivery(apply_conn, intent.check_result_id)
+                refresh_notification_delivery(apply_conn, intent)
             apply_conn.commit()
         if not applied:
             logger.warning("Late apply for notification intent id=%d ignored: the claim is no longer ours", intent_id)
@@ -1163,7 +1174,7 @@ async def _send_claimed_notification_intent(
                     error=type(exc).__name__,
                     next_attempt_at=None if sent else next_attempt_at(intent.retry_count),
                 ):
-                    refresh_check_delivery(apply_conn, intent.check_result_id)
+                    refresh_notification_delivery(apply_conn, intent)
                 apply_conn.commit()
         except Exception:
             # The database is what failed; leave the claim to the stale release
@@ -1271,7 +1282,7 @@ async def _drain_notification_intents(
                 item.title,
                 item.created_at.isoformat(),
             )
-            refresh_check_delivery(snapshot, item.check_result_id)
+            refresh_notification_delivery(snapshot, item)
         snapshot.commit()
         pending = list_due_notification_intents(snapshot, to_db_utc(now), _RETRY_DRAIN_LIMIT)
 
@@ -1605,6 +1616,7 @@ async def _run_check_cycle(
         its own: a second gate of the same size would double how many checks the
         pipeline runs at once (AUG-286).
         """
+        send_due_digests(settings, db_path)
         await retry_pending_notifications(settings=settings, db_path=db_path)
         await retry_pending_webhooks(settings=settings, db_path=db_path)
         await retry_pending_check_intents(settings, db_path=db_path, semaphore=semaphore)

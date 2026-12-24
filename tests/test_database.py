@@ -892,6 +892,17 @@ class TestMigrations:
         assert entry is not None, "migration 32 is not registered"
         assert "topic_feed_validators" in entry[1]
 
+    def test_m037_adds_digest_findings_and_is_rerunnable(self, db_conn: sqlite3.Connection) -> None:
+        from app.migrations import MIGRATIONS
+        from app.migrations.m037_digest_findings import up as m037_up
+
+        assert (37, m037_up) in [(version, up) for version, _, up in MIGRATIONS]
+        versions = [version for version, _, _ in MIGRATIONS]
+        assert versions == sorted(versions)
+        columns = {row[1] for row in db_conn.execute("PRAGMA table_info(digest_findings)").fetchall()}
+        assert columns == {"notification_id", "check_result_id"}
+        m037_up(db_conn)
+
     def test_topic_novelty_instruction_column_exists(self, db_conn: sqlite3.Connection) -> None:
         """Migration m022 adds the nullable novelty_instruction column."""
         columns = {row[1] for row in db_conn.execute("PRAGMA table_info(topics)").fetchall()}

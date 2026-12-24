@@ -673,6 +673,11 @@ class NotifyDisposition(StrEnum):
     ALREADY_ALERTED = "already_alerted"
     """An earlier check alerted on these articles, but its knowledge merge did not
     land, so this one re-analyzed them to retry the merge."""
+    DIGEST_QUEUED = "digest_queued"
+    """Waiting for the topic's next digest (``app/digest.py``). Its webhooks, if any,
+    have already gone out."""
+    DIGESTED = "digested"
+    """Reported in a digest. Whether that digest arrived is ``notification_sent``."""
 
 
 _SUPPRESSED_DISPOSITIONS: frozenset[str] = frozenset(
@@ -683,9 +688,10 @@ _SUPPRESSED_DISPOSITIONS: frozenset[str] = frozenset(
         NotifyDisposition.SUPPRESSED_IMPORTANCE,
         NotifyDisposition.ANALYSIS_FAILED,
         NotifyDisposition.ALREADY_ALERTED,
+        NotifyDisposition.DIGEST_QUEUED,
     }
 )
-"""The dispositions that mean no send was ever intended for this check."""
+"""The dispositions that mean this check owes no message, or none before its digest."""
 
 
 class CheckResult(SQLiteModel):
@@ -907,6 +913,8 @@ class NotificationKind(StrEnum):
     NOVELTY = "novelty"
     HEARTBEAT_ALERT = "heartbeat_alert"
     HEARTBEAT_RECOVERY = "heartbeat_recovery"
+    DIGEST = "digest"
+    """Covers several checks, so ``check_result_id`` is NULL: ``digest_findings`` names them."""
 
 
 class PendingNotification(SQLiteModel):

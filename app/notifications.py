@@ -6,6 +6,7 @@ come from the application settings (Apprise URL format).
 
 import asyncio
 import logging
+from datetime import datetime
 from urllib.parse import urlparse, urlunparse
 
 import apprise
@@ -232,6 +233,53 @@ def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple
     parts.extend(footer)
 
     return title, "\n".join(parts)
+
+
+# The least room worth giving one finding in a digest, and its summary: below these
+# the text says nothing, so the finding, or its source URL, is left out instead.
+_DIGEST_FINDING_MIN_CHARS = 120
+_DIGEST_SUMMARY_MIN_CHARS = 60
+
+
+def format_digest(topic_name: str, findings: list[tuple[datetime, NoveltyResult]]) -> tuple[str, str]:
+    """Format the findings of one topic, each with its check time, into one bounded message.
+
+    Most important first, newest first among equals: a date in the process's local
+    timezone, the summary and the first source. The findings share the budget
+    ``format_notification`` works to. A short one leaves its room to those after it,
+    a long summary is trimmed, and when there are too many the least important go.
+    A source URL is never cut, and anything missing is announced by a marker line.
+    The title counts every finding, shown or not.
+    """
+    count = f": {len(findings)} update{'' if len(findings) == 1 else 's'}"
+    title = _fit(topic_name, NOTIFICATION_TITLE_CHAR_LIMIT - len(count)) + count
+
+    ordered = sorted(findings, key=lambda finding: (finding[1].importance, finding[0]), reverse=True)
+    left = NOTIFICATION_BODY_CHAR_LIMIT - len(_OMISSION_LINE)
+    entries: list[str] = []
+    omitted = False
+    for index, (checked_at, novelty) in enumerate(ordered):
+        share = max(left // (len(ordered) - index), _DIGEST_FINDING_MIN_CHARS)
+        if share > left:
+            omitted = True
+            break
+        date = f"{checked_at.astimezone():%Y-%m-%d}: "
+        source = f"\n  {novelty.source_urls[0]}" if novelty.source_urls else ""
+        # Each entry pays for the blank line after it.
+        room = share - len(date) - 2
+        if room - len(source) < _DIGEST_SUMMARY_MIN_CHARS and source:
+            source = ""
+            omitted = True
+        text = novelty.summary or ""
+        summary = _fit(text, room - len(source))
+        omitted = omitted or summary != text
+        entry = f"{date}{summary}{source}"
+        entries.append(entry)
+        left -= len(entry) + 2
+
+    if omitted:
+        entries.append(_OMISSION_LINE)
+    return title, "\n\n".join(entries)
 
 
 def _deliver_one(title: str, body: str, url: str) -> NotificationDelivery:

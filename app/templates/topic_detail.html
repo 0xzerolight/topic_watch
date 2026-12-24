@@ -159,6 +159,10 @@
                 {% endif %}
             </dd>
         </div>
+        <div>
+            <dt>Notifications</dt>
+            <dd>{% if topic.notify_frequency == 'instant' %}instant{% else %}{{ topic.notify_frequency }} digest{% endif %}</dd>
+        </div>
     </dl>
 </section>
 
@@ -374,6 +378,8 @@
                     Sent
                 {% elif check.notification_error %}
                     Failed: {{ check.notification_error }}
+                {% elif check.notify_disposition == 'digest_queued' %}
+                    In digest
                 {% elif check.notify_disposition == 'suppressed_importance' %}
                     {# Below the importance gate: knowledge absorbed it, the send was
                        suppressed. Without this, the row is identical to a silent failure.

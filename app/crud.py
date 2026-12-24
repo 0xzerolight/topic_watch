@@ -1072,18 +1072,23 @@ def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None
     A resend adds newer rows beside the old ones, so only the newest intent per
     target counts. ``None`` and a check without intents are no-ops. Heartbeat
     messages carry the id of the check that triggered them but say nothing about
-    its findings, hence the ``kind`` filter.
+    its findings, hence the ``kind`` filter. A digest is found through
+    ``digest_findings``.
 
     The disposition moves from ``pending`` to ``sent`` when every target has
     delivered. ``pending_knowledge_stale`` keeps its value: it records what happened
-    to the knowledge, which a delivery does not change.
+    to the knowledge, which a delivery does not change. ``digest_queued`` is never
+    sent, even when its webhooks are: the message itself is still to come.
     """
     if check_result_id is None:
         return
     rows = conn.execute(
         """SELECT url, status, last_error FROM pending_notifications
             WHERE id IN (SELECT MAX(id) FROM pending_notifications
-                          WHERE check_result_id = :check_id AND kind = :kind GROUP BY url)
+                          WHERE (check_result_id = :check_id AND kind = :kind)
+                             OR id IN (SELECT notification_id FROM digest_findings
+                                        WHERE check_result_id = :check_id)
+                          GROUP BY url)
            UNION ALL
            SELECT url, status, last_error FROM pending_webhooks
             WHERE id IN (SELECT MAX(id) FROM pending_webhooks WHERE check_result_id = :check_id GROUP BY url)""",
@@ -1101,13 +1106,23 @@ def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None
     ]
     conn.execute(
         """UPDATE check_results
-              SET notification_sent = :sent,
+              SET notification_sent = :sent AND notify_disposition IS NOT 'digest_queued',
                   notification_error = :error,
                   notify_disposition = CASE WHEN :sent AND notify_disposition = 'pending' THEN 'sent'
                                             ELSE notify_disposition END
             WHERE id = :check_id""",
         {"check_id": check_result_id, "sent": int(not unsent), "error": "; ".join(failures) or None},
     )
+
+
+def refresh_notification_delivery(conn: sqlite3.Connection, intent: PendingNotification) -> None:
+    """``refresh_check_delivery`` for every check a notification intent reports. NO commit."""
+    if intent.kind is not NotificationKind.DIGEST:
+        refresh_check_delivery(conn, intent.check_result_id)
+        return
+    rows = conn.execute("SELECT check_result_id FROM digest_findings WHERE notification_id = ?", (intent.id,))
+    for row in rows.fetchall():
+        refresh_check_delivery(conn, row["check_result_id"])
 
 
 def mark_check_seen(conn: sqlite3.Connection, topic_id: int, check_id: int) -> None:
@@ -1311,13 +1326,62 @@ def create_notification_intents(conn: sqlite3.Connection, intents: list[PendingN
     Called from inside the durable check transaction, so the intents land in the
     same commit as the CheckResult that justifies them: either the check happened
     and every target owes a delivery, or neither is true.
+
+    A finding queued for a digest that gets a message of its own (the Notify button)
+    leaves the queue here, in the same commit, so the digest does not repeat it.
     """
     ids: list[int] = []
     for intent in intents:
         cursor = conn.execute(_NOTIFICATION_INTENT_INSERT, intent.to_insert_dict())
         intent.id = cursor.lastrowid
         ids.append(int(cursor.lastrowid or 0))
+        if intent.kind is NotificationKind.NOVELTY:
+            conn.execute(
+                "UPDATE check_results SET notify_disposition = 'pending' "
+                "WHERE id = ? AND notify_disposition = 'digest_queued'",
+                (intent.check_result_id,),
+            )
     return ids
+
+
+# --- Digest queue ---
+#
+# The queue is the checks whose disposition is 'digest_queued'. The value is spelled
+# out in the SQL because SQLite only uses the partial index (m037) for a literal.
+
+
+def list_digest_queues(conn: sqlite3.Connection) -> list[tuple[Topic, str]]:
+    """Every topic with queued findings, and when the oldest of them was checked."""
+    rows = conn.execute(
+        """SELECT t.*, queue.oldest AS oldest_queued FROM topics t
+             JOIN (SELECT topic_id, MIN(checked_at) AS oldest FROM check_results
+                    WHERE notify_disposition = 'digest_queued' GROUP BY topic_id) queue ON queue.topic_id = t.id
+            ORDER BY t.id"""
+    ).fetchall()
+    return [(Topic.from_row(row), row["oldest_queued"]) for row in rows]
+
+
+def list_digest_queue_findings(conn: sqlite3.Connection, topic_id: int) -> list[CheckResult]:
+    """A topic's queued findings, oldest first."""
+    rows = conn.execute(
+        """SELECT * FROM check_results WHERE topic_id = ? AND notify_disposition = 'digest_queued'
+            ORDER BY checked_at, id""",
+        (topic_id,),
+    ).fetchall()
+    return [CheckResult.from_row(row) for row in rows]
+
+
+def create_digest(conn: sqlite3.Connection, intents: list[PendingNotification], check_ids: list[int]) -> None:
+    """Record a digest: its intents, the findings each covers, and those findings leaving the queue. NO commit."""
+    for notification_id in create_notification_intents(conn, intents):
+        conn.executemany(
+            "INSERT INTO digest_findings (notification_id, check_result_id) VALUES (?, ?)",
+            [(notification_id, check_id) for check_id in check_ids],
+        )
+    conn.executemany(
+        "UPDATE check_results SET notify_disposition = 'digested' WHERE id = ?",
+        [(check_id,) for check_id in check_ids],
+    )
 
 
 def create_pending_notification(conn: sqlite3.Connection, notification: PendingNotification) -> PendingNotification:
