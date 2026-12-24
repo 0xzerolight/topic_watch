@@ -1474,11 +1474,21 @@ def delete_old_delivery_intents(conn: sqlite3.Connection, days: int) -> int:
     delivery no matter how old it is, and a 'pending' or 'running' check intent
     still owes a run (AUG-286). The accepted-check ledger ages out on the same
     daily tick as the delivery ledger, so it needs no job and no window of its own.
+
+    One terminal row outlives the window: a delivered heartbeat alert whose outage is
+    still open. The recovery notice goes to the targets that row names
+    (``list_sent_heartbeat_alert_targets``), so pruning it at 30 days made the end of
+    every longer outage silent. It ages out normally once the latch is cleared.
     """
     cutoff = to_db_utc(datetime.now(UTC) - timedelta(days=days))
     removed = conn.execute(
-        "DELETE FROM pending_notifications WHERE status IN ('sent', 'abandoned', 'revoked') AND created_at < ?",
-        (cutoff,),
+        """DELETE FROM pending_notifications
+            WHERE status IN ('sent', 'abandoned', 'revoked') AND created_at < ?
+              AND NOT (status = 'sent' AND kind = ? AND EXISTS (
+                  SELECT 1 FROM topics
+                   WHERE topics.id = pending_notifications.topic_id
+                     AND topics.heartbeat_alerted_at = pending_notifications.latch_value))""",
+        (cutoff, NotificationKind.HEARTBEAT_ALERT.value),
     ).rowcount
     removed += conn.execute(
         "DELETE FROM pending_webhooks WHERE status IN ('sent', 'abandoned', 'revoked') AND created_at < ?",

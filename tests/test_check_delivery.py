@@ -1,6 +1,7 @@
 """A check's stored delivery columns follow its delivery intents."""
 
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -9,11 +10,15 @@ import pytest
 from app.checker import deliver_notification_intents, retry_pending_notifications
 from app.config import LLMSettings, NotificationSettings, Settings
 from app.crud import (
+    claim_heartbeat_alert,
+    clear_heartbeat_alert,
     create_check_result,
     create_notification_intents,
     create_topic,
     create_webhook_intents,
+    delete_old_delivery_intents,
     get_check_result,
+    list_sent_heartbeat_alert_targets,
     refresh_check_delivery,
 )
 from app.models import (
@@ -26,6 +31,7 @@ from app.models import (
     PendingWebhook,
     Topic,
     TopicStatus,
+    to_db_utc,
 )
 from app.webhooks import WebhookOutcome, deliver_webhook_intents, retry_pending_webhooks
 
@@ -166,3 +172,25 @@ def test_a_stale_knowledge_marker_survives_delivery(db_conn: sqlite3.Connection,
     stored = _stored(db_conn, check)
     assert stored.notification_sent is True
     assert stored.notify_disposition == NotifyDisposition.PENDING_KNOWLEDGE_STALE
+
+
+def test_the_live_outage_alert_outlives_ledger_retention(db_conn: sqlite3.Connection, check: CheckResult) -> None:
+    """The recovery notice is addressed from that row, however long the outage lasts."""
+    began = datetime.now(UTC) - timedelta(days=45)
+    earlier = to_db_utc(began - timedelta(days=60))
+    alert = {"kind": NotificationKind.HEARTBEAT_ALERT, "status": DeliveryStatus.SENT, "created_at": began}
+    assert claim_heartbeat_alert(db_conn, check.topic_id, began)
+    create_notification_intents(
+        db_conn,
+        [
+            _notification(check, latch_value=to_db_utc(began), **alert),
+            _notification(check, latch_value=earlier, **alert),
+        ],
+    )
+
+    assert delete_old_delivery_intents(db_conn, 30) == 1
+    assert list_sent_heartbeat_alert_targets(db_conn, check.topic_id, to_db_utc(began)) == {"json://a.example"}
+
+    # Once the outage is over the row is ordinary history again.
+    assert clear_heartbeat_alert(db_conn, check.topic_id)
+    assert delete_old_delivery_intents(db_conn, 30) == 1
