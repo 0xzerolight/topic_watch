@@ -4,6 +4,7 @@ import json
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import instructor
 import litellm
 import pytest
@@ -21,6 +22,7 @@ from app.analysis.llm import (
     analyze_articles,
     generate_initial_knowledge,
     generate_knowledge_update,
+    is_provider_failure,
 )
 from app.analysis.prompts import build_novelty_messages
 from app.config import LLMSettings, Settings
@@ -1055,3 +1057,66 @@ class TestFallbackPredicates:
 
     def test_rate_limit_does_not_fall_back(self) -> None:
         assert _fallback_mode(instructor.Mode.TOOLS, _make_rate_limit_error()) is None
+
+
+# ============================================================
+# TestProviderFailure
+# ============================================================
+
+
+def _status_error(code: int) -> litellm.APIError:
+    return litellm.APIError(status_code=code, message="nope", llm_provider="x", model="m")
+
+
+class TestProviderFailure:
+    """Which failed analyses the checker may retry without counting an attempt."""
+
+    @pytest.mark.parametrize("code", [401, 402, 404, 429, 502, 503])
+    def test_outage_and_account_statuses(self, code: int) -> None:
+        assert is_provider_failure(_status_error(code)) is True
+
+    @pytest.mark.parametrize("code", [400, 403, 408, 422, 500, 504])
+    def test_statuses_one_prompt_can_cause(self, code: int) -> None:
+        assert is_provider_failure(_status_error(code)) is False
+
+    def test_connection_error_counts_although_litellm_stamps_it_500(self) -> None:
+        err = litellm.APIConnectionError(message="refused", llm_provider="x", model="m")
+        assert err.status_code == 500
+        assert is_provider_failure(err) is True
+
+    def test_timeout_never_counts(self) -> None:
+        err = litellm.Timeout(message="slow", model="m", llm_provider="x")
+        assert is_provider_failure(err) is False
+        # Not even when a gateway status or a connection error sits around it.
+        assert is_provider_failure(litellm.Timeout("slow", "m", "x", exception_status_code=503)) is False
+        for cause in (err, httpx.ReadTimeout("slow")):
+            outer = litellm.APIConnectionError(message="closed", llm_provider="x", model="m")
+            outer.__cause__ = cause
+            assert is_provider_failure(outer) is False
+
+    def test_unclassified_error_does_not_count(self) -> None:
+        assert is_provider_failure(ValueError("bug")) is False
+
+    async def test_analysis_reports_it_through_the_instructor_wrapper(self) -> None:
+        for error, expected in ((_make_rate_limit_error, True), (_make_bad_request_error, False)):
+            with (
+                _real_instructor_raising(error),
+                patch("app.analysis.llm.asyncio.sleep", new=AsyncMock()),
+            ):
+                result = await analyze_articles([_make_article()], "Known.", _make_topic(), _make_settings())
+            assert result.error is not None
+            assert result.provider_failure is expected
+
+    async def test_rejected_responses_report_their_tokens(self) -> None:
+        """Every re-prompt is billed, so the failed result carries their sum."""
+        incomplete = NoveltyResult(has_new_info=True, confidence=0.9).model_copy(update={"confidence": 7.0})
+
+        with _fake_acompletion(lambda _kwargs: _tool_call_completion_for(incomplete)) as calls:
+            result = await analyze_articles(
+                [_make_article()], "Known.", _make_topic(), _make_settings(llm_max_retries=1)
+            )
+
+        assert result.error is not None
+        assert result.provider_failure is False
+        assert (result.prompt_tokens, result.completion_tokens) == (11 * len(calls), 7 * len(calls))
+        assert len(calls) == 2
