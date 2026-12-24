@@ -1997,10 +1997,9 @@ class TestRestatementFilter:
         kept = _filter_restated_key_facts(facts, summary)
         assert kept == []
 
-    # --- Boundary seam tests for the two tuned constants (OVH-078) ---
-    # _RESTATEMENT_MIN_FACT_WORDS = 4 ; _RESTATEMENT_PHRASE_OVERLAP_THRESHOLD = 0.8.
-    # These pin where retuning either constant (or a >= /< slip) silently changes
-    # which genuinely-new facts get hidden.
+    # --- Boundary seam tests (OVH-078): _RESTATEMENT_MIN_FACT_WORDS = 4, and the
+    # WHOLE fact has to be in the summary. They pin where a change silently hides
+    # genuinely-new facts.
 
     def test_three_word_fact_fully_contained_is_kept_below_min_words(self) -> None:
         """A 3-word fact whose words all appear as a contiguous run is KEPT — it
@@ -2012,26 +2011,21 @@ class TestRestatementFilter:
         facts = ["alpha beta gamma"]  # 3 content words, run == 3, but < min 4
         assert _filter_restated_key_facts(facts, summary) == facts
 
-    def test_five_word_fact_with_four_word_run_at_080_is_dropped(self) -> None:
-        """A 5-word fact whose longest contiguous run is exactly 4 (4/5 == 0.80)
-        is DROPPED — at the threshold. Word order differs from the summary so the
-        full phrase is not a verbatim substring; only the word-run branch fires."""
-        from app.analysis.llm import _filter_restated_key_facts, _normalize_for_match
-
-        fact = "the quick brown fox today"  # 5 content words
-        summary = "Note: the quick brown fox jumped over things."  # contains the 4-word run
-        # Guard the test's own premise: the full phrase is NOT a verbatim substring,
-        # so a pass here proves the contiguous-run branch (not substring) did it.
-        assert _normalize_for_match(fact) not in _normalize_for_match(summary)
-        assert _filter_restated_key_facts([fact], summary) == []
-
-    def test_five_word_fact_with_three_word_run_at_060_is_kept(self) -> None:
-        """A 5-word fact whose longest contiguous run is 3 (3/5 == 0.60) is KEPT —
-        below the 0.80 overlap threshold."""
+    def test_five_word_fact_with_four_known_words_is_kept(self) -> None:
+        """One word the summary lacks can be the news, so 4 of 5 is not enough."""
         from app.analysis.llm import _filter_restated_key_facts
 
-        fact = "alpha beta gamma delta epsilon"  # 5 content words
-        summary = "Note: alpha beta gamma appeared but delta and epsilon were elsewhere entirely."
+        fact = "the quick brown fox today"
+        summary = "Note: the quick brown fox jumped over things."
+        assert _filter_restated_key_facts([fact], summary) == [fact]
+
+    def test_fact_that_changes_only_the_value_is_kept(self) -> None:
+        """The value sits last in a sentence that is otherwise word for word the
+        stored one, so any partial-overlap rule drops exactly the news."""
+        from app.analysis.llm import _filter_restated_key_facts
+
+        summary = "The fab in Dresden is scheduled to begin volume production in the third quarter of 2026."
+        fact = "The fab in Dresden is scheduled to begin volume production in the third quarter of 2027"
         assert _filter_restated_key_facts([fact], summary) == [fact]
 
     async def test_analyze_articles_filters_restated_key_facts(self) -> None:
@@ -2181,8 +2175,10 @@ class TestRestatementFilterCost:
         is to KEEP the fact, never to hide it."""
         import time
 
-        summary = " ".join(["same"] * 10_000)
-        facts = [" ".join(["same"] * 50 + ["mismatch"] + ["same"] * 49)] * 20
+        # Every word is frequent and the pattern never occurs, so there is no rare
+        # word to anchor on and each position has to be probed.
+        summary = " ".join(["one", "two"] * 6_000)
+        facts = [" ".join(["one", "one", "two", "two"] * 25)] * 20
 
         started = time.perf_counter()
         kept = _filter_restated_key_facts(facts, summary)

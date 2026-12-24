@@ -5,8 +5,9 @@ mixed with this phrase-matching logic. ``llm.py`` re-exports the public names fo
 back-compat.
 
 A key_fact is dropped only when it is a CLEAR restatement of the existing
-knowledge summary: a long *contiguous* word-sequence (n-gram) of the fact appears,
-in order and adjacent, inside the summary. Matching is on WORD TOKENS, never on
+knowledge summary: ALL its words appear, in order and adjacent, inside the summary.
+A partial overlap is not enough: what a one-word difference changes is the value
+("... in the third quarter of 2027"), which is the news itself. Matching is on WORD TOKENS, never on
 raw characters, so a fact can only match at word boundaries — character
 containment used to drop "He won." as a restatement of "She won." (AUG-165).
 Phrase-level matching (not bag-of-words set overlap) is likewise required so a
@@ -16,13 +17,9 @@ silently dropped. Conservative by design.
 
 import re
 from collections import defaultdict
-from math import ceil
 
-# Restatement requires the longest fact word-sequence shared contiguously with
-# the summary to cover at least this fraction of the fact's content words...
-_RESTATEMENT_PHRASE_OVERLAP_THRESHOLD = 0.8
-# ...and the fact must have at least this many content words. Shorter facts are
-# never auto-dropped, since coincidental phrase matches are too easy on them.
+# A fact must have at least this many content words to be dropped. Shorter facts
+# never are, since coincidental phrase matches are too easy on them.
 _RESTATEMENT_MIN_FACT_WORDS = 4
 _WORD_RE = re.compile(r"\w+")
 # Hard ceiling on window comparisons per fact. Anchoring on the summary's word
@@ -51,11 +48,6 @@ def _word_positions(words: list[str]) -> dict[str, list[int]]:
     for index, word in enumerate(words):
         positions[word].append(index)
     return positions
-
-
-def _required_run(fact_words: list[str]) -> int:
-    """How many contiguous words a fact must share with the summary to be dropped."""
-    return ceil(_RESTATEMENT_PHRASE_OVERLAP_THRESHOLD * len(fact_words))
 
 
 def _has_shared_run(
@@ -100,10 +92,8 @@ def _is_restatement(fact: str, knowledge_summary: str) -> bool:
     """True if ``fact`` clearly restates content already in the summary.
 
     One conservative, phrase-level signal: the fact has at least
-    ``_RESTATEMENT_MIN_FACT_WORDS`` content words AND its longest contiguous
-    word-sequence shared with the summary covers at least
-    ``_RESTATEMENT_PHRASE_OVERLAP_THRESHOLD`` of the fact's words. A fact repeated
-    verbatim is simply the ratio-1.0 case of that rule.
+    ``_RESTATEMENT_MIN_FACT_WORDS`` content words AND the summary contains the whole
+    fact as one contiguous word-sequence.
 
     Set-overlap is deliberately NOT used: scattered, non-contiguous word matches
     must never drop a short, genuinely-new fact. Character containment is not used
@@ -123,7 +113,7 @@ def _is_restatement_of(fact: str, summary_words: list[str], summary_positions: d
     fact_words = _content_words(fact)
     if len(fact_words) < _RESTATEMENT_MIN_FACT_WORDS:
         return False
-    return _has_shared_run(fact_words, summary_words, summary_positions, _required_run(fact_words))
+    return _has_shared_run(fact_words, summary_words, summary_positions, len(fact_words))
 
 
 def filter_restated_key_facts(key_facts: list[str], knowledge_summary: str) -> list[str]:
