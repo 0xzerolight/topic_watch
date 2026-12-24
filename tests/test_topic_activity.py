@@ -1,4 +1,4 @@
-"""The 30-day activity totals."""
+"""The 30-day activity totals and the thin-baseline notice."""
 
 import sqlite3
 from collections.abc import AsyncGenerator
@@ -10,8 +10,10 @@ import pytest
 from app import crud
 from app.config import Settings
 from app.main import app
-from app.models import CheckResult, Topic, TopicStatus
+from app.models import CheckResult, KnowledgeRevision, KnowledgeRevisionSource, Topic, TopicStatus
 from app.web.dependencies import get_db_conn, get_settings
+
+NOTICE = "The first research found too little"
 
 
 @pytest.fixture
@@ -22,8 +24,8 @@ async def client(db_conn: sqlite3.Connection) -> AsyncGenerator[httpx.AsyncClien
         yield ac
 
 
-def _topic(conn: sqlite3.Connection, name: str) -> int:
-    topic = crud.create_topic(conn, Topic(name=name, description="d", status=TopicStatus.READY))
+def _topic(conn: sqlite3.Connection, name: str, status: TopicStatus = TopicStatus.READY) -> int:
+    topic = crud.create_topic(conn, Topic(name=name, description="d", status=status))
     conn.commit()
     assert topic.id is not None
     return topic.id
@@ -39,6 +41,13 @@ def _check(conn: sqlite3.Connection, topic_id: int, *, days_ago: int, tokens: in
             prompt_tokens=tokens - 1,
             completion_tokens=1,
         ),
+    )
+    conn.commit()
+
+
+def _revision(conn: sqlite3.Connection, topic_id: int, source: KnowledgeRevisionSource) -> None:
+    crud.create_knowledge_revision(
+        conn, KnowledgeRevision(topic_id=topic_id, summary_text="s", token_count=1, source=source)
     )
     conn.commit()
 
@@ -87,3 +96,31 @@ class TestActivityTotals:
         text = (await client.get("/")).text
         assert "1,234" in text
         assert "most: Rust &lt;3" in text
+
+
+class TestThinBaselineNotice:
+    async def test_only_while_the_flagged_init_is_newest(self, client, db_conn) -> None:
+        topic_id = _topic(db_conn, "A")
+        url = f"/topics/{topic_id}"
+        assert NOTICE not in (await client.get(url)).text
+
+        _revision(db_conn, topic_id, KnowledgeRevisionSource.INIT)
+        assert NOTICE not in (await client.get(url)).text
+
+        crud.flag_thin_baseline(db_conn, topic_id)
+        db_conn.commit()
+        page = (await client.get(url)).text
+        assert NOTICE in page
+        notice = page[page.index('id="thin-baseline"') :].split("</div>")[0]
+        assert f'action="{url}/init"' in notice
+        assert 'name="csrf_token"' in notice
+
+        _revision(db_conn, topic_id, KnowledgeRevisionSource.UPDATE)
+        assert NOTICE not in (await client.get(url)).text
+
+    async def test_hidden_while_research_is_running_again(self, client, db_conn) -> None:
+        topic_id = _topic(db_conn, "A", status=TopicStatus.RESEARCHING)
+        _revision(db_conn, topic_id, KnowledgeRevisionSource.INIT)
+        crud.flag_thin_baseline(db_conn, topic_id)
+        db_conn.commit()
+        assert NOTICE not in (await client.get(f"/topics/{topic_id}")).text

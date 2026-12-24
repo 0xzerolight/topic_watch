@@ -56,6 +56,20 @@
    <small class="quiet">This topic is currently disabled and will not be checked automatically.</small></p>
 {% endif %}
 
+{# Only while the newest revision is the flagged first research: any later one has
+   added to it or replaced it. SIBLING of #status-area — never inside it. #}
+{% if topic.status.value == "ready" and revisions and revisions[0].thin_baseline %}
+<div class="alert alert-warning" id="thin-baseline">
+    <strong>The first research found too little.</strong>
+    <small>Early alerts may repeat facts that are already known. Research again once there is more to read.</small>
+    <form method="post" action="/topics/{{ topic.id }}/init" style="margin: 0.5rem 0 0;"
+          onsubmit="return confirm('Re-initialize knowledge? This will delete the current knowledge state and re-run research.')">
+        <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+        <button type="submit" class="btn-sm outline secondary">Research again</button>
+    </form>
+</div>
+{% endif %}
+
 {# The reason for opening this page: what is new, before the settings and the
    history that lead there. SIBLING of #status-area — never inside it. #}
 {% if latest_novelty %}
