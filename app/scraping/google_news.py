@@ -19,7 +19,15 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-from app.scraping.source import Deadline, SourceDeadlineExceeded, bounded, host_matches, url_hostname
+from app.log_redaction import redact_url
+from app.scraping.source import (
+    Deadline,
+    SourceDeadlineExceeded,
+    bounded,
+    fetch_error_label,
+    host_matches,
+    url_hostname,
+)
 from app.url_validation import is_absolute_http_url, safe_get, safe_send
 
 logger = logging.getLogger(__name__)
@@ -166,7 +174,7 @@ async def _get_decoding_params(
                 raise _RateLimitedError(_parse_retry_after(response))
             response.raise_for_status()
         except httpx.HTTPError as exc:
-            logger.debug("Failed to fetch Google News article page (%s): %s", path_prefix, exc)
+            logger.debug("Failed to fetch Google News article page (%s): %s", path_prefix, fetch_error_label(exc))
             continue
 
         sig_match = _SIG_RE.search(response.text)
@@ -224,7 +232,7 @@ async def _decode_url(
             raise _RateLimitedError(_parse_retry_after(response))
         response.raise_for_status()
     except httpx.HTTPError as exc:
-        logger.debug("batchexecute request failed: %s", exc)
+        logger.debug("batchexecute request failed: %s", fetch_error_label(exc))
         return None
 
     payload = _rpc_payload(response.text)
@@ -312,7 +320,7 @@ async def _resolve_or_raise(
     signature, timestamp = params
     decoded = await _decode_url(article_id, signature, timestamp, client)
     if decoded:
-        logger.debug("Resolved Google News URL: %s -> %s", url[:60], decoded[:80])
+        logger.debug("Resolved Google News URL: %s -> %s", redact_url(url), redact_url(decoded))
         return decoded
 
     return url
@@ -419,7 +427,7 @@ async def resolve_google_news_urls(
             decoder_breaks += 1
         if result is None:
             failures += 1
-            logger.debug("Could not resolve Google News URL: %s", url[:80])
+            logger.debug("Could not resolve Google News URL: %s", redact_url(url))
         else:
             resolved[url] = result
 

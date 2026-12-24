@@ -28,6 +28,7 @@ from app.crud import (
     upsert_feed_health_success,
 )
 from app.database import get_connection, get_db
+from app.log_redaction import redact_url
 from app.models import Article, FeedHealth, Topic
 from app.scraping.content import extract_article_content
 from app.scraping.exa import fetch_exa_source as fetch_exa_source
@@ -44,6 +45,7 @@ from app.scraping.source import (
     body_digest,
     bounded,
     collapse_duplicate_entries,
+    fetch_error_label,
     ranking_date,
     revision_marker,
     stored_story_keys,
@@ -140,7 +142,7 @@ def _insert_or_count_dup(
         logger.warning(
             "Dropped duplicate article (concurrent insert race) for topic '%s': %s",
             topic_name,
-            article.url,
+            redact_url(article.url),
         )
         return False
 
@@ -164,7 +166,7 @@ def apply_feed_health(conn: sqlite3.Connection, outcomes: list[FeedHealthOutcome
             else:
                 upsert_feed_health_failure(conn, outcome.feed_url, outcome.error_msg or "Unknown error")
         except Exception:
-            logger.warning("Failed to record feed health for %s", outcome.feed_url, exc_info=True)
+            logger.warning("Failed to record feed health for %s", redact_url(outcome.feed_url), exc_info=True)
 
 
 def _commit_feed_health(db_path: Path | None, outcomes: list[FeedHealthOutcome]) -> None:
@@ -471,7 +473,7 @@ def _drop_resolved_duplicates(
     for entry, content_hash in fetch_batch:
         story = story_identity(entry)
         if stored.holds(entry) or story in seen_stories:
-            logger.info("Resolved URL belongs to a story this topic already has: %s", entry.url)
+            logger.info("Resolved URL belongs to a story this topic already has: %s", redact_url(entry.url))
             continue
         seen_stories.add(story)
         kept.append((entry, content_hash))
@@ -603,7 +605,7 @@ def _drop_unchanged_representations(
         else:
             settled = offered in by_story.get(story, set())
         if settled:
-            logger.info("Story unchanged since it was stored; not re-storing: %s", entry.url)
+            logger.info("Story unchanged since it was stored; not re-storing: %s", redact_url(entry.url))
             unchanged.add(index)
     return [row for index, row in enumerate(pending) if index not in unchanged]
 
@@ -629,7 +631,7 @@ def _store_articles(
     pending: list[tuple[FeedEntry, str, str | None, str | None]] = list(reuse_batch)
     for (entry, content_hash), content in zip(fetch_batch, contents, strict=False):
         if isinstance(content, BaseException):
-            logger.warning("Content extraction failed for %s: %s", entry.url, content)
+            logger.warning("Content extraction failed for %s: %s", redact_url(entry.url), fetch_error_label(content))
             content = entry.summary
         resolved_content = content if isinstance(content, str) and content else None
         pending.append((entry, content_hash, resolved_content, None))

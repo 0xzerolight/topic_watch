@@ -13,6 +13,7 @@ import httpx
 import trafilatura
 
 from app.log_redaction import redact_url
+from app.scraping.source import fetch_error_label
 from app.url_validation import PrivateRedirectError, safe_get
 
 logger = logging.getLogger(__name__)
@@ -80,18 +81,18 @@ async def _fetch_html(
                 is_server_error = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500
                 is_timeout = isinstance(exc, httpx.TimeoutException)
                 if (is_timeout or is_server_error) and attempt < max_attempts - 1:
-                    logger.debug("Article fetch attempt %d failed for %s, retrying", attempt + 1, url)
+                    logger.debug("Article fetch attempt %d failed for %s, retrying", attempt + 1, redact_url(url))
                     await asyncio.sleep(2)
                     continue
-                logger.warning("Failed to fetch article: %s", url, exc_info=True)
+                logger.warning("Failed to fetch article: %s — %s", redact_url(url), fetch_error_label(exc))
                 return None
             except PrivateRedirectError:
                 # Deterministic, so never retried. Logged with the redacted URL
                 # rather than the exception text, which carries the full one.
                 logger.warning("Blocked article fetch to private/reserved URL: %s", redact_url(url))
                 return None
-            except Exception:
-                logger.warning("Failed to fetch article: %s", url, exc_info=True)
+            except Exception as exc:
+                logger.warning("Failed to fetch article: %s — %s", redact_url(url), fetch_error_label(exc))
                 return None
         return None  # pragma: no cover
     finally:
@@ -134,8 +135,8 @@ async def extract_article_content(
         # OVH-045: HTML fetched but both passes extracted nothing (JS-heavy,
         # paywall, anti-bot). Surface the summary-degradation so an operator can
         # tell the LLM is reasoning over the short RSS summary, not full text.
-        logger.info("trafilatura extracted nothing for %s, using RSS summary", url)
+        logger.info("trafilatura extracted nothing for %s, using RSS summary", redact_url(url))
     else:
-        logger.debug("No HTML fetched for %s, using RSS summary", url)
+        logger.debug("No HTML fetched for %s, using RSS summary", redact_url(url))
 
     return _truncate(fallback_summary, max_content_length)

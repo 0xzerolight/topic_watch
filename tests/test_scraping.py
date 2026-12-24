@@ -3512,11 +3512,11 @@ class TestHostileFeedBodies:
     def test_google_href_scan_stays_linear(self) -> None:
         """S1: an unclosed run of ``<a`` made the href scan quadratic on the event loop."""
         hostile = "<a " * 5000
-        started = time.perf_counter()
+        started = time.thread_time()  # CPU time, so a loaded machine cannot fail this
         assert _resolve_google_news_url("https://news.google.com/rss/articles/x", hostile) == (
             "https://news.google.com/rss/articles/x"
         )
-        assert time.perf_counter() - started < 0.2
+        assert time.thread_time() - started < 0.2
 
     async def test_a_body_naming_a_local_file_never_opens_it(self, tmp_path: Path) -> None:
         """F-B1: feedparser opens a bytes argument as a path before reading it as a document."""
@@ -3683,3 +3683,75 @@ class TestPublishedCutoff:
         expected = datetime.now(UTC) - timedelta(days=30)
         assert abs(check_call.kwargs["published_after"] - expected) < timedelta(minutes=1)
         assert init_call.kwargs.get("published_after") is None
+
+
+class TestArticleUrlsAreRedactedInLogs:
+    """S5: an article link may carry a signed token; no log line may repeat it."""
+
+    _URL = "https://user:s3cr3tpass@example.com/a?token=QUERYSECRET"
+
+    @staticmethod
+    def _assert_clean(caplog: pytest.LogCaptureFixture, *expected: str) -> None:
+        # caplog.text is the formatted output, so it includes any traceback.
+        assert "s3cr3tpass" not in caplog.text
+        assert "QUERYSECRET" not in caplog.text
+        for fragment in expected:
+            assert fragment in caplog.text
+
+    @pytest.mark.parametrize(
+        ("response", "expected"),
+        [
+            (httpx.Response(403), "HTTP 403"),
+            (httpx.RemoteProtocolError(f"bad reply from {_URL}"), "RemoteProtocolError"),
+        ],
+        ids=["http-error", "transport-error"],
+    )
+    async def test_failed_fetch(
+        self, caplog: pytest.LogCaptureFixture, response: httpx.Response | Exception, expected: str
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        with caplog.at_level("DEBUG", logger="app.scraping"):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                await extract_article_content(self._URL, client=client)
+
+        self._assert_clean(caplog, "https://example.com", expected)
+
+    async def test_nothing_extracted(self, caplog: pytest.LogCaptureFixture) -> None:
+        transport = _mock_transport({"example.com": (200, "<html><body></body></html>")})
+        with caplog.at_level("DEBUG", logger="app.scraping"):
+            async with httpx.AsyncClient(transport=transport) as client:
+                await extract_article_content(self._URL, client=client)
+
+        self._assert_clean(caplog, "extracted nothing")
+
+    async def test_pipeline_lines(
+        self, db_conn: sqlite3.Connection, db_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Extraction failure, the unchanged-story skip and the insert race each name the article."""
+        topic = create_topic(db_conn, Topic(name="Redacted", description="d"))
+        db_conn.commit()
+        assert topic.id is not None
+        entry = FeedEntry(title="A", url=self._URL, summary="s", source_feed="feed")
+
+        async def run(entry: FeedEntry, extraction: AsyncMock) -> None:
+            with (
+                patch("app.scraping.fetch_feeds_for_topic", return_value=FeedResponse(entries=[entry])),
+                patch("app.scraping.extract_article_content", extraction),
+            ):
+                await fetch_new_articles_for_topic(topic, db_path=db_path)
+
+        with caplog.at_level("DEBUG", logger="app.scraping"):
+            await run(entry, AsyncMock(side_effect=RuntimeError(f"cannot parse {self._URL}")))
+            revised = entry.model_copy(update={"updated": datetime.now(UTC)})
+            await run(revised, AsyncMock(return_value="s"))
+            with patch("app.scraping.create_article", side_effect=sqlite3.IntegrityError):
+                other = entry.model_copy(update={"title": "B"})
+                await run(other, AsyncMock(return_value="body"))
+
+        self._assert_clean(
+            caplog, "Content extraction failed", "Story unchanged since it was stored", "Dropped duplicate article"
+        )

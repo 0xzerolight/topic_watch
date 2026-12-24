@@ -36,6 +36,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+import httpx
 from pydantic import BaseModel
 
 from app.feed_backoff import BACKOFF_BASE_MINUTES, BACKOFF_CAP_HOURS
@@ -231,6 +232,17 @@ async def bounded(deadline: Deadline, stage: str, coro: Coroutine[Any, Any, T]) 
             return await coro
     except TimeoutError as exc:
         raise SourceDeadlineExceeded(f"{DEADLINE_ERROR} during {stage}") from exc
+
+
+def fetch_error_label(exc: BaseException) -> str:
+    """Name a failed fetch for a log line: its HTTP status, or the exception type.
+
+    Never the exception's own text. httpx writes the full request URL into it, and
+    an article or feed URL may carry a token.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
 
 
 def url_hostname(url: str) -> str:
