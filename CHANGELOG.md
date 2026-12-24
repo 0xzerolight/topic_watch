@@ -10,6 +10,8 @@ reliable signal of change scope; historical tags are not renumbered.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-24
+
 ### Added
 
 - Digest Mode. A topic can collect its findings and send them as one message, daily or weekly (Mondays), at 08:00 in the server's time zone (UTC in Docker unless `TZ` is set). Webhooks stay instant, and Notify on a queued finding sends it at once
