@@ -226,10 +226,21 @@ def parse_opml(
     # in the DB or appeared earlier in this import, so validation never resolves
     # a URL twice. ``seen_urls`` is consumed in order to preserve intra-import
     # dedup semantics (first occurrence wins).
+    #
+    # An outline from our own export names the topic it belongs to, and topics may
+    # share a feed, so there a URL repeats only within its topic: deduplicating it
+    # across the file restored one of the topics and dropped the other. Importing
+    # the same export twice is caught by the name-collision check below.
     seen_urls = set(existing_feed_urls)
+    seen_in_group: set[tuple[str, str]] = set()
     survivors: list[_Candidate] = []
     for candidate in candidates:
-        if candidate.url in seen_urls:
+        if candidate.group:
+            duplicate = (candidate.group, candidate.url) in seen_in_group
+            seen_in_group.add((candidate.group, candidate.url))
+        else:
+            duplicate = candidate.url in seen_urls
+        if duplicate:
             result.skipped_dupes += 1
             continue
         survivors.append(candidate)
@@ -251,7 +262,7 @@ def parse_opml(
     # step. Each URL still flows through ``validate_feed_url`` (DNS + private-IP
     # check), but bounded concurrency caps wall-clock + resolver fan-out so slow
     # hosts don't serialize (OVH-053). Resolve each unique URL exactly once.
-    errors_by_url = _validate_urls_concurrently([c.url for c in survivors])
+    errors_by_url = _validate_urls_concurrently(list(dict.fromkeys(c.url for c in survivors)))
 
     # 2c. Apply pass (no network): consume validation results in document order,
     # preserving the original merge / name-collision accounting.
@@ -292,7 +303,13 @@ def parse_opml(
             disambiguated += 1
         taken_names.add(name)
 
-        topic = {"name": name, "feed_urls": [candidate.url], "tags": list(candidate.tags)}
+        topic = {
+            "name": name,
+            "feed_urls": [candidate.url],
+            "tags": list(candidate.tags),
+            # From our own export: the route must not drop feeds other topics use.
+            "restored": bool(candidate.group),
+        }
         result.topics.append(topic)
         if candidate.group:
             by_group[candidate.group] = topic

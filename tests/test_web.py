@@ -488,6 +488,25 @@ class TestOpmlImportRechecksAfterValidation:
         assert response.status_code == 303
         assert get_topic_by_name(db_conn, "Second Name") is None
 
+    async def test_an_export_restores_every_topic_on_a_shared_feed(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        """F-B7: the live-URL recheck must not drop the topics the parser kept."""
+        from app.opml import export_opml
+
+        feed = "https://feeds.example.com/shared"
+        backup = export_opml([{"name": name, "feed_urls": [feed], "tags": []} for name in ("First", "Second")])
+        create_topic(db_conn, Topic(name="First", description="d", feed_urls=[feed]))
+        db_conn.commit()
+
+        response = await client.post(
+            "/import/opml", files={"opml_file": ("backup.opml", backup, "text/xml")}, follow_redirects=False
+        )
+
+        assert response.status_code == 303
+        restored = get_topic_by_name(db_conn, "Second")
+        assert restored is not None and restored.feed_urls == [feed]
+
 
 class TestDashboardStatsFreshness:
     """The Active/Total stat cards must reflect mutations on the very next load.

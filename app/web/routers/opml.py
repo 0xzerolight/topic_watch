@@ -159,7 +159,9 @@ async def import_opml_handler(
     stale_dupes = 0
     for topic_data in result.topics:
         name = topic_data["name"]
-        urls = [url for url in topic_data["feed_urls"] if url not in live_urls]
+        urls = topic_data["feed_urls"]
+        if not topic_data.get("restored"):
+            urls = [url for url in urls if url not in live_urls]
         if name in live_names or not urls:
             stale_dupes += 1
             continue

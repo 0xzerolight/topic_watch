@@ -356,6 +356,45 @@ class TestExportOPML:
             "https://b.example.com/feed",
         }
 
+    def test_round_trip_keeps_topics_that_share_a_feed(self):
+        """F-B7: a backup of two topics on one feed must restore two topics."""
+        shared, own = "https://shared.example.com/feed", "https://own.example.com/feed"
+        xml = export_opml(
+            [
+                {"name": "First", "feed_urls": [shared], "tags": []},
+                {"name": "Second", "feed_urls": [shared, own], "tags": []},
+            ]
+        )
+        validated: list[str] = []
+
+        def validate(url: str) -> None:
+            validated.append(url)
+
+        with patch("app.opml.validate_feed_url", side_effect=validate):
+            # The shared feed also belongs to a topic already in the database.
+            result = parse_opml(xml, {shared}, existing_topic_names={"Elsewhere"})
+
+        assert {t["name"]: t["feed_urls"] for t in result.topics} == {"First": [shared], "Second": [shared, own]}
+        assert result.skipped_dupes == 0
+        # One resolver lookup per URL, however many topics carry it.
+        assert sorted(validated) == [own, shared]
+
+    def test_reimporting_an_export_is_stopped_by_name(self):
+        topic = {"name": "First", "feed_urls": ["https://shared.example.com/feed"], "tags": []}
+        with patch("app.opml.validate_feed_url", return_value=None):
+            result = parse_opml(export_opml([topic]), set(topic["feed_urls"]), existing_topic_names={"First"})
+
+        assert result.topics == []
+        assert result.skipped_name_dupes == 1
+
+    def test_a_repeated_outline_inside_one_topic_is_still_a_duplicate(self):
+        feed = "https://shared.example.com/feed"
+        with patch("app.opml.validate_feed_url", return_value=None):
+            result = parse_opml(export_opml([{"name": "First", "feed_urls": [feed, feed], "tags": []}]), set())
+
+        assert result.topics[0]["feed_urls"] == [feed]
+        assert result.skipped_dupes == 1
+
     def test_round_trip_preserves_every_tag(self):
         """TW-AUD-026: folders carry one tag; the export carries them all."""
         original_topics = [
