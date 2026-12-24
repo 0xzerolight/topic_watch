@@ -308,3 +308,14 @@ class TestCreateTopic:
         (error,) = response.json()["detail"]
         assert error.keys() == {"type", "loc", "msg"}
         assert error["loc"] == (["body", loc] if loc else ["body"])
+
+    @pytest.mark.parametrize("mode", [{}, {"feed_mode": "auto"}, {"feed_mode": "exa"}])
+    async def test_feed_urls_need_a_mode_that_reads_them(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection, mode: dict[str, str]
+    ) -> None:
+        app.dependency_overrides[get_settings] = lambda: _settings(exa=ExaSettings(enabled=True, api_key="exa-key"))
+        body = {**_BODY, **mode, "feed_urls": ["https://example.com/feed.xml"]}
+        response = await client.post("/api/v1/topics", json=body, headers=SCRIPT)
+        assert response.status_code == 422
+        assert response.json()["detail"] == ["feed_urls needs feed_mode manual or hybrid."]
+        assert get_topic_by_name(db_conn, "Scripted") is None

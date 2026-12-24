@@ -24,7 +24,7 @@ from app.crud import (
     update_topic,
 )
 from app.database import get_db
-from app.models import KnowledgeState, NotifyFrequency, Topic, TopicStatus, normalize_tag
+from app.models import FeedMode, KnowledgeState, NotifyFrequency, Topic, TopicStatus, normalize_tag
 from app.web.csrf import verify_api_csrf
 from app.web.dependencies import get_db_conn, get_settings
 from app.web.findings import stored_findings
@@ -230,6 +230,10 @@ async def api_create_topic(
 
     422 lists what is wrong with the submission; 409 means the name is taken.
     """
+    # The form keeps the URLs of a mode the user switched away from, so its validator
+    # ignores them. Here they were sent on purpose.
+    if body.feed_mode in (FeedMode.AUTO, FeedMode.EXA) and any(url.strip() for url in body.feed_urls):
+        raise HTTPException(status_code=422, detail=["feed_urls needs feed_mode manual or hybrid."])
     db_path = getattr(request.app.state, "db_path", None)
     try:
         return await create_topic_from_form(conn, body.as_form(), settings, background_tasks, db_path)
