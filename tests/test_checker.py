@@ -2466,6 +2466,40 @@ class TestDeliveryIntentDurability:
         assert PendingNotification(topic_id=1, title="T", body="B").max_retries > MAX_UNCONFIRMED_SENDS
         assert db_conn.execute("SELECT status FROM pending_notifications").fetchone()["status"] == "abandoned"
 
+    async def test_a_timed_out_send_does_not_use_up_the_retries_of_known_failures(
+        self, db_conn: sqlite3.Connection
+    ) -> None:
+        """One slow answer, then a channel that is down: it still gets its eight attempts."""
+        topic = _make_topic(db_conn)
+        create_pending_notification(
+            db_conn, PendingNotification(topic_id=topic.id, title="T", body="B", url="json://slow")
+        )
+        db_conn.commit()
+        outcomes = [NotificationDelivery(url="json://slow", ok=False, error="timed out", timed_out=True)]
+        outcomes += [NotificationDelivery(url="json://slow", ok=False, error="down")] * 20
+
+        with patch("app.checker.send_single_notification", new_callable=AsyncMock, side_effect=outcomes) as send:
+            for _ in range(12):
+                await retry_pending_notifications(db_conn, _make_settings())
+                db_conn.execute("UPDATE pending_notifications SET claimed_at = '2020-01-01' WHERE status = 'sending'")
+                db_conn.execute("UPDATE pending_notifications SET next_attempt_at = NULL")
+                db_conn.commit()
+
+        row = db_conn.execute("SELECT * FROM pending_notifications").fetchone()
+        assert (row["status"], row["retry_count"], row["unconfirmed_sends"]) == ("abandoned", 8, 1)
+        assert row["max_retries"] == 8
+        assert send.await_count == 9
+
+    def test_a_row_out_of_unconfirmed_sends_cannot_be_claimed(self, db_conn: sqlite3.Connection) -> None:
+        topic = _make_topic(db_conn)
+        intent = create_pending_notification(
+            db_conn, PendingNotification(topic_id=topic.id, title="T", body="B", url="json://slow")
+        )
+        db_conn.execute("UPDATE pending_notifications SET unconfirmed_sends = ?", (MAX_UNCONFIRMED_SENDS,))
+        now_iso = to_db_utc(datetime.now(UTC))
+        assert claim_notification_intent(db_conn, intent.id, "tok", now_iso) is False
+        assert list_pending_notifications(db_conn) == []
+
     @pytest.mark.parametrize(
         ("error", "status"),
         [

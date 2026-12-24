@@ -1404,10 +1404,17 @@ _NOTIFICATION_INTENT_INSERT = """INSERT INTO pending_notifications
      :created_at, :retry_count, :max_retries, :status, :kind, :next_attempt_at,
      :latch_value)"""
 
-# Only rows that are pending, still have attempts left, and are due. All three
+# How many sends with an unknown outcome one intent gets. Each of them may have
+# been delivered, so this is a bound on duplicate alerts, not on lost ones; it is
+# lower than ``PendingNotification.max_retries``, which counts sends that are known
+# to have failed and can be repeated without that risk.
+MAX_UNCONFIRMED_SENDS = 3
+
+# Only rows that are pending, still have attempts left, and are due. All of these
 # conditions are part of the atomic claim, not a preceding SELECT.
 _NOTIFICATION_DUE = (
-    "status = 'pending' AND retry_count < max_retries AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
+    "status = 'pending' AND retry_count < max_retries AND unconfirmed_sends < ? "
+    "AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
 )
 
 
@@ -1491,8 +1498,9 @@ def list_pending_notifications(
     """
     rows = conn.execute(
         "SELECT * FROM pending_notifications "
-        "WHERE status = 'pending' AND retry_count < max_retries "
-        "ORDER BY created_at ASC, id ASC"
+        "WHERE status = 'pending' AND retry_count < max_retries AND unconfirmed_sends < ? "
+        "ORDER BY created_at ASC, id ASC",
+        (MAX_UNCONFIRMED_SENDS,),
     ).fetchall()
     return [PendingNotification.from_row(row) for row in rows]
 
@@ -1510,7 +1518,7 @@ def list_due_notification_intents(
     """
     rows = conn.execute(
         f"SELECT * FROM pending_notifications WHERE {_NOTIFICATION_DUE} ORDER BY created_at ASC, id ASC LIMIT ?",
-        (now_iso, limit),
+        (MAX_UNCONFIRMED_SENDS, now_iso, limit),
     ).fetchall()
     return [PendingNotification.from_row(row) for row in rows]
 
@@ -1529,7 +1537,7 @@ def claim_notification_intent(
     cursor = conn.execute(
         "UPDATE pending_notifications SET status = 'sending', claimed_at = ?, claim_token = ? "
         f"WHERE id = ? AND {_NOTIFICATION_DUE}",
-        (now_iso, claim_token, intent_id, now_iso),
+        (now_iso, claim_token, intent_id, MAX_UNCONFIRMED_SENDS, now_iso),
     )
     return cursor.rowcount == 1
 
@@ -1699,13 +1707,6 @@ def _live_claim_exclusion(live_tokens: Sequence[str]) -> tuple[str, list[str]]:
     return f" AND (claim_token IS NULL OR claim_token NOT IN ({placeholders}))", list(live_tokens)
 
 
-# How many sends with an unknown outcome one intent gets. Each of them may have
-# been delivered, so this is a bound on duplicate alerts, not on lost ones; it is
-# lower than ``PendingNotification.max_retries``, which counts sends that are known
-# to have failed and can be repeated without that risk.
-MAX_UNCONFIRMED_SENDS = 3
-
-
 def release_stale_notification_claims(
     conn: sqlite3.Connection,
     cutoff: str,
@@ -1720,10 +1721,10 @@ def release_stale_notification_claims(
 
     The release counts the attempt, because nothing else does: a target that takes
     longer than the deadline but still delivers never gets an outcome applied, so
-    an uncounted re-arm repeated the same alert every ten minutes for good. The
-    first release also lowers ``max_retries`` so that ``MAX_UNCONFIRMED_SENDS`` is
-    the most this row can send without knowing the result, however many ordinary
-    failures came before; ``abandon_expired_notifications`` retires it at that cap.
+    an uncounted re-arm repeated the same alert every ten minutes for good. It has
+    its own count, because a send known to have failed can be repeated without the
+    risk of a duplicate and keeps its whole ``max_retries``.
+    ``abandon_expired_notifications`` retires the row at ``MAX_UNCONFIRMED_SENDS``.
 
     ``cutoff`` is wall clock because a claim from a process that no longer exists
     has to be recoverable, and no monotonic reading survives that process. A
@@ -1735,9 +1736,9 @@ def release_stale_notification_claims(
     exclusion, params = _live_claim_exclusion(live_tokens)
     cursor = conn.execute(
         "UPDATE pending_notifications SET status = 'pending', claimed_at = NULL, claim_token = NULL, "
-        "max_retries = MIN(max_retries, retry_count + ?), retry_count = retry_count + 1 "
+        "unconfirmed_sends = unconfirmed_sends + 1 "
         f"WHERE status = 'sending' AND claimed_at IS NOT NULL AND claimed_at <= ?{exclusion}",  # noqa: S608 - placeholders only
-        [MAX_UNCONFIRMED_SENDS, cutoff, *params],
+        [cutoff, *params],
     )
     return cursor.rowcount
 
@@ -1746,17 +1747,21 @@ def abandon_expired_notifications(conn: sqlite3.Connection) -> list[PendingNotif
     """Mark out-of-attempts intents 'abandoned', returning what was abandoned.
 
     Rows normally reach 'abandoned' at apply time; this sweeps the ones that
-    cannot — a row that was already at its retry ceiling before intents existed
-    would otherwise sit 'pending' forever, invisible to both the drain (the claim
+    cannot. A row that ran out of unconfirmed sends, or was already at its retry
+    ceiling before intents existed, would otherwise sit 'pending' forever, invisible to both the drain (the claim
     refuses it) and retention (which only prunes terminal rows). Returning the
     rows lets the caller log exactly what was dropped (OVH-040).
     """
     rows = conn.execute(
-        "SELECT * FROM pending_notifications WHERE status = 'pending' AND retry_count >= max_retries"
+        "SELECT * FROM pending_notifications "
+        "WHERE status = 'pending' AND (retry_count >= max_retries OR unconfirmed_sends >= ?)",
+        (MAX_UNCONFIRMED_SENDS,),
     ).fetchall()
     abandoned = [PendingNotification.from_row(row) for row in rows]
     conn.execute(
-        "UPDATE pending_notifications SET status = 'abandoned' WHERE status = 'pending' AND retry_count >= max_retries"
+        "UPDATE pending_notifications SET status = 'abandoned' "
+        "WHERE status = 'pending' AND (retry_count >= max_retries OR unconfirmed_sends >= ?)",
+        (MAX_UNCONFIRMED_SENDS,),
     )
     return abandoned
 

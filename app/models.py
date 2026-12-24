@@ -938,7 +938,7 @@ class PendingNotification(SQLiteModel):
     """
 
     _required_dt_fields = ("created_at",)
-    _insert_exclude = frozenset({"claimed_at", "claim_token", "delivered_at"})
+    _insert_exclude = frozenset({"claimed_at", "claim_token", "delivered_at", "unconfirmed_sends"})
 
     id: int | None = None
     topic_id: int
@@ -950,6 +950,7 @@ class PendingNotification(SQLiteModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     retry_count: int = 0
     max_retries: int = DELIVERY_MAX_RETRIES
+    unconfirmed_sends: int = 0
     claimed_at: str | None = None
     status: DeliveryStatus = DeliveryStatus.PENDING
     kind: NotificationKind = NotificationKind.NOVELTY
@@ -1048,7 +1049,7 @@ class PendingWebhook(SQLiteModel):
 
     _required_dt_fields = ("created_at",)
     _json_fields = {"payload": {}}  # noqa: RUF012 - declarative
-    _insert_exclude = frozenset({"claimed_at", "claim_token", "delivered_at"})
+    _insert_exclude = frozenset({"claimed_at", "claim_token", "delivered_at", "unconfirmed_sends"})
 
     id: int | None = None
     topic_id: int
@@ -1058,6 +1059,7 @@ class PendingWebhook(SQLiteModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     retry_count: int = 0
     max_retries: int = DELIVERY_MAX_RETRIES
+    unconfirmed_sends: int = 0
     claimed_at: str | None = None
     status: DeliveryStatus = DeliveryStatus.PENDING
     claim_token: str | None = None
