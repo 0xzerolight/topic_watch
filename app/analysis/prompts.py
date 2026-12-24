@@ -37,7 +37,7 @@ _ALERT_MAX_CHARS = 300
 # the untrusted body that begin with one of those delimiters are neutralized so
 # they can no longer appear at the start of a line and impersonate structure.
 # This is defense-in-depth alongside the system-prompt untrusted-data framing
-# and the output-side source_urls subset check in llm.py.
+# and the article numbers, not URLs, the model cites its sources by (llm.py).
 
 # Markers that, at the start of a line, mimic the real prompt framing. Compared
 # case-insensitively (lowercased here) so a re-cased forgery — e.g. "current
@@ -293,7 +293,8 @@ and no fact is genuinely new, return an empty key_facts list. \
 When has_new_info is true, write a one-to-two sentence neutral summary of the new \
 development in `summary` (it is the lead-in the downstream knowledge update merges \
 from); set `summary` to null ONLY when has_new_info is false. \
-List the source article URLs in source_urls. \
+List in source_articles the numbers of ALL articles that report the new development \
+(the [n] before each title); it is the only field where article numbers belong. \
 Set confidence using this scale:
 - 0.9-1.0: Official/primary source, unambiguous new fact, directly answers the topic description
 - 0.7-0.8: Credible secondary source, clear new fact, directly relevant to description

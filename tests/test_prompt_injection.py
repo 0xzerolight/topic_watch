@@ -9,16 +9,15 @@ prompt. These tests pin three defenses:
    injected text cannot forge prompt structure.
 2. ``_NOVELTY_SYSTEM`` tells the model that article text is untrusted DATA and
    that embedded imperatives must be treated as data, not commands.
-3. ``analyze_articles`` drops any LLM-returned ``source_urls`` that is not a
-   member of the input article URL set (URL-smuggling guard) before the result
-   reaches notifications / webhooks.
+3. The model cites its sources by article number, so a completion has no field
+   that could carry an attacker's URL into notifications / webhooks.
 """
 
 import re
 from datetime import date
 from unittest.mock import patch
 
-from app.analysis.llm import NoveltyResult, analyze_articles
+from app.analysis.llm import NoveltyResponse, NoveltyResult, analyze_articles
 from app.analysis.prompts import (
     _NOVELTY_SYSTEM,
     _format_articles,
@@ -29,6 +28,7 @@ from app.analysis.prompts import (
 )
 from app.config import LLMSettings, Settings
 from app.models import Article, Topic
+from tests.helpers.stub_llm import as_live_response
 
 
 def _make_settings(**overrides) -> Settings:
@@ -80,6 +80,8 @@ def _mock_instructor_client(return_value):
 
     async def _cwc(*args, **kwargs):
         model = await mock_create(*args, **kwargs)
+        if isinstance(model, NoveltyResult):
+            model = as_live_response(model, kwargs["messages"])
         return model, _FakeCompletion()
 
     mock_completions = MagicMock()
@@ -293,63 +295,37 @@ class TestSystemPromptUntrustedData:
 
 
 # ============================================================
-# Defense 3: source_urls subset check in analyze_articles
+# Defense 3: sources are article numbers, never URLs
 # ============================================================
 
 
-class TestSourceUrlSubsetGuard:
-    async def test_drops_smuggled_source_url(self) -> None:
-        """A returned source_url not present in the input article URLs is
-        dropped before it can reach notifications/webhooks."""
-        articles = [_make_article(id=1, url="https://example.com/real-1")]
-        rogue = NoveltyResult(
-            has_new_info=True,
-            summary="x",
-            source_urls=["https://example.com/real-1", "https://evil.test/phish"],
-            confidence=0.9,
+class TestSourceArticleNumbers:
+    @staticmethod
+    async def _cited(numbers: list[int], articles: list[Article]) -> list[str]:
+        response = NoveltyResponse(
+            has_new_info=True, summary="x", source_articles=numbers, confidence=0.9, relevance=0.9, importance=3
         )
-        mock_client, _ = _mock_instructor_client(rogue)
-        settings = _make_settings()
-
+        mock_client, _ = _mock_instructor_client(response)
         with patch("app.analysis.llm._get_client", return_value=mock_client):
-            result = await analyze_articles(articles, "Known facts.", _make_topic(), settings)
+            result = await analyze_articles(articles, "Known.", _make_topic(), _make_settings())
+        return result.source_urls
 
-        assert "https://example.com/real-1" in result.source_urls
-        assert "https://evil.test/phish" not in result.source_urls
+    async def test_numbers_map_to_the_urls_shown_beside_them(self) -> None:
+        articles = [_make_article(id=i, url=f"https://example.com/{i}") for i in (1, 2, 3)]
+        assert await self._cited([3, 1, 3], articles) == ["https://example.com/3", "https://example.com/1"]
+        assert await self._cited([], articles) == []
 
-    async def test_keeps_all_valid_source_urls(self) -> None:
-        articles = [
-            _make_article(id=1, url="https://example.com/a"),
-            _make_article(id=2, url="https://example.com/b"),
-        ]
-        good = NoveltyResult(
-            has_new_info=True,
-            summary="x",
-            source_urls=["https://example.com/a", "https://example.com/b"],
-            confidence=0.9,
-        )
-        mock_client, _ = _mock_instructor_client(good)
-        settings = _make_settings()
+    async def test_number_outside_the_batch_names_nothing(self) -> None:
+        articles = [_make_article(id=1, url="https://example.com/1")]
+        assert await self._cited([0, -1, 2, 1], articles) == ["https://example.com/1"]
 
-        with patch("app.analysis.llm._get_client", return_value=mock_client):
-            result = await analyze_articles(articles, "Known.", _make_topic(), settings)
+    async def test_model_is_not_asked_for_urls(self) -> None:
+        assert "source_urls" not in NoveltyResponse.model_json_schema()["properties"]
+        assert "source_urls" not in _NOVELTY_SYSTEM
 
-        assert set(result.source_urls) == {"https://example.com/a", "https://example.com/b"}
-
-    async def test_empty_source_urls_unchanged(self) -> None:
-        articles = [_make_article(id=1, url="https://example.com/a")]
-        res = NoveltyResult(has_new_info=False, source_urls=[], confidence=0.5)
-        mock_client, _ = _mock_instructor_client(res)
-        settings = _make_settings()
-
-        with patch("app.analysis.llm._get_client", return_value=mock_client):
-            result = await analyze_articles(articles, "Known.", _make_topic(), settings)
-
-        assert result.source_urls == []
-
-    async def test_subset_guard_does_not_break_failsafe(self) -> None:
+    async def test_failed_call_cites_nothing(self) -> None:
         """On LLM error the safe default still returns has_new_info=False without
-        raising, regardless of the source_url guard."""
+        raising, and without a source."""
         mock_client, mock_create = _mock_instructor_client(None)
         mock_create.side_effect = Exception("LLM API error")
         settings = _make_settings()

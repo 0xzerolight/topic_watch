@@ -15,6 +15,7 @@ import app.analysis.llm as llm_module
 from app.analysis.llm import (
     InstructorRetryException,
     KnowledgeStateUpdate,
+    NoveltyResponse,
     NoveltyResult,
     _call_with_transport_retry,
     _fallback_mode,
@@ -275,7 +276,9 @@ class TestAnalyzeArticlesRateLimit:
     async def test_retries_on_rate_limit_and_returns_result(self) -> None:
         """analyze_articles retries on RateLimitError and returns result on success."""
         rate_error = _make_rate_limit_error()
-        expected = NoveltyResult(has_new_info=True, summary="Fresh development.", confidence=0.9)
+        expected = NoveltyResponse(
+            has_new_info=True, summary="Fresh development.", confidence=0.9, relevance=0.8, importance=3
+        )
         mock_client, mock_create = _mock_instructor_client(expected)
         mock_create.side_effect = [rate_error, (expected, _FakeCompletion())]
         settings = _make_settings()

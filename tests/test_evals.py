@@ -108,7 +108,7 @@ async def test_recorded_parsed_is_snapshot_immune_to_later_mutation() -> None:
     """
     from evals.recorder import recording_client
 
-    parsed = _novelty(key_facts=["x", "y"], source_urls=["http://kept"])
+    parsed = _novelty(key_facts=["x", "y"], source_articles=[1])
     inner = MagicMock()
     inner.chat.completions.create_with_completion = AsyncMock(return_value=(parsed, _StubCompletion()))
 
@@ -119,10 +119,10 @@ async def test_recorded_parsed_is_snapshot_immune_to_later_mutation() -> None:
         )
         # Simulate analyze_articles' post-call mutation of the same object.
         result.key_facts = []
-        result.source_urls = []
+        result.source_articles = []
 
     assert records[0].parsed.key_facts == ["x", "y"]
-    assert records[0].parsed.source_urls == ["http://kept"]
+    assert records[0].parsed.source_articles == [1]
 
 
 def test_recording_client_builds_real_inner_when_none_injected(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -666,7 +666,7 @@ async def test_run_scenario_evaluates_key_fact_and_source_expectations() -> None
     from evals.scenario import Expectation, Scenario, ScenarioArticle, ScenarioTopic
 
     articles = [ScenarioArticle(title=t, url=f"https://x.example/{t}", content="c") for t in ("a", "b")]
-    inner = _mock_inner(novelty=_novelty(key_facts=[], source_urls=["https://x.example/b", "https://x.example/a"]))
+    inner = _mock_inner(novelty=_novelty(key_facts=[], source_articles=[2, 1]))
 
     async def _checks(expect: Expectation) -> dict[str, bool]:
         sc = Scenario(topic=ScenarioTopic(name="T", description="d"), articles=articles, expect=expect)
@@ -756,12 +756,12 @@ async def test_run_scenario_expectation_mismatch_is_reported_not_raised() -> Non
 
 async def test_run_scenario_captures_raw_vs_final_divergence() -> None:
     """The recorder snapshots the raw parsed result; the final reflects
-    analyze_articles' post-filtering. A smuggled source_url is dropped from final
-    but visible in the raw capture."""
+    analyze_articles' post-processing. A citation of an article that was not in
+    the batch is dropped from final but visible in the raw capture."""
     from evals.runner import run_scenario
     from evals.scenario import Scenario, ScenarioArticle, ScenarioTopic
 
-    inner = _mock_inner(novelty=_novelty(source_urls=["http://evil", "http://x"]))
+    inner = _mock_inner(novelty=_novelty(source_articles=[7, 1]))
     sc = Scenario(
         kind="novelty",
         topic=ScenarioTopic(name="T", description="d"),
@@ -770,9 +770,9 @@ async def test_run_scenario_captures_raw_vs_final_divergence() -> None:
     )
     art = await run_scenario(sc, _settings(), inner=inner)
 
-    assert art.calls[0].raw_parsed["source_urls"] == ["http://evil", "http://x"]
+    assert art.calls[0].raw_parsed["source_articles"] == [7, 1]
     assert art.final is not None
-    assert art.final["source_urls"] == ["http://x"]  # injected URL filtered out
+    assert art.final["source_urls"] == ["http://x"]
 
 
 async def test_run_scenario_surfaces_swallowed_llm_error() -> None:

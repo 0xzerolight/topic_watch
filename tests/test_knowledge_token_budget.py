@@ -20,6 +20,7 @@ from app.analysis.knowledge import _truncate_to_budget, compress_knowledge
 from app.analysis.llm import (
     CompressedKnowledge,
     KnowledgeStateUpdate,
+    NoveltyResponse,
     NoveltyResult,
     _fit_article_prompt,
     _request_size,
@@ -982,7 +983,9 @@ class TestAggregateInputBudget:
 
         async def _cwc(*_args, **kwargs):
             captured.update(kwargs)
-            return NoveltyResult(has_new_info=False, confidence=0.5), MagicMock(usage=None)
+            return NoveltyResponse(has_new_info=False, confidence=0.5, relevance=0.5, importance=1), MagicMock(
+                usage=None
+            )
 
         client = MagicMock()
         client.chat.completions.create_with_completion = AsyncMock(side_effect=_cwc)
@@ -1026,7 +1029,10 @@ class TestAggregateInputBudget:
 
         client = MagicMock()
         client.chat.completions.create_with_completion = AsyncMock(
-            return_value=(NoveltyResult(has_new_info=False, confidence=0.5), MagicMock(usage=None))
+            return_value=(
+                NoveltyResponse(has_new_info=False, confidence=0.5, relevance=0.5, importance=1),
+                MagicMock(usage=None),
+            )
         )
         settings = _make_settings(llm=LLMSettings(model="ollama_chat/qwen2.5:3b", api_key=""))
 
@@ -1045,7 +1051,9 @@ class TestAggregateInputBudget:
 
         async def _cwc(*_args, **kwargs):
             captured.update(kwargs)
-            return NoveltyResult(has_new_info=False, confidence=0.5), MagicMock(usage=None)
+            return NoveltyResponse(has_new_info=False, confidence=0.5, relevance=0.5, importance=1), MagicMock(
+                usage=None
+            )
 
         client = MagicMock()
         client.chat.completions.create_with_completion = AsyncMock(side_effect=_cwc)

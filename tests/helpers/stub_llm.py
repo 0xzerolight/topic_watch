@@ -15,6 +15,7 @@ replaced.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -79,13 +80,21 @@ def make_novelty_result(
     )
 
 
-def _as_live_response(result: NoveltyResult) -> NoveltyResponse:
+_ARTICLE_HEADER_RE = re.compile(r"^\[(\d+)\] .*\n    URL: (\S+)$", re.MULTILINE)
+
+
+def as_live_response(result: NoveltyResult, messages: list[dict]) -> NoveltyResponse:
     """Re-shape a canned result as the LIVE provider response the analyzer decodes.
 
     ``analyze_articles`` asks for ``NoveltyResponse`` and converts it, so the stub
-    hands back that shape and the real conversion runs.
+    hands back that shape and the real conversion runs. ``source_urls`` become the
+    article numbers the prompt in ``messages`` shows for them, as a model cites.
     """
-    return NoveltyResponse(**result.model_dump(include=set(NoveltyResponse.model_fields)))
+    numbers = {url: int(n) for n, url in _ARTICLE_HEADER_RE.findall(messages[-1]["content"])}
+    return NoveltyResponse(
+        **result.model_dump(include=set(NoveltyResponse.model_fields)),
+        source_articles=[numbers[url] for url in result.source_urls],
+    )
 
 
 @contextmanager
@@ -125,7 +134,7 @@ def stub_llm_boundary(
     def _dispatch(kwargs: dict) -> object:
         response_model = kwargs.get("response_model")
         if response_model is NoveltyResponse:
-            return _as_live_response(novelty_result)
+            return as_live_response(novelty_result, kwargs["messages"])
         if response_model is CompressedKnowledge:
             return compressed_result
         if response_model is KnowledgeStateUpdate:

@@ -173,7 +173,13 @@ class NoveltyResponse(BaseModel):
         ),
     )
     key_facts: list[str] = []
-    source_urls: list[str] = []
+    # Numbers, not URLs: a small model mangles a long URL it has to copy, and the
+    # link was then dropped as unknown. A number also cannot name a page that was
+    # not in the batch (OVH-058).
+    source_articles: list[int] = Field(
+        default=[],
+        description="Numbers of the articles that report the new development, as shown in [n] before each title.",
+    )
     confidence: float = Field(ge=0.0, le=1.0)
     relevance: float = Field(
         ge=0.0,
@@ -239,8 +245,20 @@ class NoveltyResult(BaseModel):
     raw_response: str | None = None
 
 
-def _to_novelty_result(response: NoveltyResponse) -> NoveltyResult:
+def _source_urls(numbers: list[int], articles: list[Article]) -> list[str]:
+    """URLs of the articles the model cited by their 1-based prompt number.
+
+    A number outside the batch names nothing and is dropped; a repeated article or
+    URL is listed once.
+    """
+    return list(dict.fromkeys(articles[n - 1].url for n in numbers if 1 <= n <= len(articles)))
+
+
+def _to_novelty_result(response: NoveltyResponse, articles: list[Article]) -> NoveltyResult:
     """Carry a live provider response over into the internal/stored shape.
+
+    ``articles`` is the batch the answered prompt showed, in its order: that is
+    what the model's article numbers count.
 
     Field-by-field rather than a dict splat: ``error`` and ``raw_response`` are
     ours alone, and copying only what the model actually answers is what
@@ -252,7 +270,7 @@ def _to_novelty_result(response: NoveltyResponse) -> NoveltyResult:
         has_new_info=response.has_new_info,
         summary=response.summary,
         key_facts=list(response.key_facts),
-        source_urls=list(response.source_urls),
+        source_urls=_source_urls(response.source_articles, articles),
         confidence=response.confidence,
         relevance=response.relevance,
         importance=response.importance,
@@ -1129,29 +1147,6 @@ def _sanitized_or_raise(text: str, field: str) -> str:
     return cleaned
 
 
-# --- source_urls subset guard (prompt-injection output validation) ---
-
-
-def _filter_source_urls(source_urls: list[str], articles: list[Article]) -> list[str]:
-    """Keep only LLM-returned source_urls that match an input article URL.
-
-    A successful-but-manipulated completion can emit an attacker-chosen
-    source_url (e.g. a phishing link injected via feed text) that still passes
-    schema validation and would otherwise flow into notifications/webhooks
-    (OVH-058). Cross-checking against the input set drops any smuggled URL while
-    preserving order and de-duplicating. Comparison is on the exact URL string,
-    matching how the URLs were presented to the model.
-    """
-    allowed = {article.url for article in articles}
-    seen: set[str] = set()
-    kept: list[str] = []
-    for url in source_urls:
-        if url in allowed and url not in seen:
-            kept.append(url)
-            seen.add(url)
-    return kept
-
-
 # --- Public API ---
 
 
@@ -1228,7 +1223,7 @@ async def analyze_articles(
             completion_tokens=usage.completion_tokens,
         )
 
-    novelty = _to_novelty_result(response)
+    novelty = _to_novelty_result(response, fitted)
     usage = _extract_usage(completion)
     novelty.prompt_tokens = usage.prompt_tokens
     novelty.completion_tokens = usage.completion_tokens
@@ -1243,9 +1238,6 @@ async def analyze_articles(
         novelty.summary = _sanitize(novelty.summary)
     sanitized_facts = [_sanitize(fact) for fact in novelty.key_facts]
     novelty.key_facts = _filter_restated_key_facts([fact for fact in sanitized_facts if fact], knowledge_summary)
-    # Drop any source_url not in the input set so an injected completion cannot
-    # smuggle an attacker-chosen URL into notifications/webhooks (OVH-058).
-    novelty.source_urls = _filter_source_urls(novelty.source_urls, articles)
     # Re-check the domain invariant after those mutations (TW-AUD-015): a positive
     # result whose summary was entirely citation/reliability artifacts would
     # otherwise notify the user with an empty body and feed an empty lead-in to the

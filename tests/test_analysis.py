@@ -46,6 +46,7 @@ from app.crud import create_knowledge_state, create_topic, get_knowledge_state
 from app.models import Article, KnowledgeState, Topic
 from tests.helpers import init_knowledge as initialize_knowledge
 from tests.helpers import update_knowledge
+from tests.helpers.stub_llm import as_live_response
 
 # --- Fixtures ---
 
@@ -112,6 +113,8 @@ def _mock_instructor_client(return_value, *, completion=None):
 
     async def _cwc(*args, **kwargs):
         model = await mock_create(*args, **kwargs)
+        if isinstance(model, NoveltyResult):
+            model = as_live_response(model, kwargs["messages"])
         return model, fake_completion
 
     mock_completions = MagicMock()
@@ -285,7 +288,8 @@ class TestLiveNoveltyDecode:
     def test_every_live_field_survives_the_conversion(self) -> None:
         """The two models must not drift: everything the provider answers has a
         home on the stored result, and the internal channels stay ours."""
-        assert set(NoveltyResponse.model_fields) <= set(NoveltyResult.model_fields)
+        # The one field with another name here: article numbers become URLs.
+        assert set(NoveltyResponse.model_fields) - {"source_articles"} <= set(NoveltyResult.model_fields)
         assert "error" not in NoveltyResponse.model_fields
         assert "raw_response" not in NoveltyResponse.model_fields
 
@@ -1110,7 +1114,9 @@ class TestAnalyzeArticles:
         mis-stamps a healthy run as ``analysis_failed``. The live model has no
         such field, so a response carrying one cannot leak it through.
         """
-        rogue = NoveltyResult(has_new_info=True, summary="X", confidence=0.9, error="model populated this on success")
+        rogue = NoveltyResponse(has_new_info=True, summary="X", confidence=0.9, relevance=0.8, importance=3).model_copy(
+            update={"error": "model populated this on success"}
+        )
         mock_client, _ = _mock_instructor_client(rogue)
         settings = _make_settings()
 
