@@ -19,7 +19,7 @@ from app.crud import (
     get_topic,
     list_check_results,
     list_findings,
-    list_topics,
+    list_topic_rows,
     max_check_result_id,
     update_topic,
 )
@@ -79,6 +79,29 @@ class FindingsResponse(BaseModel):
 
     findings: list[Finding]
     last_id: int
+
+
+class LastCheck(BaseModel):
+    """What a topic's latest check recorded."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    checked_at: datetime
+    articles_found: int
+    articles_new: int
+    has_new_info: bool
+    stage_error: str | None
+    notification_sent: bool
+    notification_error: str | None
+    notify_disposition: str | None
+
+
+class TopicRow(Topic):
+    """A listed topic, with its latest check and how many findings are unopened."""
+
+    last_check: LastCheck | None
+    unseen_count: int
 
 
 class TopicCreate(BaseModel):
@@ -174,8 +197,8 @@ async def api_list_topics(
     active: bool | None = None,
     tag: str | None = None,
     conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
-) -> list[Topic]:
-    """List all topics with optional filters.
+) -> list[TopicRow]:
+    """List all topics with optional filters, each with its latest check and unseen findings.
 
     ``active`` is a tri-state filter: ``true`` returns only active topics,
     ``false`` returns only inactive topics, and omitting it returns all topics.
@@ -185,7 +208,14 @@ async def api_list_topics(
     """
     if tag is not None:
         tag = normalize_tag(tag)
-    return list_topics(conn, is_active=active, tag=tag)
+    return [
+        TopicRow(
+            **row["topic"].model_dump(),
+            last_check=LastCheck.model_validate(row["last_check"]) if row["last_check"] else None,
+            unseen_count=row["unseen_count"],
+        )
+        for row in list_topic_rows(conn, is_active=active, tag=tag)
+    ]
 
 
 @router.post("/topics", status_code=201, dependencies=[Depends(verify_api_csrf)])

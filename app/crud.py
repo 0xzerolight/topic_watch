@@ -399,6 +399,20 @@ def get_dashboard_data(conn: sqlite3.Connection) -> list[dict]:
     return _query_dashboard_rows(conn, "", [])
 
 
+def list_topic_rows(conn: sqlite3.Connection, is_active: bool | None = None, tag: str | None = None) -> list[dict]:
+    """:func:`get_dashboard_data` with the filters of :func:`list_topics`."""
+    where_clauses = []
+    params: list = []
+    if is_active is not None:
+        where_clauses.append("t.is_active = ?")
+        params.append(int(is_active))
+    if tag:
+        where_clauses.append("EXISTS (SELECT 1 FROM json_each(t.tags) WHERE json_each.value = ?)")
+        params.append(tag)
+    where_sql = " WHERE " + " AND ".join(where_clauses) if where_clauses else ""
+    return _query_dashboard_rows(conn, where_sql, params)
+
+
 def _search_canonical(text: str) -> str:
     """NFC-normalize and casefold text for literal, Unicode-insensitive search matching.
 

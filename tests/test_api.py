@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.analysis.llm import NoveltyResult
 from app.config import LLMSettings, Settings
-from app.crud import create_check_result, create_knowledge_state, create_topic, mark_check_seen
+from app.crud import create_check_result, create_knowledge_state, create_topic, mark_check_seen, set_topic_feed_token
 from app.main import app
 from app.models import CheckResult, KnowledgeState, Topic, TopicStatus
 
@@ -130,6 +130,37 @@ class TestAPIListTopics:
                 assert data[0]["name"] == "Tagged"
         finally:
             app.dependency_overrides.pop(get_db_conn, None)
+
+    def test_rows_carry_last_check_and_unseen_count(self, db_conn: sqlite3.Connection):
+        from app.web.dependencies import get_db_conn
+
+        busy = _seed_topic(db_conn, "Busy", tags=["alpha"])
+        _seed_topic(db_conn, "Quiet", is_active=False)
+        assert busy.id is not None
+        _seed_check(db_conn, busy.id, has_new_info=True)
+        _seed_check(db_conn, busy.id, has_new_info=True)
+        latest = create_check_result(db_conn, CheckResult(topic_id=busy.id, stage_error="sources_failed: down"))
+        set_topic_feed_token(db_conn, busy.id, "secret-token")
+        db_conn.commit()
+
+        app.dependency_overrides[get_db_conn] = lambda: db_conn
+        try:
+            with TestClient(app) as client:
+                resp = client.get("/api/v1/topics")
+                tagged = client.get("/api/v1/topics?tag=alpha&active=true").json()
+                assert client.get("/api/v1/topics?tag=alpha&active=false").json() == []
+        finally:
+            app.dependency_overrides.pop(get_db_conn, None)
+
+        busy_row, quiet_row = resp.json()
+        assert tagged == [busy_row]
+        assert busy_row["unseen_count"] == 2
+        assert busy_row["last_check"]["id"] == latest.id
+        assert datetime.fromisoformat(busy_row["last_check"]["checked_at"]) == latest.checked_at
+        assert busy_row["last_check"]["stage_error"] == "sources_failed: down"
+        assert "llm_response" not in busy_row["last_check"]
+        assert (quiet_row["last_check"], quiet_row["unseen_count"]) == (None, 0)
+        assert "secret-token" not in resp.text
 
 
 class TestAPIChecksClamp:
