@@ -49,6 +49,9 @@ NOTIFICATION_TITLE_CHAR_LIMIT = 200
 NOTIFICATION_BODY_CHAR_LIMIT = 1800
 _TRUNCATION_SUFFIX = "..."
 _OMISSION_LINE = "[trimmed to fit the notification channel]"
+_CORRECTION_SUFFIX = " (correction)"
+# Enough for a one-sentence fact, and it leaves most of the body to the news.
+_PREVIOUSLY_CHAR_LIMIT = 300
 
 # Apprise schemes that are a *generic* HTTP request rather than a named service:
 # the URL alone picks the host, method, headers and payload, which is the same
@@ -167,6 +170,8 @@ def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple
 
     * the score footer is reserved first — it is the part prefix truncation loses
       and the part that makes the alert readable at a glance;
+    * so is the fact a correction replaces: without it the alert contradicts an
+      earlier one and does not say so;
     * the summary is trimmed with an explicit marker if it alone overruns;
     * facts and source URLs are added whole while they fit. A URL is never cut in
       half: it is dropped instead, since a truncated link is worse than a missing
@@ -181,20 +186,29 @@ def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple
     Returns:
         Tuple of (title, body) strings, each within its channel-limit constant.
     """
-    title = _fit(f"Topic Watch: {topic_name}", NOTIFICATION_TITLE_CHAR_LIMIT)
+    headline = " ".join((novelty_result.summary or "").split())
+    suffix = _CORRECTION_SUFFIX if novelty_result.corrects else ""
+    title = (
+        _fit(
+            f"{topic_name}: {headline}" if headline else topic_name,
+            NOTIFICATION_TITLE_CHAR_LIMIT - len(suffix),
+        )
+        + suffix
+    )
 
-    confidence_pct = int(novelty_result.confidence * 100)
-    relevance_pct = int(novelty_result.relevance * 100)
     footer = [
         "",
-        f"Confidence: {confidence_pct}%",
-        f"Relevance: {relevance_pct}%",
-        f"Importance: {novelty_result.importance}/5",
+        f"Importance {novelty_result.importance}/5"
+        f" · confidence {round(novelty_result.confidence * 100)}%"
+        f" · relevance {round(novelty_result.relevance * 100)}%",
     ]
-    # Reserve the footer and the omission marker (each plus the newline that
-    # joins it to what precedes it) so adding either can never push the finished
-    # body past the limit.
-    reserved = len("\n".join(footer)) + 1 + len(_OMISSION_LINE) + 2
+    previously = (
+        f"Previously: {_fit(novelty_result.corrects, _PREVIOUSLY_CHAR_LIMIT)}" if novelty_result.corrects else ""
+    )
+    # Reserve the footer, the omission marker and the "Previously:" line (each
+    # plus the newline that joins it to what precedes it) so adding any of them
+    # can never push the finished body past the limit.
+    reserved = len("\n".join(footer)) + 1 + len(_OMISSION_LINE) + 2 + len(previously) + 1
     budget = max(NOTIFICATION_BODY_CHAR_LIMIT - reserved, 0)
 
     parts: list[str] = []
@@ -206,6 +220,8 @@ def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple
         omitted = summary != novelty_result.summary
         parts.append(summary)
         used += len(summary)
+    if previously:
+        parts.append(previously)
 
     def _add_block(header: str, lines: list[str]) -> None:
         nonlocal used, omitted

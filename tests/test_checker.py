@@ -401,7 +401,7 @@ class TestCheckTopic:
         pending = list_pending_notifications(db_conn)
         assert len(pending) == 1
         assert pending[0].topic_id == topic.id
-        assert "Topic Watch:" in pending[0].title
+        assert pending[0].title == "NotifFail: Update"
         # The intent was created inside the durable transition, so it is queued
         # whatever the send did — the outcome is applied to it, not the reason it
         # exists (TW-AUD-004).
