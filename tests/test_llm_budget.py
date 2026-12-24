@@ -337,6 +337,8 @@ class TestScheduledGate:
         body = send.await_args_list[0].args[1]
         assert "1,234" in body
         assert "1,000" in body
+        assert "imported topics still waiting" in body
+        assert "research of a topic you add yourself still work" in body
         rows = db_conn.execute("SELECT kind, status, check_result_id FROM pending_notifications").fetchall()
         assert [tuple(row) for row in rows] == [("llm_budget", "sent", None)] * 2
 

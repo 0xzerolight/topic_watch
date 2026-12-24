@@ -1671,8 +1671,8 @@ def _queue_llm_budget_alert(conn: sqlite3.Connection, settings: Settings) -> Non
     body = (
         f"This month's LLM usage is {llm_tokens_this_month(conn):,} tokens, "
         f"and your limit is {settings.llm_monthly_token_limit:,}. "
-        "Scheduled checks and research of new topics are paused until next month (UTC). "
-        "Check Now still works.\n\n"
+        "Scheduled checks, and research of imported topics still waiting for it, are paused "
+        "until next month (UTC). Check Now and research of a topic you add yourself still work.\n\n"
         "To resume sooner, raise the monthly LLM token limit on the Settings page."
     )
     intents = build_notification_intents(
