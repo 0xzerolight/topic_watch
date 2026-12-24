@@ -10,7 +10,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from app.crud import create_topic, get_feed_health, get_topic_feed_validators
+from app.crud import create_topic, get_feed_health, get_topic_feed_validators, update_topic_config
 from app.models import MUTE_TERM_MAX_CHARS, MUTE_TERMS_MAX, FeedMode, Topic
 from app.scraping import FetchResult, _drop_muted, all_sources_failed, fetch_new_articles_for_topic
 from app.scraping.source import FeedEntry
@@ -162,6 +162,25 @@ class TestMuteInPipeline:
 
         await self._fetch(feed, topic, db_path)
         assert feed.statuses == [200, 304]
+
+    async def test_changing_the_terms_reconsiders_entries_the_old_ones_muted(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        feed = _Feed(["rumor", "launch"])
+        topic = self._topic(db_conn, "rumor")
+        await self._fetch(feed, topic, db_path)
+
+        topic.description = "An edit that leaves the terms alone"
+        update_topic_config(db_conn, topic)
+        db_conn.commit()
+        await self._fetch(feed, topic, db_path)
+        assert feed.statuses == [200, 304]
+
+        topic.mute_terms = []
+        update_topic_config(db_conn, topic)
+        db_conn.commit()
+        assert [a.title for a in (await self._fetch(feed, topic, db_path)).articles] == ["rumor"]
+        assert feed.statuses == [200, 304, 200]
 
     async def test_muted_entries_take_no_article_slot_and_do_not_mark_the_feed_unfinished(
         self, db_conn: sqlite3.Connection, db_path: Path

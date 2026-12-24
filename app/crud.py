@@ -154,6 +154,13 @@ def update_topic_config(conn: sqlite3.Connection, topic: Topic) -> Topic:
         raise ValueError("Cannot update a topic without an ID")
     data = topic.to_insert_dict()
     data["id"] = topic.id
+    # Nothing was stored for an entry the old terms muted, and a feed answering 304
+    # would keep it out of reach of the new ones.
+    conn.execute(
+        """DELETE FROM topic_feed_validators WHERE topic_id =
+           (SELECT id FROM topics WHERE id = :id AND mute_terms IS NOT :mute_terms)""",
+        data,
+    )
     conn.execute(
         """UPDATE topics SET name=:name, description=:description,
            feed_urls=:feed_urls, feed_mode=:feed_mode,
