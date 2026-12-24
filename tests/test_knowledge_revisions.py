@@ -1025,6 +1025,17 @@ class TestKnowledgeHistoryUI:
         assert "Knowledge History" in response.text
         assert "showing the newest 2" in response.text
 
+    async def test_stale_note_names_everything_that_sets_the_basis(self, client, db_conn: sqlite3.Connection) -> None:
+        from app.crud import create_knowledge_state
+
+        topic = _seed_topic(db_conn, "Stale Topic")
+        create_knowledge_state(db_conn, KnowledgeState(topic_id=topic.id, summary_text="Old.", token_count=1))
+        _seed_revision(db_conn, topic.id, "Old.", basis_hash="an-older-scope")
+        db_conn.commit()
+
+        page = " ".join((await client.get(f"/topics/{topic.id}")).text.split())
+        assert "topic's name, description, feed source, feed URLs, search query or novelty instruction" in page
+
     async def test_timeline_emits_the_lazy_load_wiring(self, client, db_conn: sqlite3.Connection) -> None:
         """Without these attributes the diff never loads, yet every other test still passes."""
         topic = _seed_topic(db_conn, "Wiring Topic")
