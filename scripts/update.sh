@@ -96,6 +96,12 @@ unit_runs_this_install() {
 # The replaced database is set aside, not deleted. Runs with the container stopped.
 restore_backup() {
     local candidate backup="" db="data/topic_watch.db"
+    # The glob below finds nothing in a directory it cannot read, which must not pass
+    # for "no new backup".
+    if [ -d data/backups ] && { [ ! -r data/backups ] || [ ! -x data/backups ]; }; then
+        error "Cannot read ${INSTALL_DIR}/data/backups, so the database was not restored."
+        return 1
+    fi
     for candidate in data/backups/topic_watch.*.db; do
         if [ -f "$candidate" ] && [[ "$candidate" > "$LAST_BACKUP" ]]; then
             backup="$candidate"
@@ -104,7 +110,9 @@ restore_backup() {
     done
     [ -n "$backup" ] || return 0
     [ -f "$db" ] || return 1
-    # Copy first: if this is not permitted, nothing has been moved yet.
+    # Copy first: if this is not permitted, nothing has been moved yet. Onto a fresh
+    # path, because cp would write through a symlink left there.
+    rm -f "$db.restore" || return 1
     cp -p "$backup" "$db.restore" || return 1
     rm -f "$db.failed-update" "$db.failed-update-wal" "$db.failed-update-shm"
     mv -f "$db" "$db.failed-update" || return 1

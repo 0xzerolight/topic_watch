@@ -101,7 +101,9 @@ function Restore-Backup($lastBackup) {
     if (-not $backup) { return }
     $db = Join-Path $DataDir "topic_watch.db"
     if (-not (Test-Path $db)) { throw "no database at $db" }
-    # Copy first: if this fails, nothing has been moved yet.
+    # Copy first: if this fails, nothing has been moved yet. Onto a fresh path, because
+    # the copy would write through a symlink left there.
+    Remove-Item "$db.restore" -Force -ErrorAction SilentlyContinue
     Copy-Item $backup.FullName "$db.restore" -Force
     foreach ($suffix in "", "-wal", "-shm") {
         Remove-Item "$db.failed-update$suffix" -Force -ErrorAction SilentlyContinue

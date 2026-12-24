@@ -7,6 +7,7 @@ daemon, systemd or the network. ``test_install_hygiene.py`` holds the static
 checks; this file holds what the scripts actually do.
 """
 
+import os
 import shutil
 import socket
 import subprocess
@@ -691,6 +692,34 @@ def test_update_waits_on_the_bind_address(host: Sandbox) -> None:
     probes = [call for call in host.calls if call.endswith("/health")]
     assert probes
     assert all("--noproxy *" in call for call in probes)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any directory")
+def test_rollback_reports_an_unreadable_backup_directory(host: Sandbox) -> None:
+    """O5: a backup that cannot be seen is not a backup that does not exist."""
+    host.seed_install()
+    backups = host.install / "data" / "backups"
+    backups.chmod(0)
+    try:
+        result = host.sh("update.sh", FAKE_UNHEALTHY="new,old")
+    finally:
+        backups.chmod(0o700)
+    assert result.returncode == 1
+    assert "Cannot read" in _output(result)
+    assert "could not be restored automatically" in _output(result)
+
+
+def test_rollback_does_not_write_through_a_symlink(host: Sandbox) -> None:
+    """H1: `cp` onto an existing symlink overwrites whatever it points at."""
+    host.seed_install()
+    victim = host.home / "victim"
+    victim.write_text("precious")
+    (host.install / "data" / "topic_watch.db.restore").symlink_to(victim)
+    result = host.sh("update.sh", FAKE_MIGRATES="20260601T000000Z", FAKE_UNHEALTHY="new")
+    assert result.returncode == 1
+    assert victim.read_text() == "precious"
+    assert not host.database.is_symlink()
+    assert host.database.read_text() == "user data"
 
 
 # --- install.ps1 ---
