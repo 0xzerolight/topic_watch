@@ -31,15 +31,21 @@ if [[ "$BRANCH" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     IMAGE_TAG="${BRANCH#v}"
 fi
 INSTALL_DIR="${TOPIC_WATCH_DIR:-$HOME/topic-watch}"
+# This script changes directory, which would move a relative path.
+case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;; esac
 ENV_FILE="$INSTALL_DIR/.env"
 
 # Read a KEY's value out of .env, or print nothing if absent/missing (mirrors
-# scripts/update.sh). Quotes are Compose syntax, not part of the value.
+# scripts/update.sh). Quotes and an inline comment are Compose syntax, not part of
+# the value.
 read_env() {
     local key="$1"
     local file="$2"
     [ -f "$file" ] || return 0
-    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | tr -d "\"'\r" || true
+    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | tr -d '\r' | sed -E \
+        -e 's/^[[:space:]]*"([^"]*)".*$/\1/' -e t \
+        -e "s/^[[:space:]]*'([^']*)'.*\$/\1/" -e t \
+        -e 's/(^|[[:space:]]+)#.*$//' -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//' || true
 }
 
 # A re-run keeps the answers a previous run saved to .env; the environment still
@@ -225,11 +231,25 @@ fi
 # --- Create install directory ---
 info "Installing to ${BOLD}${INSTALL_DIR}${RESET}"
 mkdir -p "$INSTALL_DIR/data"
+# Without any "." or "..", which systemd refuses in a WorkingDirectory.
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
 
 # --- Download production compose file ---
 COMPOSE_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/docker-compose.prod.yml"
 info "Downloading docker-compose.yml..."
-curl -fsSL "$COMPOSE_URL" -o "$INSTALL_DIR/docker-compose.yml"
+COMPOSE_DOWNLOAD="$INSTALL_DIR/docker-compose.yml.download"
+curl -fsSL "$COMPOSE_URL" -o "$COMPOSE_DOWNLOAD"
+# Releases before 1.5.0 name the "latest" image directly in this file, so the
+# release asked for would be pulled and then ignored. Checked before the file
+# replaces the one a previous run installed.
+if [ "$IMAGE_TAG" != "latest" ] && ! grep -qE '^[[:space:]]*image:.*TOPIC_WATCH_IMAGE' "$COMPOSE_DOWNLOAD"; then
+    rm -f "$COMPOSE_DOWNLOAD"
+    error "Cannot install ${BRANCH}: its docker-compose.yml always runs the latest image."
+    echo ""
+    echo "  Set TOPIC_WATCH_REF to v1.5.0 or later, or leave it unset for the latest version."
+    exit 1
+fi
+mv -f "$COMPOSE_DOWNLOAD" "$INSTALL_DIR/docker-compose.yml"
 
 # Also fetch the Ollama/local-LLM override example so the README's documented
 # `cp docker-compose.override.example.yml docker-compose.override.yml` step
@@ -269,6 +289,8 @@ upsert_env() {
         echo "${key}=${value}" >> "$tmp"
         mv "$tmp" "$file"
     else
+        # A last line without a newline would take the new setting onto itself.
+        if [ -n "$(tail -c 1 "$file")" ]; then echo >> "$file"; fi
         echo "${key}=${value}" >> "$file"
     fi
     # Guarantee owner-only after every write path — including the append branch
@@ -336,9 +358,15 @@ fi
 # Two minutes, like update.sh: a re-run is an upgrade, and the first start of a
 # new version backs up and migrates the database before it answers.
 info "Waiting for Topic Watch to start..."
+# Where /health answers from this machine: a port published on one LAN address does
+# not answer on localhost.
+case "$BIND_ADDR" in
+    ""|0.0.0.0|127.0.0.1) PROBE_HOST="localhost" ;;
+    *)                    PROBE_HOST="$BIND_ADDR" ;;
+esac
 HEALTHY=0
 for _ in $(seq 1 120); do
-    if curl -sf "http://localhost:${PORT}/health" >/dev/null 2>&1; then
+    if curl -sf --noproxy '*' "http://${PROBE_HOST}:${PORT}/health" >/dev/null 2>&1; then
         HEALTHY=1
         break
     fi

@@ -7,6 +7,7 @@ daemon, systemd or the network. ``test_install_hygiene.py`` holds the static
 checks; this file holds what the scripts actually do.
 """
 
+import os
 import shutil
 import socket
 import subprocess
@@ -55,7 +56,9 @@ def setting(key, default=""):
     env_file = Path(".env")
     for row in env_file.read_text().splitlines() if env_file.exists() else []:
         if row.startswith(key + "="):
-            return row.split("=", 1)[1].strip("\"'") or default
+            value = row.split("=", 1)[1].strip()
+            quoted = re.match(r"""(["'])(.*?)\1""", value)
+            return (quoted.group(2) if quoted else re.sub(r"(^|\s+)#.*", "", value)) or default
     return default
 
 
@@ -108,7 +111,9 @@ def record_health():
     refuses_schema = image == "old" and database.exists() and database.read_text().startswith("migrated")
     if image not in flag("FAKE_UNHEALTHY").split(",") and not refuses_schema:
         port = (state / "port").read_text()
-        (state / "health").write_text(f"http://localhost:{port}/health\n")
+        address = setting("TOPIC_WATCH_BIND_ADDR", "127.0.0.1")
+        host = "localhost" if address in ("127.0.0.1", "0.0.0.0") else address
+        (state / "health").write_text(f"http://{host}:{port}/health\n")
 
 
 if name == "docker":
@@ -134,6 +139,9 @@ if name == "docker":
             # ExecStop then takes down whatever is started next.
             (state / "pending_down").touch()
         stop_container()
+    elif args[:2] == ["compose", "logs"]:
+        if (state / "running").exists():
+            print("logs of " + (state / "running").read_text())
     elif line == "compose ps -aq topic-watch":
         if (state / "running").exists():
             print("c0ffee")
@@ -277,6 +285,19 @@ class Sandbox:
             **extra,
         )
         return self._run([_PWSH, "-NoProfile", "-NonInteractive", "-Command", _PWSH_PRELUDE + command], environment)
+
+    def lan_only(self) -> None:
+        """Publish the seeded install on one LAN address, where localhost never answers."""
+        env = self.env_file.read_text()
+        self.env_file.write_text(env.replace("=0.0.0.0\n", "=192.168.1.20   # the LAN interface\n"))
+
+    def release_with_a_hardcoded_image(self) -> str:
+        """A download source whose compose file names its image, as before 1.5.0."""
+        source = self.home.parent / "old-release"
+        source.mkdir()
+        (source / "docker-compose.prod.yml").write_text(_legacy_compose())
+        (source / "docker-compose.override.example.yml").touch()
+        return str(source)
 
     def _run(
         self, command: list[str], environment: dict[str, str], stdin: str = ""
@@ -477,6 +498,72 @@ def test_install_autostart_without_a_user_systemd(host: Sandbox) -> None:
     assert "Topic Watch is running!" in result.stdout
 
 
+def test_install_waits_on_the_bind_address(host: Sandbox) -> None:
+    """O2: a port published on one LAN address does not answer on localhost."""
+    host.seed_install()
+    host.lan_only()
+    result = host.sh("install.sh")
+    assert result.returncode == 0, _output(result)
+    assert host.dotenv()["TOPIC_WATCH_BIND_ADDR"] == "192.168.1.20"
+    probes = [call for call in host.calls if call.endswith("/health")]
+    assert probes
+    assert all("--noproxy *" in call for call in probes)
+
+
+@pytest.mark.parametrize("value", ["8123 # mine", "8123\t#mine", '"8123" # mine', "'8123'", " 8123 "])
+@pytest.mark.parametrize("script", ["install.sh", "update.sh"])
+def test_env_values_are_read_as_compose_reads_them(host: Sandbox, script: str, value: str) -> None:
+    """O2: Compose drops quotes, surrounding space and an inline comment."""
+    host.seed_install()
+    host.env_file.write_text(f"TOPIC_WATCH_PORT={value}\nTOPIC_WATCH_BIND_ADDR= # default\n")
+    result = host.sh(script)
+    assert result.returncode == 0, _output(result)
+    assert any(call.endswith("http://localhost:8123/health") for call in host.calls)
+
+
+@pytest.mark.parametrize("script", ["install.sh", "update.sh"])
+def test_env_file_without_a_final_newline(host: Sandbox, script: str) -> None:
+    """O3: an appended setting must not join the last line."""
+    host.seed_install()
+    host.env_file.write_text("TOPIC_WATCH_PORT=8123\nTZ=Europe/Berlin")
+    result = host.sh(script)
+    assert result.returncode == 0, _output(result)
+    env = host.dotenv()
+    assert env["TZ"] == "Europe/Berlin"
+    assert env["TOPIC_WATCH_IMAGE"] == _NEW
+
+
+def test_install_refuses_a_release_that_cannot_be_pinned(host: Sandbox) -> None:
+    """O4: a compose file that hardcodes `latest` would ignore the requested release."""
+    host.seed_install()
+    compose = (host.install / "docker-compose.yml").read_text()
+    result = host.sh("install.sh", TOPIC_WATCH_REF="v1.4.0", FAKE_REPO=host.release_with_a_hardcoded_image())
+    assert result.returncode == 1
+    assert "v1.4.0" in _output(result)
+    assert "running!" not in _output(result)
+    # The install that was there is untouched.
+    assert host.running == _OLD
+    assert (host.install / "docker-compose.yml").read_text() == compose
+    assert not list(host.install.glob("docker-compose.yml.*"))
+
+
+def test_install_of_a_commit_with_a_hardcoded_image_still_works(host: Sandbox) -> None:
+    result = host.sh("install.sh", TOPIC_WATCH_REF="044c3a8", FAKE_REPO=host.release_with_a_hardcoded_image())
+    assert result.returncode == 0, _output(result)
+    assert host.running == _NEW
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="autostart is Linux only")
+@pytest.mark.parametrize("directory", ["topic-watch", "./topic-watch", "../home/topic-watch"])
+def test_install_into_a_relative_directory(host: Sandbox, directory: str) -> None:
+    """O8: the script changes directory, and systemd needs a plain absolute path."""
+    result = host.sh("install.sh", TOPIC_WATCH_DIR=directory, TOPIC_WATCH_AUTOSTART="yes")
+    assert result.returncode == 0, _output(result)
+    assert host.dotenv()["TOPIC_WATCH_IMAGE"] == _NEW
+    unit = (host.home / ".config" / "systemd" / "user" / "topic-watch.service").read_text()
+    assert f"WorkingDirectory={host.install}\n" in unit
+
+
 # --- update.sh ---
 
 
@@ -583,8 +670,15 @@ def test_failed_update_of_a_hardcoded_compose_file_rolls_back(host: Sandbox) -> 
 def test_update_leaves_a_hand_pinned_image_line_alone(host: Sandbox) -> None:
     pinned = _legacy_compose().replace(f"{_REPO}:latest", f"{_REPO}:1.5.0")
     host.seed_install(compose=pinned)
-    host.sh("update.sh")
+    (host.state / "tag-1.5.0").write_text(_OLD)
+    result = host.sh("update.sh")
+    assert result.returncode == 0, _output(result)
     assert (host.install / "docker-compose.yml").read_text() == pinned
+    # O6: nothing was updated, so say which line holds it back and what to write there.
+    output = _output(result)
+    assert "Updated:" not in output
+    assert f"image: {_REPO}:1.5.0" in output
+    assert f"image: ${{TOPIC_WATCH_IMAGE:-{_REPO}:latest}}" in output
 
 
 def test_update_failed_pull_changes_nothing(host: Sandbox) -> None:
@@ -604,6 +698,67 @@ def test_update_one_line_env_file(host: Sandbox) -> None:
     result = host.sh("update.sh")
     assert result.returncode == 0, _output(result)
     assert host.env_file.read_text() == f"TOPIC_WATCH_IMAGE={_NEW}\n"
+
+
+def test_update_waits_on_the_bind_address(host: Sandbox) -> None:
+    """O2: probing localhost made every update of a LAN-bound install roll back."""
+    host.seed_install()
+    host.lan_only()
+    result = host.sh("update.sh")
+    assert result.returncode == 0, _output(result)
+    assert host.running == _NEW
+    probes = [call for call in host.calls if call.endswith("/health")]
+    assert probes
+    assert all("--noproxy *" in call for call in probes)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any directory")
+def test_rollback_reports_an_unreadable_backup_directory(host: Sandbox) -> None:
+    """O5: a backup that cannot be seen is not a backup that does not exist."""
+    host.seed_install()
+    backups = host.install / "data" / "backups"
+    backups.chmod(0)
+    try:
+        result = host.sh("update.sh", FAKE_UNHEALTHY="new,old")
+    finally:
+        backups.chmod(0o700)
+    assert result.returncode == 1
+    assert "Cannot read" in _output(result)
+    assert "could not be restored automatically" in _output(result)
+
+
+def test_rollback_does_not_write_through_a_symlink(host: Sandbox) -> None:
+    """H1: `cp` onto an existing symlink overwrites whatever it points at."""
+    host.seed_install()
+    victim = host.home / "victim"
+    victim.write_text("precious")
+    (host.install / "data" / "topic_watch.db.restore").symlink_to(victim)
+    result = host.sh("update.sh", FAKE_MIGRATES="20260601T000000Z", FAKE_UNHEALTHY="new")
+    assert result.returncode == 1
+    assert victim.read_text() == "precious"
+    assert not host.database.is_symlink()
+    assert host.database.read_text() == "user data"
+
+
+def test_failed_update_shows_the_logs_before_rolling_back(host: Sandbox) -> None:
+    """O7: the rollback replaces the container, and its logs go with it."""
+    host.seed_install()
+    result = host.sh("update.sh", FAKE_UNHEALTHY="new")
+    assert result.returncode == 1
+    assert f"logs of {_NEW}" in _output(result)
+    assert host.calls.index("docker compose logs --tail 50") < host.calls.index("docker compose stop")
+
+
+@pytest.mark.parametrize("directory", ["topic-watch", "../home/topic-watch"])
+def test_update_of_a_relative_directory(host: Sandbox, directory: str) -> None:
+    """O8: .env is written after a `cd`, and the unit names the absolute path."""
+    host.seed_install()
+    (host.state / "unit").write_text(str(host.install))
+    result = host.sh("update.sh", TOPIC_WATCH_DIR=directory, FAKE_UNHEALTHY="new")
+    assert result.returncode == 1
+    assert host.running == _OLD
+    assert host.dotenv()["TOPIC_WATCH_IMAGE"] == _OLD
+    assert "systemctl --user stop topic-watch" in host.calls
 
 
 # --- install.ps1 ---
@@ -663,6 +818,27 @@ def test_ps1_install_failure_keeps_the_users_window_open(host: Sandbox, failure:
     assert "FAILED" in result.stdout
     assert "SESSION ALIVE" in result.stdout
     assert "running!" not in result.stdout
+
+
+@needs_pwsh
+def test_ps1_install_waits_on_the_bind_address(host: Sandbox) -> None:
+    host.seed_install()
+    host.lan_only()
+    result = host.pwsh("install.ps1")
+    assert result.returncode == 0, _output(result)
+    assert host.dotenv()["TOPIC_WATCH_BIND_ADDR"] == "192.168.1.20"
+
+
+@needs_pwsh
+def test_ps1_install_refuses_a_release_that_cannot_be_pinned(host: Sandbox) -> None:
+    host.seed_install()
+    compose = (host.install / "docker-compose.yml").read_text()
+    result = host.pwsh("install.ps1", TOPIC_WATCH_REF="v1.4.0", FAKE_REPO=host.release_with_a_hardcoded_image())
+    assert result.returncode == 1
+    assert "v1.4.0" in _output(result)
+    assert host.running == _OLD
+    assert (host.install / "docker-compose.yml").read_text() == compose
+    assert not list(host.install.glob("docker-compose.yml.*"))
 
 
 # --- update.ps1 ---
@@ -735,3 +911,32 @@ def test_ps1_update_failed_pull_changes_nothing(host: Sandbox) -> None:
     assert result.returncode == 1
     assert host.running == _OLD
     assert host.env_file.read_text() == before
+
+
+@needs_pwsh
+def test_ps1_update_waits_on_the_bind_address(host: Sandbox) -> None:
+    host.seed_install()
+    host.lan_only()
+    result = host.pwsh("update.ps1")
+    assert result.returncode == 0, _output(result)
+    assert host.running == _NEW
+
+
+@needs_pwsh
+def test_ps1_update_leaves_a_hand_pinned_image_line_alone(host: Sandbox) -> None:
+    pinned = _legacy_compose().replace(f"{_REPO}:latest", f"{_REPO}:1.5.0")
+    host.seed_install(compose=pinned)
+    (host.state / "tag-1.5.0").write_text(_OLD)
+    result = host.pwsh("update.ps1")
+    assert result.returncode == 0, _output(result)
+    assert (host.install / "docker-compose.yml").read_text() == pinned
+    assert "Updated:" not in _output(result)
+    assert f"image: {_REPO}:1.5.0" in _output(result)
+
+
+@needs_pwsh
+def test_ps1_failed_update_shows_the_logs_before_rolling_back(host: Sandbox) -> None:
+    host.seed_install()
+    result = host.pwsh("update.ps1", FAKE_UNHEALTHY="new")
+    assert result.returncode == 1
+    assert host.calls.index("docker compose logs --tail 50") < host.calls.index("docker compose stop")

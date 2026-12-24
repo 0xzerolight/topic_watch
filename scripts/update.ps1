@@ -10,6 +10,8 @@ $ErrorActionPreference = 'Stop'
 
 $ImageRepo = "ghcr.io/0xzerolight/topic_watch"
 $InstallDir = if ($env:TOPIC_WATCH_DIR) { $env:TOPIC_WATCH_DIR } else { Join-Path $env:LOCALAPPDATA "TopicWatch" }
+# This script changes directory, which would move a relative path.
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 $EnvFile = Join-Path $InstallDir ".env"
 $ComposeFile = Join-Path $InstallDir "docker-compose.yml"
 $DataDir = Join-Path $InstallDir "data"
@@ -18,12 +20,15 @@ function Write-Info($msg)  { Write-Host "[+] $msg" -ForegroundColor Green }
 function Write-Warn($msg)  { Write-Host "[!] $msg" -ForegroundColor Yellow }
 function Write-Err($msg)   { Write-Host "[x] $msg" -ForegroundColor Red }
 
-# Read a key's value out of .env, or $null if absent. Quotes are Compose syntax,
-# not part of the value.
+# Read a key's value out of .env, or $null if absent. Quotes and an inline
+# comment are Compose syntax, not part of the value.
 function Get-EnvVar($key, $file) {
     if (-not (Test-Path $file)) { return $null }
     $line = Get-Content $file | Where-Object { $_ -match "^$([regex]::Escape($key))=" } | Select-Object -First 1
-    if ($line) { return ($line -split '=', 2)[1].Trim('"', "'") }
+    if (-not $line) { return $null }
+    $value = ($line -split '=', 2)[1]
+    if ($value -match '^\s*(["''])(.*?)\1') { return $Matches[2] }
+    return ($value -replace '(^|\s+)#.*$', '').Trim()
 }
 
 function Set-EnvVar($key, $value, $file) {
@@ -74,7 +79,7 @@ function Wait-Healthy {
     Write-Info "Waiting for health check..."
     for ($i = 0; $i -lt 120; $i++) {
         try {
-            $response = Invoke-WebRequest -Uri "http://localhost:$Port/health" -UseBasicParsing -TimeoutSec 5
+            $response = Invoke-WebRequest -Uri "http://${ProbeHost}:$Port/health" -UseBasicParsing -TimeoutSec 5
             if ($response.StatusCode -eq 200) { return $true }
         } catch {}
         Start-Sleep -Seconds 1
@@ -98,7 +103,9 @@ function Restore-Backup($lastBackup) {
     if (-not $backup) { return }
     $db = Join-Path $DataDir "topic_watch.db"
     if (-not (Test-Path $db)) { throw "no database at $db" }
-    # Copy first: if this fails, nothing has been moved yet.
+    # Copy first: if this fails, nothing has been moved yet. Onto a fresh path, because
+    # the copy would write through a symlink left there.
+    Remove-Item "$db.restore" -Force -ErrorAction SilentlyContinue
     Copy-Item $backup.FullName "$db.restore" -Force
     foreach ($suffix in "", "-wal", "-shm") {
         Remove-Item "$db.failed-update$suffix" -Force -ErrorAction SilentlyContinue
@@ -118,6 +125,10 @@ if (-not (Test-Path $ComposeFile)) {
 
 $Port = if ($env:TOPIC_WATCH_PORT) { $env:TOPIC_WATCH_PORT } else { Get-EnvVar "TOPIC_WATCH_PORT" $EnvFile }
 if (-not $Port) { $Port = "8000" }
+$BindAddr = if ($env:TOPIC_WATCH_BIND_ADDR) { $env:TOPIC_WATCH_BIND_ADDR } else { Get-EnvVar "TOPIC_WATCH_BIND_ADDR" $EnvFile }
+# Where /health answers from this machine: a port published on one LAN address does
+# not answer on localhost.
+$ProbeHost = if ($BindAddr -in @($null, "", "0.0.0.0", "127.0.0.1")) { "localhost" } else { $BindAddr }
 
 Push-Location $InstallDir
 try {
@@ -152,6 +163,19 @@ try {
         Write-Info "docker-compose.yml now takes its image from .env"
     }
 
+    # Any other image named there, such as a release tag, is the user's own choice: it
+    # stays, and it decides what runs, whatever this script pulled and pinned.
+    $ownImage = Get-Content $ComposeFile |
+        Where-Object { $_ -match "^\s*image:.*$([regex]::Escape($ImageRepo))" -and $_ -notmatch "TOPIC_WATCH_IMAGE" } |
+        Select-Object -First 1
+    if ($ownImage) {
+        Write-Warn "docker-compose.yml names its image directly:"
+        Write-Warn "  $($ownImage.Trim())"
+        Write-Warn "That line decides which version runs, not this updater. To get updates, edit"
+        Write-Warn "$ComposeFile and change the line to:"
+        Write-Warn "  image: `${TOPIC_WATCH_IMAGE:-${ImageRepo}:latest}"
+    }
+
     # Pin the digest just pulled, so the next restart reruns this specific image
     # instead of a movable "latest" tag.
     $newDigest = Get-DockerOutput @("inspect", "--format", "{{index .RepoDigests 0}}", "${ImageRepo}:latest")
@@ -166,11 +190,17 @@ try {
     Remove-Item Env:TOPIC_WATCH_IMAGE -ErrorAction SilentlyContinue
 
     if ($healthy) {
-        Write-Info "Updated: $currentVersion -> $(Get-AppVersion)"
+        if ($ownImage) {
+            Write-Warn "Restarted version $(Get-AppVersion), the one docker-compose.yml names."
+        } else {
+            Write-Info "Updated: $currentVersion -> $(Get-AppVersion)"
+        }
         Write-Info "Database backups: $(Join-Path $DataDir 'backups')"
     } else {
         # A failed update must not leave the install pointed at the new image.
         Write-Err "Health check failed after update!"
+        # Shown now: the rollback replaces this container, and its logs go with it.
+        & docker compose logs --tail 50 | Out-Host
         $logsHint = "  Check logs:    cd `"$InstallDir`"; docker compose logs"
         if (-not $previousImage) {
             Write-Warn "No previously recorded image digest to roll back to."

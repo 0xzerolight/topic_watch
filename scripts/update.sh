@@ -6,6 +6,8 @@ set -euo pipefail
 REPO="0xzerolight/topic_watch"
 IMAGE_REPO="ghcr.io/${REPO}"
 INSTALL_DIR="${TOPIC_WATCH_DIR:-$HOME/topic-watch}"
+# This script changes directory, which would move a relative path.
+case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;; esac
 ENV_FILE="$INSTALL_DIR/.env"
 
 # --- Colors (degrade gracefully) ---
@@ -38,18 +40,23 @@ upsert_env() {
         echo "${key}=${value}" >> "$tmp"
         mv "$tmp" "$file"
     else
+        # A last line without a newline would take the new setting onto itself.
+        if [ -n "$(tail -c 1 "$file")" ]; then echo >> "$file"; fi
         echo "${key}=${value}" >> "$file"
     fi
     chmod 600 "$file"
 }
 
-# Read a KEY's value out of .env, or print nothing if absent/missing. Quotes are
-# Compose syntax, not part of the value.
+# Read a KEY's value out of .env, or print nothing if absent/missing. Quotes and
+# an inline comment are Compose syntax, not part of the value.
 read_env() {
     local key="$1"
     local file="$2"
     [ -f "$file" ] || return 0
-    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | tr -d "\"'\r" || true
+    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | tr -d '\r' | sed -E \
+        -e 's/^[[:space:]]*"([^"]*)".*$/\1/' -e t \
+        -e "s/^[[:space:]]*'([^']*)'.*\$/\1/" -e t \
+        -e 's/(^|[[:space:]]+)#.*$//' -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//' || true
 }
 
 # Print the digest reference of the image the current container was created from,
@@ -67,7 +74,7 @@ running_image() {
 wait_healthy() {
     info "Waiting for health check..."
     for _ in $(seq 1 120); do
-        if curl -sf --max-time 5 "http://localhost:${PORT}/health" >/dev/null 2>&1; then
+        if curl -sf --noproxy '*' --max-time 5 "http://${PROBE_HOST}:${PORT}/health" >/dev/null 2>&1; then
             return 0
         fi
         sleep 1
@@ -91,6 +98,12 @@ unit_runs_this_install() {
 # The replaced database is set aside, not deleted. Runs with the container stopped.
 restore_backup() {
     local candidate backup="" db="data/topic_watch.db"
+    # The glob below finds nothing in a directory it cannot read, which must not pass
+    # for "no new backup".
+    if [ -d data/backups ] && { [ ! -r data/backups ] || [ ! -x data/backups ]; }; then
+        error "Cannot read ${INSTALL_DIR}/data/backups, so the database was not restored."
+        return 1
+    fi
     for candidate in data/backups/topic_watch.*.db; do
         if [ -f "$candidate" ] && [[ "$candidate" > "$LAST_BACKUP" ]]; then
             backup="$candidate"
@@ -99,7 +112,9 @@ restore_backup() {
     done
     [ -n "$backup" ] || return 0
     [ -f "$db" ] || return 1
-    # Copy first: if this is not permitted, nothing has been moved yet.
+    # Copy first: if this is not permitted, nothing has been moved yet. Onto a fresh
+    # path, because cp would write through a symlink left there.
+    rm -f "$db.restore" || return 1
     cp -p "$backup" "$db.restore" || return 1
     rm -f "$db.failed-update" "$db.failed-update-wal" "$db.failed-update-shm"
     mv -f "$db" "$db.failed-update" || return 1
@@ -118,6 +133,8 @@ if [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
 fi
 
 cd "$INSTALL_DIR"
+# Without any "." or "..", as install.sh wrote it into the systemd unit.
+INSTALL_DIR="$PWD"
 
 # AUG-060: derive the effective port from the persisted .env, the same
 # source docker-compose.yml itself reads, not just the process environment —
@@ -125,6 +142,13 @@ cd "$INSTALL_DIR"
 # of what it actually published.
 PORT="${TOPIC_WATCH_PORT:-$(read_env TOPIC_WATCH_PORT "$ENV_FILE")}"
 PORT="${PORT:-8000}"
+BIND_ADDR="${TOPIC_WATCH_BIND_ADDR:-$(read_env TOPIC_WATCH_BIND_ADDR "$ENV_FILE")}"
+# Where /health answers from this machine: a port published on one LAN address does
+# not answer on localhost.
+case "$BIND_ADDR" in
+    ""|0.0.0.0|127.0.0.1) PROBE_HOST="localhost" ;;
+    *)                    PROBE_HOST="$BIND_ADDR" ;;
+esac
 
 # --- Show current version ---
 # </dev/null, here and below: `docker compose exec` forwards its stdin, and under
@@ -168,6 +192,17 @@ if grep -qE "^[[:space:]]*image:[[:space:]]*[\"']?${IMAGE_REPO}(:latest)?[\"']?[
     info "docker-compose.yml now takes its image from .env"
 fi
 
+# Any other image named there, such as a release tag, is the user's own choice: it
+# stays, and it decides what runs, whatever this script pulled and pinned.
+OWN_IMAGE="$(grep -E "^[[:space:]]*image:.*${IMAGE_REPO}" docker-compose.yml | grep -v TOPIC_WATCH_IMAGE | head -n 1 || true)"
+if [ -n "$OWN_IMAGE" ]; then
+    warn "docker-compose.yml names its image directly:"
+    warn "  $(echo "$OWN_IMAGE" | sed -E 's/^[[:space:]]+//')"
+    warn "That line decides which version runs, not this updater. To get updates, edit"
+    warn "${INSTALL_DIR}/docker-compose.yml and change the line to:"
+    warn "  image: \${TOPIC_WATCH_IMAGE:-${IMAGE_REPO}:latest}"
+fi
+
 # Re-pin .env to the digest just pulled, so the *next* restart (reboot,
 # systemd) reruns this specific image instead of a movable "latest" tag.
 NEW_DIGEST="$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REPO}:latest" 2>/dev/null || true)"
@@ -184,7 +219,11 @@ fi
 
 if [ "$HEALTHY" = "1" ]; then
     NEW=$(docker compose exec -T topic-watch python -c "from app import __version__; print(__version__)" </dev/null 2>/dev/null || echo "unknown")
-    info "Updated: ${CURRENT} → ${NEW}"
+    if [ -n "$OWN_IMAGE" ]; then
+        warn "Restarted version ${NEW}, the one docker-compose.yml names."
+    else
+        info "Updated: ${CURRENT} → ${NEW}"
+    fi
     info "Database backups: ${INSTALL_DIR}/data/backups/"
     exit 0
 fi
@@ -193,6 +232,8 @@ fi
 # and, since the recorded digest was just advanced above, it must not leave
 # the deployment pointed at the new (possibly broken) image either.
 error "Health check failed after update!"
+# Shown now: the rollback replaces this container, and its logs go with it.
+docker compose logs --tail 50 || true
 if [ -z "$PREV_IMAGE" ]; then
     warn "No previously recorded image digest to roll back to."
     echo "  Check logs: cd ${INSTALL_DIR} && docker compose logs"

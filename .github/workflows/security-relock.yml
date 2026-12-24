@@ -37,7 +37,7 @@ jobs:
 
       - name: Install the relock toolchain
         # Same pins as `make lock-tools`: pip 26 removed an internal that pip-tools 7.5.3 imports.
-        run: pip install "pip==25.1.1" "pip-tools==7.5.3" pip-audit
+        run: pip install "pip==25.1.1" "pip-tools==7.5.3" "pip-audit==2.10.1"
 
       - name: Audit the locks
         id: audit
@@ -111,10 +111,12 @@ jobs:
           path: ${{ runner.temp }}/relock
 
       - name: Apply the locks
-        # By name, so nothing else in the artifact can reach the commit.
+        # By name, so nothing else in the artifact can reach the commit, and only after the check:
+        # the job that wrote these files ran third-party code.
         run: |
           set -euo pipefail
           for lock in requirements.txt requirements-dev.txt requirements-build.txt; do
+            python3 scripts/check_relock.py "$RUNNER_TEMP/relock/$lock" "$lock"
             cp "$RUNNER_TEMP/relock/$lock" "$lock"
           done
 

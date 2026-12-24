@@ -1720,6 +1720,99 @@ class TestOnlineBackup:
             backup_conn.close()
         assert found == 1
 
+    @pytest.fixture
+    def broken_upgrade(self, tmp_path, monkeypatch):
+        """A database with a user topic and two pending migrations, the second broken.
+
+        Each call is one container start, a second after the one before, because
+        backup names carry whole seconds.
+        """
+        import app.database as database_mod
+        import app.migrations as migrations_mod
+
+        db_path = tmp_path / "topic_watch.db"
+        database_mod.init_db(db_path)
+        with database_mod.get_db(db_path) as conn:
+            create_topic(conn, Topic(name="Before Upgrade", description="d"))
+        for old in (tmp_path / "backups").iterdir():
+            old.unlink()
+
+        clock = [datetime(2030, 1, 1, tzinfo=UTC)]
+
+        class _Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                clock[0] += timedelta(seconds=1)
+                return clock[0]
+
+        monkeypatch.setattr(database_mod, "datetime", _Clock)
+        real = list(migrations_mod.MIGRATIONS)
+
+        def start(*, broken: bool = True) -> None:
+            def second(conn: sqlite3.Connection) -> None:
+                conn.execute("CREATE TABLE second_step (id INTEGER)")
+                if broken:
+                    raise ValueError("simulated migration failure")
+
+            first = (9001, "first", lambda c: c.execute("CREATE TABLE first_step (id INTEGER)"))
+            monkeypatch.setattr(migrations_mod, "MIGRATIONS", [*real, first, (9002, "second", second)])
+            if broken:
+                with pytest.raises(ValueError, match="simulated"):
+                    database_mod.init_db(db_path)
+            else:
+                database_mod.init_db(db_path)
+
+        return start
+
+    @staticmethod
+    def _tables(path: Path) -> set[str]:
+        conn = sqlite3.connect(path)
+        try:
+            return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        finally:
+            conn.close()
+
+    def test_restart_loop_keeps_the_pre_update_backup(self, tmp_path, broken_upgrade) -> None:
+        """S1: a crash-looping container must not push out the backup the updater restores."""
+        for _ in range(8):
+            broken_upgrade()
+
+        # One per schema version the loop started from, not one per restart.
+        before_update, half_migrated = sorted((tmp_path / "backups").glob("topic_watch.*.db"))
+        assert "first_step" not in self._tables(before_update)
+        assert "first_step" in self._tables(half_migrated)
+
+    def test_retried_upgrade_leaves_a_backup_newer_than_the_last_one(self, tmp_path, broken_upgrade) -> None:
+        """S1: the updater only restores a backup newer than those that existed before it
+        ran, so an identical older one is what goes, never the new one."""
+        broken_upgrade()
+        backups = tmp_path / "backups"
+        pre_update = min(backups.glob("topic_watch.*.db"))
+        last_before_retry = max(path.name for path in backups.iterdir())
+        for name in ("topic_watch.db", "topic_watch.db-wal", "topic_watch.db-shm"):
+            (tmp_path / name).unlink(missing_ok=True)
+        (tmp_path / "topic_watch.db").write_bytes(pre_update.read_bytes())
+
+        broken_upgrade()
+
+        newer = sorted(path for path in backups.iterdir() if path.name > last_before_retry)
+        assert newer
+        assert "first_step" not in self._tables(newer[0])
+
+    def test_migration_backups_are_pruned_once_the_upgrade_succeeds(self, tmp_path, broken_upgrade) -> None:
+        backups = tmp_path / "backups"
+        old = [backups / f"topic_watch.2020010{n}T000000Z.db" for n in range(1, 6)]
+        for path in old:
+            path.touch()
+
+        broken_upgrade()
+        assert set(old) <= set(backups.iterdir())
+
+        broken_upgrade(broken=False)
+        remaining = sorted(backups.glob("topic_watch.*.db"))
+        assert len(remaining) == 5
+        assert remaining[:3] == old[2:]
+
 
 class TestDatabaseFileModes:
     """AUG-149: the database and its sidecars are owner-only."""
