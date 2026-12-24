@@ -204,6 +204,9 @@ def _evaluate_expect(expect: Expectation, result: BaseModel | None, error: str |
     if expect.min_key_facts is not None:
         facts = len(getattr(result, "key_facts", None) or [])
         add("min_key_facts", facts >= expect.min_key_facts, f"{facts} >= {expect.min_key_facts}")
+    if expect.corrects is not None:
+        old = getattr(result, "corrects", None)
+        add("corrects", bool(old) == expect.corrects, f"expected {expect.corrects}, got {old!r}")
     if expect.source_urls is not None:
         urls = getattr(result, "source_urls", None) or []
         add("source_urls", set(urls) == set(expect.source_urls), f"expected {expect.source_urls}, got {urls}")

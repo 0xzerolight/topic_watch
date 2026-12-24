@@ -25,6 +25,7 @@ articles:
     source_feed: "https://news.example.com/rss"
 expect:
   has_new_info: true
+  corrects: true
   min_confidence: 0.7
   min_importance: 3
   summary_contains: "17"

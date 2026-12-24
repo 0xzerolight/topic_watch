@@ -24,6 +24,7 @@ articles:
     source_feed: "https://wire.example.com/rss"
 expect:
   has_new_info: true
+  corrects: false
   min_confidence: 0.7
   min_importance: 3
   summary_contains: "6.5%"

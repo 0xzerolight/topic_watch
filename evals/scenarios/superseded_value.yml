@@ -24,6 +24,7 @@ articles:
     source_feed: "https://chips.example.com/rss"
 expect:
   has_new_info: true
+  corrects: true
   min_confidence: 0.7
   min_importance: 4
   summary_contains: "2027"

@@ -21,6 +21,7 @@ articles:
     source_feed: "https://phones.example.org/rss"
 expect:
   has_new_info: true
+  corrects: false
   min_confidence: 0.8
   min_importance: 4
   summary_contains: "March 12"

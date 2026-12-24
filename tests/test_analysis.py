@@ -1109,6 +1109,27 @@ class TestAnalyzeArticles:
 
         assert mock_create.call_args.kwargs["temperature"] == 0.0
 
+    async def test_corrected_statement_is_carried_and_cleaned(self) -> None:
+        async def _corrects(value: str | None, has_new_info: bool = True) -> str | None:
+            response = NoveltyResponse(
+                has_new_info=has_new_info,
+                summary="17 workers were injured, not 47.",
+                corrects=value,
+                confidence=0.9,
+                relevance=0.9,
+                importance=4,
+            )
+            mock_client, _ = _mock_instructor_client(response)
+            with patch("app.analysis.llm._get_client", return_value=mock_client):
+                result = await analyze_articles([_make_article()], "Known.", _make_topic(), _make_settings())
+            return result.corrects
+
+        assert await _corrects("47 workers were injured (Article [1])") == "47 workers were injured"
+        assert await _corrects("(Article [1])") is None
+        assert await _corrects(None) is None
+        # Nothing new is reported, so there is nothing to call a correction.
+        assert await _corrects("47 workers were injured", has_new_info=False) is None
+
     async def test_error_is_never_carried_over_from_the_model(self) -> None:
         """Only the except-branch may set ``error``; otherwise the checker
         mis-stamps a healthy run as ``analysis_failed``. The live model has no

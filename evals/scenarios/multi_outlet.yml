@@ -46,6 +46,7 @@ articles:
     source_feed: "https://union.example.net/rss"
 expect:
   has_new_info: true
+  corrects: false
   min_confidence: 0.8
   min_importance: 4
   summary_contains: "7%"

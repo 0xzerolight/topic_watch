@@ -23,6 +23,7 @@ articles:
     source_feed: "https://example.com/rss"
 expect:
   has_new_info: true
+  corrects: false
   min_confidence: 0.6
   min_importance: 4
   summary_contains: "Series B"

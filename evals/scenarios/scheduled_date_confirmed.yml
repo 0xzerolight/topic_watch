@@ -24,5 +24,6 @@ articles:
     source_feed: "https://phones.example.org/rss"
 expect:
   has_new_info: true
+  corrects: false
   min_confidence: 0.7
   min_importance: 4

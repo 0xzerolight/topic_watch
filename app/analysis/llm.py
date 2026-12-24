@@ -173,6 +173,13 @@ class NoveltyResponse(BaseModel):
         ),
     )
     key_facts: list[str] = []
+    corrects: str | None = Field(
+        default=None,
+        description=(
+            "The OLD statement from the knowledge state that this development corrects or reverses; "
+            "null when it corrects nothing."
+        ),
+    )
     # Numbers, not URLs: a small model mangles a long URL it has to copy, and the
     # link was then dropped as unknown. A number also cannot name a page that was
     # not in the batch (OVH-058).
@@ -209,6 +216,8 @@ class NoveltyResult(BaseModel):
     reasoning: str = Field(default="", description="Brief chain-of-thought: what you compared, why you decided.")
     has_new_info: bool
     summary: str | None = None
+    # The previously stated fact this finding corrects or reverses, None otherwise.
+    corrects: str | None = None
     key_facts: list[str] = []
     source_urls: list[str] = []
     confidence: float = Field(ge=0.0, le=1.0)
@@ -269,6 +278,7 @@ def _to_novelty_result(response: NoveltyResponse, articles: list[Article]) -> No
         reasoning=response.reasoning,
         has_new_info=response.has_new_info,
         summary=response.summary,
+        corrects=response.corrects if response.has_new_info else None,
         key_facts=list(response.key_facts),
         source_urls=_source_urls(response.source_articles, articles),
         confidence=response.confidence,
@@ -1236,6 +1246,8 @@ async def analyze_articles(
     # stripped.
     if novelty.summary:
         novelty.summary = _sanitize(novelty.summary)
+    if novelty.corrects:
+        novelty.corrects = _sanitize(novelty.corrects) or None
     sanitized_facts = [_sanitize(fact) for fact in novelty.key_facts]
     novelty.key_facts = _filter_restated_key_facts([fact for fact in sanitized_facts if fact], knowledge_summary)
     # Re-check the domain invariant after those mutations (TW-AUD-015): a positive

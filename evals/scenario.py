@@ -90,6 +90,7 @@ class Expectation(BaseModel):
     summary_contains: str | None = None
     sufficient_data: bool | None = None  # knowledge_init / knowledge_update
     min_key_facts: int | None = None  # novelty: facts left after the restatement filter
+    corrects: bool | None = None  # novelty: whether the finding names a corrected statement
     source_urls: list[str] | None = None  # novelty: the exact set of cited URLs, order ignored
 
 

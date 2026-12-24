@@ -293,6 +293,12 @@ and no fact is genuinely new, return an empty key_facts list. \
 When has_new_info is true, write a one-to-two sentence neutral summary of the new \
 development in `summary` (it is the lead-in the downstream knowledge update merges \
 from); set `summary` to null ONLY when has_new_info is false. \
+Set `corrects` ONLY when something the knowledge state gives as fact turns out to be \
+wrong or is reversed or replaced (a figure retracted, an announced date moved, a \
+decision overturned): write the OLD statement there in a few words, e.g. "47 people \
+were injured". Leave it null otherwise. A first value for something open or \
+unannounced, a rumor confirmed, a planned event that took place and a situation that \
+moved on (a strike that ended) correct nothing. \
 List in source_articles the numbers of ALL articles that report the new development \
 (the [n] before each title); it is the only field where article numbers belong. \
 Set confidence using this scale:
