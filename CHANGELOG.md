@@ -10,6 +10,10 @@ reliable signal of change scope; historical tags are not renumbered.
 
 ## [Unreleased]
 
+### Changed
+
+- Dependencies relocked (litellm 1.115.0, openai 3.76.1, instructor 1.18.0, fastapi 0.168.4, pydantic 2.14.4, httpx 0.29.0, trafilatura 2.4.0, python-dateutil 4.0.0 and 69 more)
+
 ## [1.6.0] - 2026-12-24
 
 ### Added
