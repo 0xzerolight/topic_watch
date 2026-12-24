@@ -962,7 +962,7 @@ class TestStructuredOutputModeFallback:
         assert len(sleeps) == 1
         assert "tool_choice" not in calls[3]
         # Only the mode that finally answered is remembered.
-        assert {mode for mode, _expiry in llm_module._mode_hints.values()} == {instructor.Mode.JSON}
+        assert {hint.mode for hint in llm_module._mode_hints.values()} == {instructor.Mode.JSON}
 
     async def test_working_mode_is_reused_by_the_next_call(self) -> None:
         """AUG-032: a fallback-only provider pays the rejection once per TTL, not
@@ -1019,6 +1019,67 @@ class TestStructuredOutputModeFallback:
         assert len(calls) == 3  # TOOLS(400) + JSON(ok), then TOOLS probed again
         assert "tool_choice" in calls[2]
         assert result.has_new_info is True  # the re-probed TOOLS attempt is the one that answered
+
+
+def _temperature_error() -> litellm.UnsupportedParamsError:
+    # LiteLLM raises this itself for a model it knows accepts only temperature=1.
+    return litellm.UnsupportedParamsError(
+        message="gpt-5 models don't support temperature=0.2. Only temperature=1 is supported.",
+        llm_provider="openai",
+        model="gpt-5-mini",
+    )
+
+
+class TestTemperatureRejected:
+    """A model that takes only its default temperature rejects ours in every
+    mode, so hopping modes burned all three and blamed structured output."""
+
+    def setup_method(self) -> None:
+        llm_module._clients.clear()
+        llm_module._mode_hints.clear()
+
+    async def test_same_mode_is_retried_without_temperature_and_remembered(self) -> None:
+        expected = NoveltyResult(has_new_info=True, summary="Fresh.", confidence=0.9, relevance=0.8, importance=4)
+
+        def handler(kwargs: dict) -> ModelResponse:
+            if "temperature" in kwargs:
+                raise _temperature_error()
+            return _tool_call_completion_for(expected)
+
+        with _fake_acompletion(handler) as calls:
+            first = await analyze_articles([_make_article()], "Known.", _make_topic(), _make_settings())
+            assert len(calls) == 2
+            assert all("tool_choice" in call for call in calls)  # still TOOLS
+            second = await analyze_articles([_make_article()], "Known.", _make_topic(), _make_settings())
+
+        assert first.has_new_info is True and second.has_new_info is True
+        assert len(calls) == 3  # the second analysis no longer sends it
+
+    async def test_mode_rejection_after_it_still_falls_back(self) -> None:
+        expected = NoveltyResult(has_new_info=True, summary="Fresh.", confidence=0.9, relevance=0.8, importance=4)
+
+        def handler(kwargs: dict) -> ModelResponse:
+            if "temperature" in kwargs:
+                raise _temperature_error()
+            if "tool_choice" in kwargs:
+                raise _tool_choice_error()
+            return _completion_for(expected)
+
+        with _fake_acompletion(handler) as calls:
+            result = await analyze_articles([_make_article()], "Known.", _make_topic(), _make_settings())
+
+        assert result.has_new_info is True
+        assert len(calls) == 3  # TOOLS, TOOLS without temperature, JSON
+
+    async def test_it_is_dropped_only_once(self) -> None:
+        def handler(_kwargs: dict) -> ModelResponse:
+            raise _temperature_error()
+
+        with _fake_acompletion(handler) as calls:
+            result = await analyze_articles([_make_article()], "Known.", _make_topic(), _make_settings())
+
+        assert result.error is not None
+        assert len(calls) == 4  # one extra attempt, then the ordinary mode chain
 
 
 # ============================================================

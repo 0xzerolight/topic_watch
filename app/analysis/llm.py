@@ -566,6 +566,17 @@ def _fallback_mode(mode: instructor.Mode, exc: BaseException) -> instructor.Mode
     return _MODE_FALLBACK.get(mode)
 
 
+def _rejects_temperature(exc: BaseException) -> bool:
+    """True for a 400 that names ``temperature`` (LiteLLM's own check included).
+
+    Reasoning models accept only their default. The parameter is sent in every
+    mode, so this has to be settled before ``_fallback_mode`` spends the chain on
+    it and the error reads as "structured output not supported".
+    """
+    bad_request = _unwrap_bad_request(exc)
+    return bad_request is not None and "temperature" in str(bad_request).lower()
+
+
 # One instructor client per structured-output mode. The mode is baked into the
 # client at ``from_litellm`` time (it decides tool_choice vs response_format vs
 # markdown prompting), so the TOOLS -> JSON -> MD_JSON fallback needs a distinct
@@ -923,15 +934,23 @@ async def _call_with_transport_retry(
     raise last_exc
 
 
-# Last mode known to work, per (model, base URL, response-model name), with the
-# monotonic clock reading it expires at. A provider that permanently supports only
+@dataclass(frozen=True)
+class _ModeHint:
+    """A request shape a provider accepted, good until ``expires_at`` (monotonic)."""
+
+    mode: instructor.Mode
+    send_temperature: bool
+    expires_at: float
+
+
+# Last request shape known to work, per (model, base URL, response-model name). A provider that permanently supports only
 # JSON or MD_JSON (DeepSeek thinking mode) otherwise eats one or two predictably
 # rejected requests before EVERY analysis, initialization, compression and update
 # (AUG-032). The TTL is what keeps the hint a hint: after it lapses the preferred
 # mode is probed again, so a provider that gains TOOLS support is picked up
 # without a restart, and a wrong entry costs one extra call at most.
 _MODE_HINT_TTL_SECONDS = 900.0
-_mode_hints: dict[tuple[str, str, str], tuple[instructor.Mode, float]] = {}
+_mode_hints: dict[tuple[str, str, str], _ModeHint] = {}
 
 
 def _mode_hint_key(settings: Settings, response_model: type[BaseModel]) -> tuple[str, str, str]:
@@ -939,20 +958,19 @@ def _mode_hint_key(settings: Settings, response_model: type[BaseModel]) -> tuple
     return (settings.llm.model, _effective_base_url(settings) or "", response_model.__name__)
 
 
-def _remember_mode(key: tuple[str, str, str], mode: instructor.Mode) -> None:
-    _mode_hints[key] = (mode, time.monotonic() + _MODE_HINT_TTL_SECONDS)
+def _remember_mode(key: tuple[str, str, str], mode: instructor.Mode, send_temperature: bool) -> None:
+    _mode_hints[key] = _ModeHint(mode, send_temperature, time.monotonic() + _MODE_HINT_TTL_SECONDS)
 
 
-def _starting_mode(key: tuple[str, str, str]) -> instructor.Mode:
-    """Hinted mode if the hint is still fresh, else the preferred mode (TOOLS)."""
+def _starting_mode(key: tuple[str, str, str]) -> tuple[instructor.Mode, bool]:
+    """Hinted mode and whether to send ``temperature``; TOOLS with it when unhinted."""
     hint = _mode_hints.get(key)
     if hint is None:
-        return instructor.Mode.TOOLS
-    mode, expires_at = hint
-    if time.monotonic() >= expires_at:
+        return instructor.Mode.TOOLS, True
+    if time.monotonic() >= hint.expires_at:
         del _mode_hints[key]
-        return instructor.Mode.TOOLS
-    return mode
+        return instructor.Mode.TOOLS, True
+    return hint.mode, hint.send_temperature
 
 
 async def _create_structured(
@@ -974,6 +992,9 @@ async def _create_structured(
     so a fallback-only provider pays the rejection once per TTL instead of on every
     call. The fallback order itself is unchanged.
 
+    A 400 that names ``temperature`` is retried once in the SAME mode without it,
+    and the hint remembers that as well.
+
     NOTHING is passed as instructor's ``context``. That kwarg doubles as the
     Jinja2 templating context: a non-empty one makes instructor render EVERY
     message through a sandboxed Jinja environment, so a ``{{`` in an article title
@@ -988,9 +1009,10 @@ async def _create_structured(
         {"num_ctx": await asyncio.to_thread(_context_window, settings)} if _is_ollama(settings) else {}
     )
     hint_key = _mode_hint_key(settings, response_model)
-    mode: instructor.Mode = _starting_mode(hint_key)
+    mode, send_temperature = _starting_mode(hint_key)
     while True:
         client = _get_client(settings, mode)
+        sampling: dict[str, Any] = {"temperature": settings.llm_temperature} if send_temperature else {}
         try:
             result = await client.chat.completions.create_with_completion(
                 model=settings.llm.model,
@@ -1000,11 +1022,19 @@ async def _create_structured(
                 api_key=settings.llm.api_key,
                 api_base=_effective_base_url(settings),
                 timeout=timeout,
-                temperature=settings.llm_temperature,
                 max_tokens=_bounded_max_tokens(settings),
+                **sampling,
                 **provider_options,
             )
         except Exception as exc:
+            if send_temperature and _rejects_temperature(exc):
+                logger.warning(
+                    "Model %s does not accept temperature=%s; using its default",
+                    settings.llm.model,
+                    settings.llm_temperature,
+                )
+                send_temperature = False
+                continue
             next_mode = _fallback_mode(mode, exc)
             if next_mode is None:
                 raise
@@ -1022,7 +1052,7 @@ async def _create_structured(
             # and re-probes from the hinted mode instead, one extra request.
             mode = next_mode
         else:
-            _remember_mode(hint_key, mode)
+            _remember_mode(hint_key, mode, send_temperature)
             return cast(tuple[T, Any], result)
 
 
