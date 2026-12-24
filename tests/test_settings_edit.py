@@ -1,5 +1,6 @@
 """Tests for settings editing (POST /settings and save_settings_to_yaml)."""
 
+import re
 import sqlite3
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -392,6 +393,28 @@ class TestSettingsGet:
 # ---------------------------------------------------------------------------
 # Route tests for POST /settings
 # ---------------------------------------------------------------------------
+
+
+class TestNumericControlsMatchConfig:
+    """W-B6: a control stricter than ``Settings`` blocks the whole form from saving."""
+
+    async def test_every_number_input_accepts_what_config_accepts(self, client: httpx.AsyncClient) -> None:
+        html = (await client.get("/settings")).text
+        inputs = [dict(re.findall(r'(\w+)="([^"]*)"', tag)) for tag in re.findall(r'<input type="number"[^>]*>', html)]
+        assert {"llm_temperature", "feed_fetch_timeout", "llm_analysis_timeout"} <= {i["name"] for i in inputs}
+
+        for control in inputs:
+            field = Settings.model_fields[control["name"]]
+            bounds = {name: getattr(m, name) for m in field.metadata for name in ("ge", "gt", "le") if hasattr(m, name)}
+            if field.annotation is float:
+                # No step grid: the browser rejects any stored value that is off it.
+                assert control["step"] == "any", control["name"]
+                assert float(control["min"]) == bounds.get("ge", bounds.get("gt")), control["name"]
+            else:
+                assert control.get("step", "1") == "1", control["name"]
+                lowest = bounds["ge"] if "ge" in bounds else bounds["gt"] + 1
+                assert int(control["min"]) == lowest, control["name"]
+            assert float(control.get("max", "inf")) == bounds.get("le", float("inf")), control["name"]
 
 
 class TestSettingsPost:
