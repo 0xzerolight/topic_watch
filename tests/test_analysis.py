@@ -2172,6 +2172,23 @@ class TestRestatementTokenBoundaries:
         summary = "Confirmed Facts: The release date is March 2026."
         assert _filter_restated_key_facts(["The release date is March 2026"], summary) == []
 
+    @pytest.mark.parametrize(
+        ("fact", "summary"),
+        [
+            ("The policy rate is now 4%", "The policy rate is now 4.25% after the June cut."),
+            ("The death toll stands at 17", "Officials say the death toll stands at 17,500."),
+        ],
+    )
+    def test_number_that_starts_a_known_one_is_not_a_restatement(self, fact: str, summary: str) -> None:
+        from app.analysis.llm import _is_restatement
+
+        assert _is_restatement(fact, summary) is False
+
+    def test_decimal_restated_in_full_still_matches(self) -> None:
+        from app.analysis.llm import _is_restatement
+
+        assert _is_restatement("The policy rate is now 4.25%", "The policy rate is now 4.25% after the June cut.")
+
     def test_punctuation_differences_still_match(self) -> None:
         """Tokens ignore punctuation, so a re-punctuated repeat is still caught."""
         from app.analysis.llm import _filter_restated_key_facts

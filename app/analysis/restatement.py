@@ -21,7 +21,9 @@ from collections import defaultdict
 # A fact must have at least this many content words to be dropped. Shorter facts
 # never are, since coincidental phrase matches are too easy on them.
 _RESTATEMENT_MIN_FACT_WORDS = 4
-_WORD_RE = re.compile(r"\w+")
+# A number keeps its decimals and thousands ("4.25", "17,500") as one token, so a
+# new value that merely starts an old one ("4", "17") is not found inside it.
+_WORD_RE = re.compile(r"\w+(?:[.,](?=\d)\w+)*")
 # Hard ceiling on window comparisons per fact. Anchoring on the summary's word
 # index makes real text cheap (a few hundred probes for a maximum-size summary),
 # but text with extreme token repetition — every window anchored on a word that
