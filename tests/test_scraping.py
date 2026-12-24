@@ -13,9 +13,10 @@ import pytest
 import trafilatura
 
 from app.analysis.prompts import _STUB_CONTENT_MIN_CHARS, _content_quality_tag
+from app.config import LLMSettings, Settings
 from app.crud import create_article, create_topic, list_articles_for_topic, upsert_feed_health_failure
-from app.models import Article, FeedHealth, FeedMode, Topic
-from app.scraping import fetch_new_articles_for_topic
+from app.models import Article, FeedHealth, FeedMode, Topic, TopicStatus
+from app.scraping import fetch_new_articles_for_topic, published_cutoff
 from app.scraping.content import _truncate, extract_article_content
 from app.scraping.providers import GoogleNewsProvider
 from app.scraping.rss import (
@@ -3601,3 +3602,96 @@ class TestDeclaredCharset:
     async def test_an_unusable_label_leaves_the_default(self, label: str) -> None:
         """A label read as ASCII cannot be UTF-16, and zlib is a codec but not a text encoding."""
         assert "Новое исследование" in await self._extract(f'<meta charset="{label}">', self._TEXT.encode())
+
+
+class TestPublishedCutoff:
+    """P-B6/F-B3/D-B5: the back catalogue of a feed is not news to a check."""
+
+    _NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+
+    def _topic(self, conn: sqlite3.Connection) -> Topic:
+        topic = create_topic(conn, Topic(name="Cutoff", description="d"))
+        conn.commit()
+        return topic
+
+    async def _titles(self, topic: Topic, db_path: Path, entries: list[FeedEntry], **kwargs) -> list[str]:
+        with (
+            patch("app.scraping.fetch_feeds_for_topic", return_value=FeedResponse(entries=entries)),
+            patch("app.scraping.extract_article_content", AsyncMock(return_value="Content")),
+        ):
+            result = await fetch_new_articles_for_topic(topic, db_path=db_path, **kwargs)
+        return sorted(a.title for a in result.articles)
+
+    async def test_a_check_skips_what_was_published_before_the_cutoff(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        cutoff = datetime.now(UTC) - timedelta(days=2)
+        old, recent = cutoff - timedelta(days=1), cutoff + timedelta(days=1)
+
+        def entry(title: str, published: datetime | None, updated: datetime | None = None) -> FeedEntry:
+            url = f"https://e.example/{title}"
+            return FeedEntry(title=title, url=url, source_feed="feed", published=published, updated=updated)
+
+        entries = [
+            entry("old", old),
+            entry("old-but-revised", old, updated=recent),
+            entry("recent", recent),
+            entry("undated", None),
+        ]
+        topic = self._topic(db_conn)
+
+        assert await self._titles(topic, db_path, entries, published_after=cutoff) == [
+            "old-but-revised",
+            "recent",
+            "undated",
+        ]
+        # Initialization passes no cutoff: the back catalogue is what it is built from.
+        assert await self._titles(topic, db_path, entries) == ["old"]
+
+    def test_cutoff_starts_shortly_before_the_topic_existed(self) -> None:
+        topic = Topic(name="T", description="d", created_at=self._NOW - timedelta(days=5))
+        cutoff = published_cutoff(topic, retention_days=90, default_interval_minutes=360, now=self._NOW)
+        assert cutoff == self._NOW - timedelta(days=7)
+
+    def test_cutoff_follows_retention_once_dedup_rows_are_pruned(self) -> None:
+        topic = Topic(name="T", description="d", created_at=self._NOW - timedelta(days=400))
+        cutoff = published_cutoff(topic, retention_days=90, default_interval_minutes=360, now=self._NOW)
+        assert cutoff == self._NOW - timedelta(days=90)
+
+    def test_cutoff_never_falls_inside_the_check_interval(self) -> None:
+        """A monthly topic with one day of retention must still see the whole month."""
+        month = 30 * 24 * 60
+        topic = Topic(
+            name="T", description="d", created_at=self._NOW - timedelta(days=400), check_interval_minutes=month
+        )
+        cutoff = published_cutoff(topic, retention_days=1, default_interval_minutes=360, now=self._NOW)
+        assert cutoff == self._NOW - timedelta(days=32)
+
+    async def test_checks_pass_the_cutoff_and_initialization_does_not(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        from app.checker import check_topic, initialize_new_topic
+        from app.scraping import FetchResult
+
+        settings = Settings(llm=LLMSettings(model="openai/gpt-4o-mini", api_key="k"), article_retention_days=30)
+        ready = create_topic(
+            db_conn,
+            Topic(
+                name="Ready",
+                description="d",
+                status=TopicStatus.READY,
+                created_at=datetime.now(UTC) - timedelta(days=400),
+            ),
+        )
+        new = create_topic(db_conn, Topic(name="New", description="d", status=TopicStatus.NEW))
+        db_conn.commit()
+
+        fetch = AsyncMock(return_value=FetchResult(articles=[], total_feed_entries=0, feeds_total=1))
+        with patch("app.checker.fetch_new_articles_for_topic", fetch):
+            await check_topic(ready, settings, db_path=db_path)
+            await initialize_new_topic(new, settings, db_path=db_path)
+
+        check_call, init_call = fetch.call_args_list
+        expected = datetime.now(UTC) - timedelta(days=30)
+        assert abs(check_call.kwargs["published_after"] - expected) < timedelta(minutes=1)
+        assert init_call.kwargs.get("published_after") is None

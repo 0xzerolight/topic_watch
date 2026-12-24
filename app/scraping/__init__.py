@@ -8,6 +8,7 @@ import asyncio
 import logging
 import sqlite3
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,7 @@ from app.scraping.source import FeedHealthOutcome as FeedHealthOutcome
 from app.scraping.source import FetchStatus as FetchStatus
 from app.scraping.source import (
     article_identity,
+    as_utc,
     assign_ranking_dates,
     body_digest,
     bounded,
@@ -52,6 +54,43 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CONTENT_FETCH_CONCURRENCY = 3
+
+_CUTOFF_MARGIN = timedelta(hours=48)
+"""Slack around the publication cutoff, for stories a feed carries late."""
+
+
+def published_cutoff(
+    topic: Topic,
+    *,
+    retention_days: int,
+    default_interval_minutes: int,
+    now: datetime | None = None,
+) -> datetime:
+    """The publication date before which a feed entry cannot be news to a check.
+
+    Two bounds, whichever is later:
+
+    - Shortly before the topic was created. Initialization stores only the newest
+      few entries of a feed, so without this the first checks reported the rest of
+      its back catalogue as new.
+    - The article retention window. Pruning an article deletes its dedup key, so a
+      feed still listing it would have it analyzed and reported again. Never
+      shorter than the topic's own check interval, or a rarely checked topic would
+      skip news published between two checks.
+    """
+    interval = timedelta(minutes=topic.check_interval_minutes or default_interval_minutes)
+    window = max(timedelta(days=retention_days), interval + _CUTOFF_MARGIN)
+    return max(topic.created_at - _CUTOFF_MARGIN, (now or datetime.now(UTC)) - window)
+
+
+def _published_since(entries: list[FeedEntry], cutoff: datetime) -> list[FeedEntry]:
+    """Drop entries last published or revised before ``cutoff``; undated ones pass."""
+
+    def is_current(entry: FeedEntry) -> bool:
+        stamps = [stamp for stamp in (as_utc(entry.published), as_utc(entry.updated)) if stamp is not None]
+        return not stamps or max(stamps) >= cutoff
+
+    return [entry for entry in entries if is_current(entry)]
 
 
 @dataclass
@@ -615,6 +654,7 @@ async def fetch_new_articles_for_topic(
     feed_backoff_cap_hours: int = 24,
     exa_settings: "ExaSettings | None" = None,
     deadline: Deadline | None = None,
+    published_after: datetime | None = None,
 ) -> FetchResult:
     """Fetch feeds, dedup against DB, extract content, and store new articles.
 
@@ -638,6 +678,9 @@ async def fetch_new_articles_for_topic(
             draw their own, so their sum was unbounded and a merely-slow source
             could hold the topic slot past the next scheduler tick. Callers that
             own a larger unit of work pass theirs; otherwise one starts here.
+        published_after: Skip entries last published or revised before this moment
+            (see ``published_cutoff``). Checks pass it; initialization does not,
+            because the back catalogue is what a baseline is built from.
 
     Returns:
         FetchResult with stored articles and total feed entry count.
@@ -682,16 +725,17 @@ async def fetch_new_articles_for_topic(
         feeds_failed=feeds_failed,
         feeds_skipped=response.feeds_skipped,
     )
+    candidates = entries if published_after is None else _published_since(entries, published_after)
 
     # --- C1: one short connection applies the health batch and runs the dedup
     # SELECTs, then closes before the redirect/extraction awaits below.
     with get_db(db_path) as conn:
         apply_feed_health(conn, health_outcomes)
         conn.commit()
-        if not entries:
+        if not candidates:
             return empty_result
         already_held = _StoredArticles.load(conn, topic.id)
-        new_entries, reuse_entries = _split_dedup_candidates(entries, already_held, conn)
+        new_entries, reuse_entries = _split_dedup_candidates(candidates, already_held, conn)
 
     if not new_entries and not reuse_entries:
         return empty_result
