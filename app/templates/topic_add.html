@@ -89,6 +89,25 @@
     </section>
 
     <section class="card">
+        <span class="card-kicker">Search &amp; Filters (optional)</span>
+
+        <div class="field-group">
+            <label for="search_query">Search query</label>
+            <input type="text" id="search_query" name="search_query"
+                   maxlength="{{ search_query_max }}"
+                   value="{{ search_query or '' }}"
+                   placeholder="e.g., &quot;elden ring&quot; dlc">
+            <small class="help">Replaces the search built from the topic name and description. Used by automatic news search and Exa; ignored for manual feeds.</small>
+        </div>
+        <div class="field-group">
+            <label for="mute_terms">Mute terms</label>
+            <textarea id="mute_terms" name="mute_terms" rows="3"
+                      placeholder="rumor&#10;giveaway">{{ mute_terms or '' }}</textarea>
+            <small class="help">One word or phrase per line. Articles with a match in the title are skipped. Whole words only: "rumor" does not match "rumors".</small>
+        </div>
+    </section>
+
+    <section class="card">
         <span class="card-kicker">Schedule &amp; Tags</span>
 
         <div class="field-group">
@@ -143,6 +162,26 @@
                       maxlength="{{ novelty_instruction_max }}"
                       placeholder="e.g., Only notify on official announcements with confirmed dates; ignore rumors and analyst speculation.">{{ novelty_instruction or '' }}</textarea>
             <small class="help">Optional. Tell the AI what counts as new for this topic. Max {{ novelty_instruction_max }} characters.</small>
+        </div>
+    </section>
+
+    <section class="card">
+        <span class="card-kicker">Delivery</span>
+
+        <div class="field-group">
+            <label for="notify_frequency">Frequency</label>
+            <select id="notify_frequency" name="notify_frequency">
+                {% for value, label in [("instant", "Instant"), ("daily", "Daily digest"), ("weekly", "Weekly digest")] %}
+                <option value="{{ value }}"{{ ' selected' if value == (notify_frequency or 'instant') }}>{{ label }}</option>
+                {% endfor %}
+            </select>
+            <small class="help">Digests are sent at 08:00 in the server's time zone (UTC in Docker unless <code>TZ</code> is set), weekly ones on Monday, one message per topic. Webhooks stay instant.</small>
+        </div>
+        <div class="field-group">
+            <label for="notify_rules">Routing rules (one per line)</label>
+            <textarea id="notify_rules" name="notify_rules" rows="3"
+                      placeholder="phone=4&#10;mail=2">{{ notify_rules or '' }}</textarea>
+            <small class="help">Optional. <code>tag=3</code> means targets tagged <code>tag</code> in Settings only get findings of importance 3 or higher. Untagged targets always receive.</small>
         </div>
     </section>
 
