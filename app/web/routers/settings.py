@@ -69,6 +69,7 @@ _SCALAR_FORM_FIELDS: tuple[str, ...] = (
     "scheduler_jitter_seconds",
     "llm_max_retries",
     "llm_temperature",
+    "public_url",
 )
 
 

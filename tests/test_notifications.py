@@ -324,6 +324,25 @@ class TestFormatNotification:
 # --- send_notification ---
 
 
+class TestTopicLink:
+    """``topic_url`` closes the message, inside the same length limit."""
+
+    LINK = "https://watch.example.com/topics/7"
+
+    def test_the_link_is_the_last_line(self) -> None:
+        plain = format_notification("T", NoveltyResult(has_new_info=True, summary="News", confidence=0.9))[1]
+        linked = format_notification("T", NoveltyResult(has_new_info=True, summary="News", confidence=0.9), self.LINK)[
+            1
+        ]
+        assert linked == f"{plain}\n\n{self.LINK}"
+
+    def test_the_link_survives_an_oversized_finding(self) -> None:
+        novelty = NoveltyResult(has_new_info=True, summary="x" * 5000, key_facts=["f" * 300] * 9, confidence=0.9)
+        body = format_notification("T", novelty, self.LINK)[1]
+        assert len(body) <= NOTIFICATION_BODY_CHAR_LIMIT
+        assert body.endswith(f"\n{self.LINK}")
+
+
 class TestSendNotification:
     """Tests for the Apprise send wrapper (async)."""
 

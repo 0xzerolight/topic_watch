@@ -81,7 +81,7 @@ from app.models import (
     next_attempt_at,
     to_db_utc,
 )
-from app.notifications import format_notification, redact_url, route_targets, send_single_notification
+from app.notifications import format_notification, redact_url, route_targets, send_single_notification, topic_link
 from app.scraping import FetchResult, all_sources_failed, fetch_new_articles_for_topic, published_cutoff
 from app.web.state import _checking_state, live_claim, live_claim_tokens
 from app.webhooks import build_webhook_intents, deliver_webhook_intents, retry_pending_webhooks
@@ -686,7 +686,7 @@ async def _check_topic_inner(
                     result.stage_error, f"knowledge_update_failed: {_summarize_exc(exc)}"
                 )
             if should_notify:
-                notification = format_notification(topic.name, novelty)
+                notification = format_notification(topic.name, novelty, settings.topic_url(topic_id))
                 if knowledge_stale:
                     disposition = NotifyDisposition.PENDING_KNOWLEDGE_STALE
 
@@ -986,7 +986,7 @@ def _heartbeat_intents(
 
     intents = build_notification_intents(
         decision.title,
-        decision.body,
+        decision.body + topic_link(settings.topic_url(topic_id)),
         settings,
         topic_id,
         kind=kind,

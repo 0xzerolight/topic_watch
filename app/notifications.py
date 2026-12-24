@@ -185,7 +185,14 @@ def _fit(text: str, limit: int) -> str:
     return text[: limit - len(_TRUNCATION_SUFFIX)] + _TRUNCATION_SUFFIX
 
 
-def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple[str, str]:
+def topic_link(topic_url: str | None) -> str:
+    """The closing lines that link a message body to its topic, or nothing."""
+    return f"\n\n{topic_url}" if topic_url else ""
+
+
+def format_notification(
+    topic_name: str, novelty_result: NoveltyResult, topic_url: str | None = None
+) -> tuple[str, str]:
     """Format a NoveltyResult into a bounded notification title and body.
 
     The LLM contract puts no length bound on the summary, the fact list or the
@@ -209,6 +216,7 @@ def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple
     Args:
         topic_name: The name of the topic.
         novelty_result: A NoveltyResult with has_new_info=True.
+        topic_url: Link that ends the body (``Settings.topic_url``), if any.
 
     Returns:
         Tuple of (title, body) strings, each within its channel-limit constant.
@@ -232,6 +240,8 @@ def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple
     parts: list[str] = []
     used = 0
     omitted = False
+    link = topic_link(topic_url)
+    budget = max(budget - len(link), 0)
 
     if novelty_result.summary:
         summary = _fit(novelty_result.summary, budget)
@@ -263,7 +273,7 @@ def format_notification(topic_name: str, novelty_result: NoveltyResult) -> tuple
         parts.extend(["", _OMISSION_LINE])
     parts.extend(footer)
 
-    return title, "\n".join(parts)
+    return title, "\n".join(parts) + link
 
 
 def _deliver_one(title: str, body: str, url: str) -> NotificationDelivery:

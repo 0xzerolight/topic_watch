@@ -1609,6 +1609,18 @@ class TestNotifyRouting:
         assert [row["url"] for row in _intent_rows(db_conn, topic.id)] == expected
         assert result.notification_sent is True
 
+    async def test_every_message_ends_with_the_topic_link(self, db_conn: sqlite3.Connection) -> None:
+        topic = _make_topic(db_conn)
+        settings = _make_settings(public_url="https://watch.example.com", silence_heartbeat_checks=3)
+        novelty = NoveltyResult(has_new_info=True, summary="x", confidence=0.9, relevance=0.9)
+        await TestImportanceThreshold()._run(db_conn, topic, novelty, settings)
+        for _ in range(3):
+            await TestSilenceHeartbeatPipeline()._failing_check(db_conn, topic, _heartbeat_sender(), settings=settings)
+
+        rows = db_conn.execute("SELECT kind, body FROM pending_notifications ORDER BY id").fetchall()
+        assert [row["kind"] for row in rows] == ["novelty", "heartbeat_alert"]
+        assert all(row["body"].endswith(f"\n\nhttps://watch.example.com/topics/{topic.id}") for row in rows)
+
     async def test_an_outage_and_its_recovery_ignore_the_rules(self, db_conn: sqlite3.Connection) -> None:
         topic = _make_topic(db_conn, notify_rules={"phone": 5})
         settings = _make_settings(silence_heartbeat_checks=3, notifications=NotificationSettings(urls=list(self.URLS)))

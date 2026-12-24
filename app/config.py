@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Self
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -438,6 +439,34 @@ class Settings(BaseSettings):
         default=False,
         description="Set Secure flag on cookies (enable when TLS is terminated at reverse proxy)",
     )
+
+    public_url: str = Field(
+        default="",
+        description="Address this app is opened at, e.g. 'https://watch.example.com'; notifications link to it",
+    )
+
+    @field_validator("public_url", mode="before")
+    @classmethod
+    def _validate_public_url(cls, value: Any) -> str:
+        """Accept only an address ``topic_url`` can append a path to. An empty ``public_url:`` means unset."""
+        url = str(value or "").strip().rstrip("/")
+        if not url:
+            return ""
+        parsed = urlparse(url)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or any(char in "?#" or char.isspace() for char in url)
+        ):
+            raise ValueError(
+                "must be a full http:// or https:// address, such as https://watch.example.com, without a login, ? or #"
+            )
+        return url
+
+    def topic_url(self, topic_id: int) -> str | None:
+        """Where a message can link to for this topic, or None while ``public_url`` is unset."""
+        return f"{self.public_url}/topics/{topic_id}" if self.public_url else None
 
     def is_configured(self) -> bool:
         """Return True if minimal required configuration is present.

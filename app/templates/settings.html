@@ -149,6 +149,14 @@
                       placeholder="https://example.com/webhook">{{ form.webhook_urls if form else (masked_webhook_urls | join('\n')) }}</textarea>
             <small class="help">Masked the same way — keep, delete or overwrite each line.</small>
         </div>
+
+        <div class="field-group">
+            <label for="public_url">Public URL <small>(optional)</small>{{ envnote('public_url') }}</label>
+            <input type="url" id="public_url" name="public_url"{{ lock('public_url') }}
+                   placeholder="https://watch.example.com"
+                   value="{{ form.public_url if form else settings.public_url }}">
+            <small class="help">The address you open Topic Watch at. When set, every notification and webhook links to its topic page.</small>
+        </div>
     </section>
 
     <section class="card">

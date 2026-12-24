@@ -57,6 +57,10 @@ notifications:
     # - "https://your-server.com/webhook/topic-watch"
     # - "https://hooks.example.com/trigger"
 
+# The address you open Topic Watch at. When set, notifications and webhooks link
+# to the topic's page there.
+# public_url: "https://watch.example.com"
+
 # Default check interval (how often to check each topic for updates)
 # Supported units: m (minutes), h (hours), d (days), w (weeks), M (months)
 # Combine units: "1w 3d", "2h 30m" — min 10m, max 6M

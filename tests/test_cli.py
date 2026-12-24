@@ -120,6 +120,13 @@ class TestCmdDoctor:
         assert "(from env)" in out
         assert "SECRETVALUE" not in out
 
+    def test_public_url_is_reported_without_its_host(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """The report goes into public issues, and the app has no login of its own."""
+        s = _make_settings(public_url="https://watch.home.example", db_path="/nonexistent/x.db")
+        out = self._run(s, capsys)
+        assert "public_url: set" in out
+        assert "watch.home.example" not in out
+
     def test_a_tagged_target_is_counted_by_its_scheme(self, capsys: pytest.CaptureFixture[str]) -> None:
         urls = ["phone=pover://USERKEY@APPTOKEN", "pover://OTHER@TOKEN"]
         s = _make_settings(notifications=NotificationSettings(urls=urls), db_path="/nonexistent/x.db")

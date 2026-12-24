@@ -755,6 +755,24 @@ class TestApiKeyRetention:
         assert app.state.settings.llm.api_key == "sk-new-explicit"
 
 
+class TestPublicUrlField:
+    async def test_saved_and_shown(self, client: httpx.AsyncClient) -> None:
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            await client.post("/settings", data=valid_form_data(public_url="https://watch.example.com/"))
+        assert app.state.settings.public_url == "https://watch.example.com"
+        assert 'value="https://watch.example.com"' in (await client.get("/settings")).text
+
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            await client.post("/settings", data=valid_form_data(public_url=""))
+        assert app.state.settings.public_url == ""
+
+    async def test_a_relative_url_is_refused(self, client: httpx.AsyncClient) -> None:
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            response = await client.post("/settings", data=valid_form_data(public_url="watch.example.com"))
+        assert response.status_code == 422
+        assert "full http:// or https:// address" in response.text
+
+
 class TestDeliveryUrlMasking:
     """AUG-127: saved Apprise/webhook URLs are never rendered in clear text."""
 
