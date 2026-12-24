@@ -185,7 +185,19 @@ New-Item -ItemType Directory -Path (Join-Path $InstallDir "data") -Force | Out-N
 $ComposeUrl = "https://raw.githubusercontent.com/$Repo/$Branch/docker-compose.prod.yml"
 $ComposeDest = Join-Path $InstallDir "docker-compose.yml"
 Write-Info "Downloading docker-compose.yml..."
-Invoke-WebRequest -Uri $ComposeUrl -OutFile $ComposeDest -UseBasicParsing
+$ComposeDownload = "$ComposeDest.download"
+Invoke-WebRequest -Uri $ComposeUrl -OutFile $ComposeDownload -UseBasicParsing
+# Releases before 1.5.0 name the "latest" image directly in this file, so the
+# release asked for would be pulled and then ignored. Checked before the file
+# replaces the one a previous run installed.
+if ($ImageTag -ne "latest" -and -not (Select-String -Path $ComposeDownload -Pattern '^\s*image:.*TOPIC_WATCH_IMAGE' -Quiet)) {
+    Remove-Item $ComposeDownload -Force
+    Write-Err "Cannot install ${Branch}: its docker-compose.yml always runs the latest image."
+    Write-Host ""
+    Write-Host "  Set TOPIC_WATCH_REF to v1.5.0 or later, or leave it unset for the latest version."
+    throw "Cannot install $Branch."
+}
+Move-Item $ComposeDownload $ComposeDest -Force
 
 # Also fetch the Ollama/local-LLM override example so the README's documented
 # override-file step works from a script install too, not only a source

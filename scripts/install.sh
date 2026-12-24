@@ -233,7 +233,19 @@ mkdir -p "$INSTALL_DIR/data"
 # --- Download production compose file ---
 COMPOSE_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/docker-compose.prod.yml"
 info "Downloading docker-compose.yml..."
-curl -fsSL "$COMPOSE_URL" -o "$INSTALL_DIR/docker-compose.yml"
+COMPOSE_DOWNLOAD="$INSTALL_DIR/docker-compose.yml.download"
+curl -fsSL "$COMPOSE_URL" -o "$COMPOSE_DOWNLOAD"
+# Releases before 1.5.0 name the "latest" image directly in this file, so the
+# release asked for would be pulled and then ignored. Checked before the file
+# replaces the one a previous run installed.
+if [ "$IMAGE_TAG" != "latest" ] && ! grep -qE '^[[:space:]]*image:.*TOPIC_WATCH_IMAGE' "$COMPOSE_DOWNLOAD"; then
+    rm -f "$COMPOSE_DOWNLOAD"
+    error "Cannot install ${BRANCH}: its docker-compose.yml always runs the latest image."
+    echo ""
+    echo "  Set TOPIC_WATCH_REF to v1.5.0 or later, or leave it unset for the latest version."
+    exit 1
+fi
+mv -f "$COMPOSE_DOWNLOAD" "$INSTALL_DIR/docker-compose.yml"
 
 # Also fetch the Ollama/local-LLM override example so the README's documented
 # `cp docker-compose.override.example.yml docker-compose.override.yml` step

@@ -532,6 +532,26 @@ def test_env_file_without_a_final_newline(host: Sandbox, script: str) -> None:
     assert env["TOPIC_WATCH_IMAGE"] == _NEW
 
 
+def test_install_refuses_a_release_that_cannot_be_pinned(host: Sandbox) -> None:
+    """O4: a compose file that hardcodes `latest` would ignore the requested release."""
+    host.seed_install()
+    compose = (host.install / "docker-compose.yml").read_text()
+    result = host.sh("install.sh", TOPIC_WATCH_REF="v1.4.0", FAKE_REPO=host.release_with_a_hardcoded_image())
+    assert result.returncode == 1
+    assert "v1.4.0" in _output(result)
+    assert "running!" not in _output(result)
+    # The install that was there is untouched.
+    assert host.running == _OLD
+    assert (host.install / "docker-compose.yml").read_text() == compose
+    assert not list(host.install.glob("docker-compose.yml.*"))
+
+
+def test_install_of_a_commit_with_a_hardcoded_image_still_works(host: Sandbox) -> None:
+    result = host.sh("install.sh", TOPIC_WATCH_REF="044c3a8", FAKE_REPO=host.release_with_a_hardcoded_image())
+    assert result.returncode == 0, _output(result)
+    assert host.running == _NEW
+
+
 # --- update.sh ---
 
 
@@ -739,6 +759,18 @@ def test_ps1_install_waits_on_the_bind_address(host: Sandbox) -> None:
     result = host.pwsh("install.ps1")
     assert result.returncode == 0, _output(result)
     assert host.dotenv()["TOPIC_WATCH_BIND_ADDR"] == "192.168.1.20"
+
+
+@needs_pwsh
+def test_ps1_install_refuses_a_release_that_cannot_be_pinned(host: Sandbox) -> None:
+    host.seed_install()
+    compose = (host.install / "docker-compose.yml").read_text()
+    result = host.pwsh("install.ps1", TOPIC_WATCH_REF="v1.4.0", FAKE_REPO=host.release_with_a_hardcoded_image())
+    assert result.returncode == 1
+    assert "v1.4.0" in _output(result)
+    assert host.running == _OLD
+    assert (host.install / "docker-compose.yml").read_text() == compose
+    assert not list(host.install.glob("docker-compose.yml.*"))
 
 
 # --- update.ps1 ---
