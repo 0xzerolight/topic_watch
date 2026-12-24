@@ -6,6 +6,7 @@ state, sends notifications for genuine updates, and records the outcome.
 """
 
 import asyncio
+import contextvars
 import logging
 import re
 import secrets
@@ -251,6 +252,21 @@ class CheckOutcome:
     """The webhook half of the same thing."""
 
 
+@dataclass
+class _CheckProgress:
+    """How far a check got, for ``run_bounded_check`` to read after cutting it off.
+
+    ``analyzing`` is the check's result as it stood when its LLM work began, and
+    ``None`` until then. ``article_ids`` is the batch that work was about.
+    """
+
+    analyzing: CheckResult | None = None
+    article_ids: list[int] = field(default_factory=list)
+
+
+_check_progress: contextvars.ContextVar[_CheckProgress | None] = contextvars.ContextVar("check_progress", default=None)
+
+
 def _snapshot_topic(conn: sqlite3.Connection, topic_id: int) -> TopicSnapshot | None:
     """Read the live topic row and its knowledge state. ``None`` if the topic is gone.
 
@@ -330,6 +346,18 @@ def _alert_subjects(analyzed: list[Article], novelty: NoveltyResult) -> list[Art
     return cited or analyzed
 
 
+def _count_failed_analysis(conn: sqlite3.Connection, topic_id: int, article_ids: list[int]) -> None:
+    """Count an attempt against articles a check did not finish with. NO commit."""
+    abandoned = record_article_analysis_failure(conn, article_ids)
+    if abandoned:
+        logger.warning(
+            "Topic id=%d: abandoning %d article(s) after %d failed analysis attempt(s)",
+            topic_id,
+            abandoned,
+            MAX_ANALYSIS_ATTEMPTS,
+        )
+
+
 def _commit_check_transition(
     conn: sqlite3.Connection,
     snapshot: TopicSnapshot,
@@ -375,14 +403,7 @@ def _commit_check_transition(
             )
 
     mark_articles_processed(conn, outcome.article_ids)
-    abandoned = record_article_analysis_failure(conn, outcome.failed_article_ids)
-    if abandoned:
-        logger.warning(
-            "Topic id=%d: abandoning %d article(s) after %d failed analysis attempt(s)",
-            topic_id,
-            abandoned,
-            MAX_ANALYSIS_ATTEMPTS,
-        )
+    _count_failed_analysis(conn, topic_id, outcome.failed_article_ids)
     outcome.result.notify_disposition = outcome.notify_disposition
     created = create_check_result(conn, outcome.result)
 
@@ -598,6 +619,10 @@ async def _check_topic_inner(
     if not articles:
         logger.info("Topic '%s': no new articles found", topic.name)
         return await _finish_check(db_path, topic, result, settings)
+
+    if (progress := _check_progress.get()) is not None:
+        progress.analyzing = result.model_copy()
+        progress.article_ids = [article.id for article in articles if article.id is not None]
 
     # --- P2: analyze against the knowledge snapshotted at P0, with no connection
     # open (returns a safe default on LLM error — analyze_articles never raises).
@@ -853,8 +878,13 @@ async def _check_topic_inner(
     return result
 
 
-def _record_result(db_path: Path | None, result: CheckResult, *, generation: str | None) -> CheckResult:
+def _record_result(
+    db_path: Path | None, result: CheckResult, *, generation: str | None, failed_article_ids: list[int] | None = None
+) -> CheckResult:
     """Persist a CheckResult on a short connection (the no-send early-return paths).
+
+    ``failed_article_ids`` is the batch of a check that was cut off in its LLM work;
+    the attempt it cost is counted in the same commit.
 
     Fenced by the topic's generation for the same reason the full transition is: a
     rowid freed by a delete is handed to the next topic created, so a check that
@@ -865,6 +895,8 @@ def _record_result(db_path: Path | None, result: CheckResult, *, generation: str
         topic_id = result.topic_id
         if generation is not None and topic_id is not None and not topic_generation_matches(conn, topic_id, generation):
             raise CheckTransitionAborted(f"topic_id={topic_id} was deleted or replaced during this check")
+        if failed_article_ids:
+            _count_failed_analysis(conn, topic_id, failed_article_ids)
         created = create_check_result(conn, result)
         conn.commit()
     return created
@@ -1381,6 +1413,11 @@ async def run_bounded_check(
     failure is recorded here as ``pipeline_failed`` and :class:`CheckRunFailed` is
     raised with that row.
 
+    A check that ran out of time in its LLM work is recorded as ``analysis_failed``
+    instead, costs its batch an attempt, and is reported to the Silence Heartbeat.
+    Filed as an internal failure it did neither, so a model too slow for the batch
+    was handed the same batch for ever and nobody was told.
+
     The one exception is a check that ran out of time after its C3 commit, while
     sending. Its finding and delivery intents are durable and the retry drain
     finishes the sends, so the committed row is returned and no failure is filed
@@ -1389,6 +1426,8 @@ async def run_bounded_check(
     if topic.id is None:
         raise ValueError("Topic must have an ID")
     newest_before: int | None = None
+    progress = _CheckProgress()
+    progress_token = _check_progress.set(progress)
     try:
         with get_db(db_path) as conn:
             newest_before = max_check_result_id(conn, topic.id)
@@ -1405,19 +1444,37 @@ async def run_bounded_check(
             logger.error("Check failed for topic '%s'", topic.name, exc_info=True)
             reason = _summarize_exc(exc)
         failure = CheckResult(topic_id=topic.id, stage_error=f"pipeline_failed: {reason}")
+        cut_off = progress.analyzing if timed_out else None
+        if cut_off is not None:
+            # No tokens on the row: what the check spent before the cut is already
+            # counted (``_record_lost_usage``), and recording a check counts its own.
+            failure = cut_off
+            failure.stage_error = join_stage_error(failure.stage_error, f"analysis_failed: {reason}")
+            failure.notify_disposition = NotifyDisposition.ANALYSIS_FAILED
         try:
             with get_db(db_path) as conn:
                 newest = max_check_result_id(conn, topic.id)
                 committed = get_check_result(conn, newest) if newest is not None and newest != newest_before else None
             if committed is not None:
                 return committed
-            failure = _record_result(db_path, failure, generation=topic.generation)
+            failure = _record_result(
+                db_path,
+                failure,
+                generation=topic.generation,
+                failed_article_ids=progress.article_ids if cut_off is not None else None,
+            )
+            if cut_off is not None:
+                # Outside the time limit, but an outage message is latched: a second
+                # checker that takes over an evicted slot cannot send it twice.
+                await _run_heartbeat(db_path, topic, failure.id, settings)
         except CheckTransitionAborted as aborted:
             logger.warning("Not recording the failed check: %s", aborted)
         except Exception:
             # Usually the same locked or full database that failed the check.
             logger.warning("Could not record the failed check for topic '%s'", topic.name, exc_info=True)
         raise CheckRunFailed(failure, timed_out=timed_out) from exc
+    finally:
+        _check_progress.reset(progress_token)
 
 
 async def admit_checks(conn: sqlite3.Connection, topics: list[Topic], *, request_id: str) -> list[CheckIntent]:

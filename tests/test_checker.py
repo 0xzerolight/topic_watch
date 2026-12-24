@@ -45,6 +45,7 @@ from app.crud import (
     list_due_notification_intents,
     list_knowledge_revision_headers,
     list_pending_notifications,
+    llm_tokens_this_month,
     release_stale_check_intent_claims,
     release_stale_notification_claims,
     update_topic,
@@ -57,10 +58,12 @@ from app.models import (
     FeedMode,
     KnowledgeState,
     NotificationDelivery,
+    NotificationKind,
     NotifyDisposition,
     PendingNotification,
     Topic,
     TopicStatus,
+    is_source_failure,
     to_db_utc,
 )
 from app.scraping import FetchResult
@@ -3974,6 +3977,98 @@ class TestRunBoundedCheck:
 
         assert [result.id] == committed
         assert [row.id for row in list_check_results(db_conn, topic.id)] == committed
+
+    @pytest.mark.parametrize("phase", ["analysis", "merge"])
+    async def test_a_timeout_in_the_llm_is_a_failed_analysis(
+        self, db_conn: sqlite3.Connection, db_path: Path, phase: str
+    ) -> None:
+        """The batch is given up on after the usual attempts, and the outage is announced once."""
+        topic = _make_topic(db_conn, name="Slow Model")
+        article = create_article(db_conn, _make_article(topic_id=topic.id))
+        db_conn.commit()
+        settings = _make_settings(silence_heartbeat_checks=2)
+
+        async def hang(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            await asyncio.sleep(9999)
+
+        finding = NoveltyResult(has_new_info=True, summary="News", confidence=0.9, relevance=0.9, prompt_tokens=7)
+        analyze = {"side_effect": hang} if phase == "analysis" else {"return_value": finding}
+        fetched = FetchResult(articles=[], total_feed_entries=4, feeds_total=1)
+        with (
+            patch("app.checker.fetch_new_articles_for_topic", new_callable=AsyncMock, return_value=fetched),
+            patch("app.checker.analyze_articles", new_callable=AsyncMock, **analyze),
+            patch("app.checker.prepare_knowledge_update", side_effect=hang),
+            patch("app.checker.deliver_notification_intents", _per_url_mock(ok=True)) as deliver,
+            patch("app.checker.CHECK_TIMEOUT_SECONDS", 0.05),
+        ):
+            for attempt in range(1, MAX_ANALYSIS_ATTEMPTS + 1):
+                with pytest.raises(CheckRunFailed) as caught:
+                    await run_bounded_check(topic, settings, db_path=db_path)
+                assert caught.value.timed_out is True
+                row = db_conn.execute("SELECT analysis_attempts, processed FROM articles").fetchone()
+                assert tuple(row) == (attempt, int(attempt == MAX_ANALYSIS_ATTEMPTS))
+            # Nothing left to analyze: an ordinary quiet check.
+            assert (await run_bounded_check(topic, settings, db_path=db_path)).stage_error is None
+
+        assert article.id is not None
+        quiet, *failures = list_check_results(db_conn, topic.id)
+        assert quiet.notify_disposition is None
+        assert len(failures) == MAX_ANALYSIS_ATTEMPTS
+        for failure in failures:
+            assert (failure.stage_error or "").startswith("analysis_failed: check timed out")
+            assert failure.notify_disposition == NotifyDisposition.ANALYSIS_FAILED
+            assert failure.articles_found == 4
+        alerts = [intent for call in deliver.await_args_list for intent in call.args[0]]
+        assert [alert.kind for alert in alerts] == [NotificationKind.HEARTBEAT_ALERT]
+        assert "LLM analysis failing" in alerts[0].title
+        spent = 0 if phase == "analysis" else 7 * MAX_ANALYSIS_ATTEMPTS
+        assert llm_tokens_this_month(db_conn) == spent
+
+    async def test_a_timeout_in_the_llm_keeps_the_source_failure(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        """Stored articles were being re-analyzed while the sources were down."""
+        topic = _make_topic(db_conn, name="Both Down")
+        create_article(db_conn, _make_article(topic_id=topic.id))
+        db_conn.commit()
+
+        async def hang(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            await asyncio.sleep(9999)
+
+        with (
+            patch(
+                "app.checker.fetch_new_articles_for_topic",
+                new_callable=AsyncMock,
+                return_value=FetchResult(articles=[], total_feed_entries=0, feeds_total=1, feeds_failed=1),
+            ),
+            patch("app.checker.analyze_articles", side_effect=hang),
+            patch("app.checker.CHECK_TIMEOUT_SECONDS", 0.05),
+            pytest.raises(CheckRunFailed) as caught,
+        ):
+            await run_bounded_check(topic, _make_settings(), db_path=db_path)
+
+        stage_error = caught.value.result.stage_error or ""
+        assert is_source_failure(stage_error)
+        assert "analysis_failed: check timed out" in stage_error
+
+    async def test_a_timeout_in_the_fetch_costs_no_attempt(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        topic = _make_topic(db_conn, name="Slow Feed")
+        create_article(db_conn, _make_article(topic_id=topic.id))
+        db_conn.commit()
+
+        async def hang(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            await asyncio.sleep(9999)
+
+        with (
+            patch("app.checker.fetch_new_articles_for_topic", side_effect=hang),
+            patch("app.checker.CHECK_TIMEOUT_SECONDS", 0.05),
+            pytest.raises(CheckRunFailed) as caught,
+        ):
+            await run_bounded_check(topic, _make_settings(), db_path=db_path)
+
+        assert (caught.value.result.stage_error or "").startswith("pipeline_failed: check timed out")
+        assert caught.value.result.notify_disposition is None
+        assert db_conn.execute("SELECT analysis_attempts FROM articles").fetchone()[0] == 0
 
     async def test_a_topic_deleted_mid_check_records_nothing(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
         """The rowid may already belong to another topic, so the row is fenced by generation."""
