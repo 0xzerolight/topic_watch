@@ -356,7 +356,7 @@
                    rev-item pattern — fetch on first expand, retry button on a
                    failed load. #}
                 <details>
-                    <summary>Yes</summary>
+                    <summary>Yes{% if check.is_correction %} <span class="badge badge--warn"><span class="badge-dot"></span>Correction</span>{% endif %}</summary>
                     <div class="check-detail-body"
                          hx-get="/topics/{{ topic.id }}/checks/{{ check.id }}/detail"
                          hx-trigger="toggle once from:closest details"

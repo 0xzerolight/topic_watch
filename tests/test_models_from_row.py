@@ -354,9 +354,22 @@ class TestCheckResultFromRow:
         assert CheckResult.from_row(row).importance == 4
 
     def test_derived_scalars_are_never_persisted(self) -> None:
-        insertable = CheckResult(topic_id=1, confidence=0.5, importance=3).to_insert_dict()
+        insertable = CheckResult(topic_id=1, confidence=0.5, importance=3, is_correction=True).to_insert_dict()
         assert "confidence" not in insertable
         assert "importance" not in insertable
+        assert "is_correction" not in insertable
+
+    def test_correction_flag_follows_a_non_blank_corrects(self) -> None:
+        import json
+
+        for corrects, expected in (("Opening set for May.", True), ("  ", False), (None, False), (7, False)):
+            row = self._base_row()
+            row["llm_response"] = json.dumps({"has_new_info": True, "corrects": corrects})
+            assert CheckResult.from_row(row).is_correction is expected
+
+        row = self._base_row()
+        row["llm_response"] = json.dumps({"has_new_info": True})
+        assert CheckResult.from_row(row).is_correction is False
 
 
 class TestKnowledgeStateFromRow:

@@ -709,7 +709,7 @@ class CheckResult(SQLiteModel):
     _optional_dt_fields = ("seen_at",)
     # ``confidence``/``importance`` are derived from llm_response, not real
     # columns — never persist them (OVH-052, AUG-037).
-    _insert_exclude = frozenset({"confidence", "importance"})
+    _insert_exclude = frozenset({"confidence", "importance", "is_correction"})
 
     id: int | None = None
     topic_id: int
@@ -748,6 +748,10 @@ class CheckResult(SQLiteModel):
     # decode as ``confidence``. ``None`` when the blob is missing, unparseable, or
     # predates m023. The dashboard listing never reads it.
     importance: int | None = None
+    # Non-persisted: the finding replaces a fact the knowledge state held
+    # (``NoveltyResult.corrects``). From the same blob decode; drives the history
+    # table's "Correction" badge.
+    is_correction: bool = False
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Self:
@@ -761,28 +765,29 @@ class CheckResult(SQLiteModel):
         # dashboard path skips the blob entirely and sets ``confidence`` via SQL
         # json_extract (OVH-052).
         data.pop("importance", None)
-        data["confidence"], data["importance"] = cls._scalars_from_blob(data.get("llm_response"))
+        data.pop("is_correction", None)
+        data["confidence"], data["importance"], data["is_correction"] = cls._scalars_from_blob(data.get("llm_response"))
         return cls(**data)
 
     @staticmethod
-    def _scalars_from_blob(llm_response: object) -> tuple[float | None, int | None]:
-        """Extract the confidence and importance scalars from one blob decode.
+    def _scalars_from_blob(llm_response: object) -> tuple[float | None, int | None, bool]:
+        """Extract confidence, importance and the correction flag from one blob decode.
 
-        Both are rendered per row by the check-history table. Decoding the blob
+        All three are rendered per row by the check-history table. Decoding the blob
         once here and handing the template two scalars replaces the three full
         ``json.loads`` calls a displayed row used to cost — model hydration plus
         one template filter each (AUG-037).
         """
         if not isinstance(llm_response, str) or not llm_response:
-            return None, None
+            return None, None, False
         try:
             data = json.loads(llm_response)
         except json.JSONDecodeError:
-            return None, None
+            return None, None, False
         # json.loads() also accepts arrays, scalars, booleans and null; only a
         # dict has keys to read (AUG-215).
         if not isinstance(data, dict):
-            return None, None
+            return None, None, False
 
         confidence: float | None
         try:
@@ -794,7 +799,8 @@ class CheckResult(SQLiteModel):
             importance = int(data["importance"])
         except (KeyError, TypeError, ValueError):
             importance = None
-        return confidence, importance
+        corrects = data.get("corrects")
+        return confidence, importance, isinstance(corrects, str) and bool(corrects.strip())
 
     @classmethod
     def from_dashboard_row(cls, row: sqlite3.Row, topic_id: int) -> Self:

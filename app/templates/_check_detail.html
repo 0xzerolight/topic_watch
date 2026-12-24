@@ -8,6 +8,9 @@
 {% if novelty.summary %}
 <p>{{ novelty.summary }}</p>
 {% endif %}
+{% if novelty.corrects %}
+<p><small class="quiet">Correction. Previously: {{ novelty.corrects }}</small></p>
+{% endif %}
 {% if novelty.key_facts %}
 <ul>
     {% for fact in novelty.key_facts %}

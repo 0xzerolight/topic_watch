@@ -746,6 +746,26 @@ class TestCheckDetail:
         assert "4/5" in response.text
         assert "secret chain of thought" not in response.text
 
+    async def test_correction_is_labeled_in_history_and_detail(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn, name="Corrected Topic")
+        plain = NoveltyResult(has_new_info=True, summary="Opening confirmed.", confidence=0.9)
+        fixed = NoveltyResult(
+            has_new_info=True, summary="Opening moved to June.", corrects="Opening set for <May>.", confidence=0.9
+        )
+        for novelty in (plain, fixed):
+            check = create_check_result(
+                db_conn, CheckResult(topic_id=topic.id, has_new_info=True, llm_response=novelty.model_dump_json())
+            )
+        db_conn.commit()
+
+        page = await client.get(f"/topics/{topic.id}")
+        assert page.text.count(">Correction</span>") == 1
+
+        detail = await client.get(f"/topics/{topic.id}/checks/{check.id}/detail")
+        assert "Previously: Opening set for &lt;May&gt;." in detail.text
+
     async def test_wrong_topic_returns_404(self, client: httpx.AsyncClient, db_conn: sqlite3.Connection) -> None:
         topic_a = _make_topic(db_conn, name="Owner A")
         topic_b = _make_topic(db_conn, name="Owner B")
