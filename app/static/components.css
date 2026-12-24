@@ -281,6 +281,15 @@ a.chip:hover { background: var(--app-surface-sunken); }
   margin: var(--app-1) 0 0;
 }
 
+/* Why one listed source is failing, under its badge and link */
+.source-error {
+  font-size: var(--app-text-xs);
+}
+.source-error p {
+  margin: 0;
+  color: var(--app-bad);
+}
+
 /* JS-free responsive collapse to cards */
 @media (max-width: 768px) {
   .data-table thead { display: none; }

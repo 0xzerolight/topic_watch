@@ -124,7 +124,7 @@
             <label for="exa_api_key">Exa API Key <small>(leave blank to keep current key)</small></label>
             <!-- Never carries a submitted value (AUG-017), same as the LLM key above. -->
             <input type="password" id="exa_api_key" name="exa_api_key"
-                   placeholder="{{ settings.exa.api_key[:4] }}...{{ settings.exa.api_key[-4:] if settings.exa.api_key|length > 8 else '****' }}">
+                   placeholder="{% if settings.exa.api_key %}{{ settings.exa.api_key[:4] }}...{{ settings.exa.api_key[-4:] if settings.exa.api_key|length > 8 else '****' }}{% else %}No key set{% endif %}">
             {% if form %}
             <small class="help">For security, the Exa key is not echoed back — re-enter it if you were changing it.</small>
             {% endif %}
@@ -132,7 +132,7 @@
         {% endif %}
     </section>
 
-    <section class="card">
+    <section class="card" id="notifications">
         <span class="card-kicker">Notifications</span>
 
         <div class="field-group">
@@ -197,28 +197,28 @@
                 <div class="field-group">
                     <label for="feed_fetch_timeout">Feed Fetch Timeout (seconds){{ envnote('feed_fetch_timeout') }}</label>
                     <input type="number" id="feed_fetch_timeout" name="feed_fetch_timeout"{{ lock('feed_fetch_timeout') }}
-                           min="1" step="0.5"
+                           min="0" step="any"
                            value="{{ form.feed_fetch_timeout if form else settings.feed_fetch_timeout }}">
                 </div>
 
                 <div class="field-group">
                     <label for="article_fetch_timeout">Article Fetch Timeout (seconds){{ envnote('article_fetch_timeout') }}</label>
                     <input type="number" id="article_fetch_timeout" name="article_fetch_timeout"{{ lock('article_fetch_timeout') }}
-                           min="1" step="0.5"
+                           min="0" step="any"
                            value="{{ form.article_fetch_timeout if form else settings.article_fetch_timeout }}">
                 </div>
 
                 <div class="field-group">
                     <label for="llm_analysis_timeout">LLM Analysis Timeout (seconds){{ envnote('llm_analysis_timeout') }}</label>
                     <input type="number" id="llm_analysis_timeout" name="llm_analysis_timeout"{{ lock('llm_analysis_timeout') }}
-                           min="10"
+                           min="1"
                            value="{{ form.llm_analysis_timeout if form else settings.llm_analysis_timeout }}">
                 </div>
 
                 <div class="field-group">
                     <label for="llm_knowledge_timeout">LLM Knowledge Timeout (seconds){{ envnote('llm_knowledge_timeout') }}</label>
                     <input type="number" id="llm_knowledge_timeout" name="llm_knowledge_timeout"{{ lock('llm_knowledge_timeout') }}
-                           min="10"
+                           min="1"
                            value="{{ form.llm_knowledge_timeout if form else settings.llm_knowledge_timeout }}">
                 </div>
 
@@ -232,7 +232,7 @@
                 <div class="field-group">
                     <label for="min_confidence_threshold">Min Confidence Threshold{{ envnote('min_confidence_threshold') }}</label>
                     <input type="number" id="min_confidence_threshold" name="min_confidence_threshold"{{ lock('min_confidence_threshold') }}
-                           min="0" max="1" step="0.05"
+                           min="0" max="1" step="any"
                            value="{{ form.min_confidence_threshold if form else settings.min_confidence_threshold }}">
                     <small class="help">Below this confidence, new info is logged but not notified (0.0-1.0)</small>
                 </div>
@@ -240,7 +240,7 @@
                 <div class="field-group">
                     <label for="min_relevance_threshold">Min Relevance Threshold{{ envnote('min_relevance_threshold') }}</label>
                     <input type="number" id="min_relevance_threshold" name="min_relevance_threshold"{{ lock('min_relevance_threshold') }}
-                           min="0" max="1" step="0.05"
+                           min="0" max="1" step="any"
                            value="{{ form.min_relevance_threshold if form else settings.min_relevance_threshold }}">
                     <small class="help">Below this relevance to the topic, new info is logged but not notified (0.0-1.0)</small>
                 </div>
@@ -299,7 +299,7 @@
                 <div class="field-group">
                     <label for="llm_temperature">LLM Temperature{{ envnote('llm_temperature') }}</label>
                     <input type="number" id="llm_temperature" name="llm_temperature"{{ lock('llm_temperature') }}
-                           min="0" max="2" step="0.05"
+                           min="0" max="2" step="any"
                            value="{{ form.llm_temperature if form else settings.llm_temperature }}">
                     <small class="help">Lower is more factual (0.0-2.0)</small>
                 </div>
@@ -330,9 +330,10 @@
 
 <section class="card">
     <span class="card-kicker">Test Notifications</span>
-    <p>Send a test notification to verify your notification configuration works.</p>
+    <p>Send a test notification to every URL entered above, saved or not.</p>
     <button
         hx-post="/notifications/test"
+        hx-include="#notification_urls, #webhook_urls"
         hx-target="#notification-test-result"
         hx-swap="innerHTML"
         hx-indicator="#test-spinner"
@@ -349,7 +350,8 @@
 <section class="card">
     <span class="card-kicker">Browser Notifications</span>
 <div id="browser-notif-section">
-    <p>Get desktop notifications in your browser when Topic Watch finds new information.</p>
+    <p>Get desktop notifications in your browser when Topic Watch finds new information, from scheduled checks too.</p>
+    <p class="help">This works only while a Topic Watch tab is open in this browser. To be told when none is, add a notification URL above.</p>
     <div style="display: flex; gap: 1rem; align-items: center; flex-wrap: wrap;">
         <label style="margin: 0; cursor: pointer;">
             <input type="checkbox" id="browser-notif-toggle" role="switch"

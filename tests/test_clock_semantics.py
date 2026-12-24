@@ -19,7 +19,6 @@ from app.crud import (
     list_check_results,
     list_recent_check_stage_errors,
     mark_check_seen,
-    mark_latest_check_seen,
 )
 from app.models import CheckResult, FeedMode, Topic, TopicStatus
 
@@ -141,7 +140,7 @@ class TestLatestCheckOrdering:
         dashboard = get_dashboard_data(db_conn)[0]
         assert dashboard["last_check"].id == newer.id
 
-    def test_ack_marks_the_newest_id_of_a_tied_pair(self, db_conn: sqlite3.Connection) -> None:
+    def test_ack_of_the_older_row_of_a_tied_pair_leaves_the_newer_unseen(self, db_conn: sqlite3.Connection) -> None:
         topic = create_topic(db_conn, _topic())
         db_conn.commit()
         assert topic.id is not None
@@ -151,26 +150,11 @@ class TestLatestCheckOrdering:
         db_conn.commit()
         assert older.id is not None and newer.id is not None
 
-        mark_latest_check_seen(db_conn, topic.id)
-        db_conn.commit()
-        seen = {row["id"]: row["seen_at"] for row in db_conn.execute("SELECT id, seen_at FROM check_results")}
-        assert seen[newer.id] is not None
-        assert seen[older.id] is None
-
-    def test_keyed_ack_refuses_the_older_row_of_a_tied_pair(self, db_conn: sqlite3.Connection) -> None:
-        topic = create_topic(db_conn, _topic())
-        db_conn.commit()
-        assert topic.id is not None
-        moment = datetime(2026, 8, 20, 12, 0, tzinfo=UTC)
-        older = create_check_result(db_conn, _check(topic.id, moment))
-        create_check_result(db_conn, _check(topic.id, moment))
-        db_conn.commit()
-        assert older.id is not None
-
         mark_check_seen(db_conn, topic.id, older.id)
         db_conn.commit()
-        row = db_conn.execute("SELECT seen_at FROM check_results WHERE id = ?", (older.id,)).fetchone()
-        assert row["seen_at"] is None
+        seen = {row["id"]: row["seen_at"] for row in db_conn.execute("SELECT id, seen_at FROM check_results")}
+        assert seen[older.id] is not None
+        assert seen[newer.id] is None
 
 
 class TestCanonicalUtcSpelling:

@@ -30,7 +30,7 @@ def run_scenario(body: str, *, opts: dict | None = None, timeout: float = 10.0) 
 
     ``body`` is a JS statement list with a harness (``createHarness(OPTS)``)
     and ``NOTIFICATIONS_JS`` (the absolute path to the real script) already in
-    scope. It must set ``result`` to a JSON-serializable value; this prints it
+    scope, inside an async function, so it may ``await``. It must set ``result`` to a JSON-serializable value; this prints it
     as the script's only stdout line and returns the parsed value.
     """
     script = f"""
@@ -38,12 +38,15 @@ const {{ createHarness }} = require({json.dumps(str(DOM_STUB_JS))});
 const NOTIFICATIONS_JS = {json.dumps(str(NOTIFICATIONS_JS))};
 const OPTS = {json.dumps(opts or {})};
 
-(function () {{
+(async function () {{
     const harness = createHarness(OPTS);
     let result;
 {body}
     process.stdout.write(JSON.stringify(result));
-}})();
+}})().catch((err) => {{
+    console.error(err);
+    process.exit(1);
+}});
 """
     node = shutil.which("node")
     if node is None:  # pragma: no cover - callers gate on node_available() first

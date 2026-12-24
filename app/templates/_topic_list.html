@@ -1,7 +1,10 @@
 {% for item in topic_data %}
     {% set topic = item.topic %}
     {% set last_check = item.last_check %}
+    {% set next_check_at = item.next_check_at %}
     {% set article_count = item.article_count %}
+    {% set unseen_count = item.unseen_count %}
+    {% set checking = topic.id in topics_in_progress %}
     {% include "_topic_row.html" %}
 {% endfor %}
 {% if not topic_data %}

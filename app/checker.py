@@ -35,6 +35,7 @@ from app.crud import (
     claim_notification_intent,
     claim_topic_for_init,
     clear_heartbeat_alert,
+    create_check_intents,
     create_check_result,
     create_notification_intents,
     create_webhook_intents,
@@ -58,6 +59,7 @@ from app.crud import (
     release_stale_notification_claims,
     revoke_heartbeat_intents,
     topic_generation_matches,
+    topic_ids_awaiting_check,
     update_topic_init_status,
 )
 from app.database import get_db, short_conn
@@ -1349,6 +1351,50 @@ async def run_bounded_check(
             # Usually the same locked or full database that failed the check.
             logger.warning("Could not record the failed check for topic '%s'", topic.name, exc_info=True)
         raise CheckRunFailed(failure, timed_out=timed_out) from exc
+
+
+async def admit_checks(conn: sqlite3.Connection, topics: list[Topic], *, request_id: str) -> list[CheckIntent]:
+    """Durably accept a check for each READY topic, and return what was accepted.
+
+    The one admission path for commands that name several topics (Check Selected,
+    Check All). Every accepted topic gets one intent row, all committed in a
+    single transaction before the caller answers (AUG-286): a crash partway
+    through the batch used to leave an unknowable completed prefix. A topic that
+    is already being checked, or already has an accepted check waiting, owes this
+    answer anyway; a second intent would only lose the guard and retry for nothing.
+    """
+    busy = await _checking_state.checking_ids() | topic_ids_awaiting_check(conn)
+    intents = [
+        CheckIntent(
+            request_id=request_id,
+            topic_id=topic.id,
+            baseline_check_id=max_check_result_id(conn, topic.id),
+        )
+        for topic in topics
+        if topic.id is not None and topic.status is TopicStatus.READY and topic.id not in busy
+    ]
+    if not intents:
+        return []
+    try:
+        create_check_intents(conn, intents)
+        conn.commit()
+        return intents
+    except sqlite3.Error as exc:
+        # A topic deleted between its read and this insert fails the whole batch
+        # on the topic FK, so nobody is admitted. Re-admit one at a time and drop
+        # only the row that cannot land.
+        conn.rollback()
+        logger.warning("Batch check admission failed (%s); admitting the survivors one at a time", exc)
+    admitted: list[CheckIntent] = []
+    for intent in intents:
+        try:
+            create_check_intents(conn, [intent])
+            conn.commit()
+            admitted.append(intent)
+        except sqlite3.Error as exc:
+            conn.rollback()
+            logger.warning("Failed to admit check for topic %s: %s", intent.topic_id, exc)
+    return admitted
 
 
 async def run_check_intent(intent: CheckIntent, settings: Settings, db_path: Path | None) -> CheckResult | None:

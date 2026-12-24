@@ -19,19 +19,26 @@ from app.analysis.llm import NoveltyResult
 from app.config import ExaSettings, LLMSettings, NotificationSettings, Settings
 from app.crud import (
     create_article,
+    create_check_intents,
     create_check_result,
     create_knowledge_state,
+    create_notification_intents,
     create_topic,
+    create_webhook_intents,
     get_topic_by_name,
     list_article_headers_for_topic,
+    max_check_result_id,
 )
 from app.database import get_connection
 from app.main import REQUEST_ID_PATTERN, app
 from app.models import (
     Article,
+    CheckIntent,
     CheckResult,
     FeedMode,
     KnowledgeState,
+    PendingNotification,
+    PendingWebhook,
     Topic,
     TopicStatus,
 )
@@ -281,16 +288,6 @@ class TestDashboard:
 
         response = await client.get("/")
         assert "Check Now" not in response.text
-
-    async def test_dashboard_notification_tag_is_per_topic_row(self, client: httpx.AsyncClient) -> None:
-        """AUG-219: the fresh-check browser notification is tagged with the row id.
-
-        A fixed shared tag let one topic's alert silently replace another's; the tag
-        must now be scoped to the row so distinct topics never collide.
-        """
-        response = await client.get("/")
-        assert "tag: detailTarget.id" in response.text
-        assert 'tag: "topic-watch"' not in response.text
 
     async def test_dashboard_shows_msg_banner(self, client: httpx.AsyncClient) -> None:
         """AUG-197: a successful/partial OPML import summary (redirected to
@@ -653,6 +650,21 @@ class TestNewInfoSeenBadge:
 
         after = await client.get("/")
         assert "badge--signal" in after.text
+
+    async def test_badge_survives_a_later_quiet_check(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        """W-B3: reading only the newest check made the badge vanish at the next quiet
+        one. Every render path — page, search partial, single row — keeps it."""
+        topic = _make_topic(db_conn, name="Quiet Later", status=TopicStatus.READY)
+        now = datetime.now(UTC)
+        for found, at in ((True, now - timedelta(hours=1)), (False, now)):
+            create_check_result(db_conn, CheckResult(topic_id=topic.id, has_new_info=found, checked_at=at))
+        db_conn.commit()
+
+        for url in ("/", "/topics/search?q=Quiet", f"/topics/{topic.id}/row"):
+            response = await client.get(url, headers={"HX-Request": "true"})
+            assert "badge--signal" in response.text, url
 
     async def test_filtered_search_drops_badge_after_ack(
         self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
@@ -2104,7 +2116,7 @@ class TestHtmxErrorSurfacing:
 
         js = (Path(__file__).resolve().parent.parent / "app" / "static" / "notifications.js").read_text()
         # The retry path decides on the verb before touching htmx.ajax.
-        ajax_idx = js.find("window.htmx.ajax(")
+        ajax_idx = js.find("window.htmx.ajax(requestVerb(evt)")
         assert ajax_idx != -1
         guard = js[:ajax_idx]
         assert "isSafeVerb" in guard
@@ -2167,7 +2179,8 @@ class TestBrowserNotificationRobustness:
         html = self._dashboard_html()
         assert "data-just-checked" in html
         # The fire condition requires the just-checked marker alongside new-info.
-        assert 'justChecked === "true"' in html
+        gate = html.index('getAttribute("data-just-checked") === "true"')
+        assert gate < html.index("TopicWatchNotifications.pollFindings()")
 
     def test_show_reports_construction_failure(self) -> None:
         """AUG-128: show() returns a boolean capability result instead of failing
@@ -3141,12 +3154,384 @@ class TestTopicEdit:
 class TestCheckAll:
     """Tests for POST /check-all."""
 
-    async def test_check_all_redirects(self, client: httpx.AsyncClient) -> None:
-        """Check all returns redirect to dashboard."""
-        with patch("app.web.routers.background._run_check_all", new_callable=AsyncMock):
+    async def test_checks_every_active_ready_topic_even_when_none_is_due(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        """W-B1: it used to run one scheduler cycle, which checks only due topics —
+        usually none, so the button did nothing."""
+        just_checked = _make_topic(db_conn, name="Just Checked")
+        also_ready = _make_topic(db_conn, name="Also Ready")
+        _make_topic(db_conn, name="Paused", is_active=False)
+        _make_topic(db_conn, name="Researching", status=TopicStatus.RESEARCHING)
+        baseline = create_check_result(db_conn, CheckResult(topic_id=just_checked.id))
+        db_conn.commit()
+
+        with patch("app.web.routers.background.retry_pending_check_intents", new_callable=AsyncMock) as drain:
             response = await client.post("/check-all", follow_redirects=False)
+
         assert response.status_code == 303
         assert response.headers["location"] == "/"
+        rows = db_conn.execute("SELECT topic_id, baseline_check_id, status FROM check_intents").fetchall()
+        assert {(r["topic_id"], r["baseline_check_id"], r["status"]) for r in rows} == {
+            (just_checked.id, baseline.id, "pending"),
+            (also_ready.id, None, "pending"),
+        }
+        # One drain for the batch, never one task per topic.
+        drain.assert_awaited_once()
+
+    async def test_admitted_checks_actually_run(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        topic = _make_topic(db_conn, name="Not Due")
+        create_check_result(db_conn, CheckResult(topic_id=topic.id))
+        db_conn.commit()
+        app.state.db_path = db_path
+
+        async def _check(checked: Topic, settings: Settings, **_kwargs) -> CheckResult:
+            result = create_check_result(db_conn, CheckResult(topic_id=checked.id))
+            db_conn.commit()
+            return result
+
+        with patch("app.checker.check_topic", side_effect=_check) as mock_check:
+            await client.post("/check-all", follow_redirects=False)
+
+        mock_check.assert_awaited_once()
+        assert db_conn.execute("SELECT status FROM check_intents").fetchone()["status"] == "done"
+
+    async def test_a_second_click_admits_nothing_twice(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        _make_topic(db_conn, name="Clicked Twice")
+        with patch("app.web.routers.background.retry_pending_check_intents", new_callable=AsyncMock):
+            await client.post("/check-all", follow_redirects=False)
+            await client.post("/check-all", follow_redirects=False)
+        assert db_conn.execute("SELECT COUNT(*) FROM check_intents").fetchone()[0] == 1
+
+
+class TestLatestFinding:
+    """W-I3: the topic page opens with what is new, not with its settings."""
+
+    def _check(self, conn: sqlite3.Connection, topic: Topic, summary: str | None, **overrides) -> None:
+        novelty = NoveltyResult(has_new_info=True, confidence=0.9, summary=summary) if summary else None
+        create_check_result(
+            conn,
+            CheckResult(
+                topic_id=topic.id,
+                has_new_info=novelty is not None,
+                llm_response=novelty.model_dump_json() if novelty else None,
+                **overrides,
+            ),
+        )
+        conn.commit()
+
+    async def test_shows_the_newest_finding_above_the_metadata(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn)
+        self._check(db_conn, topic, "Older news")
+        self._check(db_conn, topic, "Newest <news>")
+        self._check(db_conn, topic, "Muted news", notify_disposition="suppressed_importance")
+        self._check(db_conn, topic, None)
+
+        html = (await client.get(f"/topics/{topic.id}")).text
+        card = html[html.index("Latest finding") : html.index("Check interval")]
+        assert "Newest &lt;news&gt;" in card
+        assert "Older news" not in html and "Muted news" not in html
+
+    async def test_absent_without_a_readable_finding(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn)
+        create_check_result(db_conn, CheckResult(topic_id=topic.id, has_new_info=True, llm_response="not json"))
+        db_conn.commit()
+        assert "Latest finding" not in (await client.get(f"/topics/{topic.id}")).text
+
+
+class TestNextCheckTime:
+    """W-I7: the page says when the scheduler will look again (default interval 6h)."""
+
+    async def _shown(self, client: httpx.AsyncClient, topic: Topic) -> str:
+        html = (await client.get(f"/topics/{topic.id}")).text
+        cell = re.search(r"<dt>Next check</dt>\s*<dd>(.*?)</dd>", html, re.DOTALL)
+        assert cell is not None
+        return re.sub(r"<[^>]*>", "", cell.group(1)).strip()
+
+    def _checked(self, conn: sqlite3.Connection, topic: Topic, at: datetime) -> None:
+        create_check_result(conn, CheckResult(topic_id=topic.id, checked_at=at))
+        conn.commit()
+
+    @pytest.mark.parametrize(
+        ("overrides", "checked_ago", "expected"),
+        [
+            ({}, timedelta(hours=1), "in 4h"),
+            ({"check_interval_minutes": 90}, timedelta(minutes=30), "in 59m"),
+            ({}, timedelta(hours=7), "due now"),
+            ({}, None, "due now"),
+            ({"is_active": False}, timedelta(hours=1), "Paused"),
+            ({"status": TopicStatus.ERROR}, timedelta(hours=1), "-"),
+        ],
+    )
+    async def test_detail_page(
+        self,
+        client: httpx.AsyncClient,
+        db_conn: sqlite3.Connection,
+        overrides: dict,
+        checked_ago: timedelta | None,
+        expected: str,
+    ) -> None:
+        topic = _make_topic(db_conn, **overrides)
+        if checked_ago is not None:
+            self._checked(db_conn, topic, datetime.now(UTC) - checked_ago)
+        assert await self._shown(client, topic) == expected
+
+    async def test_counts_from_the_check_the_scheduler_counts_from(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        """A check stamped in the future does not anchor the schedule (AUG-278)."""
+        topic = _make_topic(db_conn)
+        self._checked(db_conn, topic, datetime.now(UTC) - timedelta(hours=1))
+        self._checked(db_conn, topic, datetime.now(UTC) + timedelta(days=3))
+        assert await self._shown(client, topic) == "in 4h"
+
+    async def test_dashboard_tooltip_agrees_on_every_path(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn)
+        self._checked(db_conn, topic, datetime.now(UTC) - timedelta(hours=1))
+        for path in ("/", "/topics/search", f"/topics/{topic.id}/row?since=new"):
+            html = (await client.get(path, headers={"HX-Request": "true"})).text
+            assert 'data-note="Next check in 4h"' in html, path
+
+
+class TestDashboardWarnings:
+    """The dashboard says when alerts cannot reach the user, or checks are not running."""
+
+    @pytest.mark.parametrize(
+        ("notifications", "warned"),
+        [
+            (NotificationSettings(), True),
+            (NotificationSettings(urls=["json://localhost"]), False),
+            (NotificationSettings(webhook_urls=["https://hooks.example.com/x"]), False),
+        ],
+    )
+    async def test_missing_notification_target(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection, notifications: NotificationSettings, warned: bool
+    ) -> None:
+        app.dependency_overrides[get_settings] = lambda: _make_settings(notifications=notifications)
+        assert "No notification target is set up" not in (await client.get("/")).text  # nothing watched yet
+
+        topic = _make_topic(db_conn)
+        create_check_result(db_conn, CheckResult(topic_id=topic.id, has_new_info=True))
+        db_conn.commit()
+        dashboard = (await client.get("/")).text
+        assert ('href="/settings#notifications"' in dashboard) is warned
+        assert ("No target</span>" in (await client.get(f"/topics/{topic.id}")).text) is warned
+
+    async def test_settings_page_has_the_linked_section(self, client: httpx.AsyncClient) -> None:
+        assert 'id="notifications"' in (await client.get("/settings")).text
+
+    @pytest.mark.parametrize(
+        ("monitoring", "text"),
+        [
+            ("failing", "Scheduled checks are failing"),
+            ("stale", "Scheduled checks have stalled"),
+            ("stopped", "not running scheduled checks"),
+            ("starting", None),
+            ("ok", None),
+        ],
+    )
+    async def test_scheduler_state(self, client: httpx.AsyncClient, monitoring: str, text: str | None) -> None:
+        with patch("app.web.routers.dashboard.scheduler_health", return_value={"monitoring": monitoring}):
+            html = (await client.get("/")).text
+        assert ("alert-warning" in html) is (text is not None)
+        assert text is None or text in html
+
+    async def test_abandoned_deliveries_of_the_last_week_are_counted(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn)
+        now = datetime.now(UTC)
+        assert "abandoned" not in (await client.get("/")).text
+
+        for status, age in (("abandoned", 1), ("abandoned", 8), ("sent", 1)):
+            create_notification_intents(
+                db_conn,
+                [
+                    PendingNotification(
+                        topic_id=topic.id, title="t", body="b", url="json://x", created_at=now - timedelta(days=age)
+                    )
+                ],
+            )
+            db_conn.execute("UPDATE pending_notifications SET status = ? WHERE id = last_insert_rowid()", (status,))
+        assert "1 delivery abandoned in 7 days" in (await client.get("/")).text
+
+        create_webhook_intents(db_conn, [PendingWebhook(topic_id=topic.id, url="https://x.example")])
+        db_conn.execute("UPDATE pending_webhooks SET status = 'abandoned'")
+        assert "2 deliveries abandoned in 7 days" in (await client.get("/")).text
+
+    async def test_needs_attention_filter(self, client: httpx.AsyncClient, db_conn: sqlite3.Connection) -> None:
+        _make_topic(db_conn, name="Quiet One")
+        _make_topic(db_conn, name="Broken Research", status=TopicStatus.ERROR)
+        for name, check in {
+            "No Sources": {"stage_error": "sources_failed: x"},
+            "Unread News": {"has_new_info": True},
+        }.items():
+            create_check_result(db_conn, CheckResult(topic_id=_make_topic(db_conn, name=name).id, **check))
+        db_conn.commit()
+
+        html = (await client.get("/topics/search?status=attention")).text
+        assert set(re.findall(r'data-topic-name="([^"]*)"', html)) == {"Broken Research", "No Sources", "Unread News"}
+        html = (await client.get("/topics/search?status=attention&q=news")).text
+        assert re.findall(r'data-topic-name="([^"]*)"', html) == ["Unread News"]
+        assert '<option value="attention">' in (await client.get("/")).text
+
+
+class TestDescriptionTextarea:
+    """W-I8: a description gets room to be written, and is stored as the one line it always was."""
+
+    async def test_line_breaks_are_collapsed_on_create_and_edit(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        assert '<textarea id="description"' in (await client.get("/topics/new")).text
+        form = {"name": "Long", "feed_mode": "auto", "description": "  First line,\r\n\r\nsecond   line. "}
+        with patch("app.web.routers.background._run_init", new_callable=AsyncMock):
+            await client.post("/topics", data=form)
+        topic = get_topic_by_name(db_conn, "Long")
+        assert topic is not None and topic.description == "First line, second line."
+
+        assert ">First line, second line.</textarea>" in (await client.get(f"/topics/{topic.id}/edit")).text
+        await client.post(f"/topics/{topic.id}/edit", data={**form, "description": "New\r\ntext"})
+        topic = get_topic_by_name(db_conn, "Long")
+        assert topic is not None and topic.description == "New text"
+
+
+async def test_toggle_button_keeps_focus_across_the_row_swap(
+    client: httpx.AsyncClient, db_conn: sqlite3.Connection
+) -> None:
+    """W-I9: htmx refocuses by element id, so the button must keep the same one."""
+    topic = _make_topic(db_conn)
+    response = await client.post(
+        f"/topics/{topic.id}/toggle-active", data={"active": "false"}, headers={"HX-Request": "true"}
+    )
+    for html in ((await client.get("/")).text, response.text):
+        assert html.count(f'id="toggle-{topic.id}"') == 1
+
+
+class TestCheckProgress:
+    """W-I2: an accepted check is visible wherever the user lands after asking for it."""
+
+    @staticmethod
+    def _accept(conn: sqlite3.Connection, topic: Topic) -> None:
+        create_check_intents(
+            conn,
+            [CheckIntent(request_id="r", topic_id=topic.id, baseline_check_id=max_check_result_id(conn, topic.id))],
+        )
+        conn.commit()
+
+    async def test_dashboard_rows_poll_while_a_check_is_accepted(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn, name="Accepted")
+        _make_topic(db_conn, name="Idle")
+        baseline = create_check_result(db_conn, CheckResult(topic_id=topic.id))
+        self._accept(db_conn, topic)
+
+        for url in ("/", "/topics/search"):
+            text = (await client.get(url)).text
+            assert text.count("since_check_id=") == 1, url
+            assert f"/topics/{topic.id}/row?since_check_id={baseline.id}" in text, url
+
+    async def test_row_poll_waits_for_an_accepted_check_nobody_claimed_yet(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn, name="Queued")
+        self._accept(db_conn, topic)
+        url = f"/topics/{topic.id}/row?since_check_id=0"
+
+        assert (await client.get(url, headers={"HX-Request": "true"})).status_code == 204
+
+        create_check_result(db_conn, CheckResult(topic_id=topic.id))
+        db_conn.commit()
+        done = await client.get(url, headers={"HX-Request": "true"})
+        assert 'data-just-checked="true"' in done.text
+        assert "hx-get=" not in done.text  # the poll ends itself
+
+    async def test_a_running_scheduled_check_shows_too(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        from app.web.state import _checking_state
+
+        topic = _make_topic(db_conn, name="Scheduled")
+        owner = await _checking_state.start_check(topic.id)
+        try:
+            assert "since_check_id=0" in (await client.get("/")).text
+            assert 'id="check-progress"' in (await client.get(f"/topics/{topic.id}")).text
+        finally:
+            await _checking_state.finish_check(topic.id, owner)
+        assert "since_check_id=" not in (await client.get("/")).text
+
+    async def test_detail_page_polls_beside_the_status_area(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn, name="Detail Progress")
+        idle = (await client.get(f"/topics/{topic.id}")).text
+        assert "/check-progress" not in idle
+        self._accept(db_conn, topic)
+
+        busy = (await client.get(f"/topics/{topic.id}")).text
+        assert busy.index("/check-progress?since_check_id=0") < busy.index('id="status-area"')
+        assert "disabled>Checking&hellip;</button>" in busy
+
+    @pytest.mark.parametrize(
+        ("result", "outcome"),
+        [
+            ({"has_new_info": True}, "check-new"),
+            ({}, "check-quiet"),
+            ({"stage_error": "analysis_failed: boom"}, "check-error"),
+            (None, "check-none"),
+        ],
+    )
+    async def test_detail_poll_reloads_once_and_names_the_outcome(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection, result: dict | None, outcome: str
+    ) -> None:
+        topic = _make_topic(db_conn, name="Detail Outcome")
+        self._accept(db_conn, topic)
+        url = f"/topics/{topic.id}/check-progress?since_check_id=0"
+        assert (await client.get(url)).status_code == 204
+
+        if result is None:
+            db_conn.execute("UPDATE check_intents SET status = 'abandoned'")
+        else:
+            create_check_result(db_conn, CheckResult(topic_id=topic.id, **result))
+        db_conn.commit()
+
+        done = await client.get(url)
+        assert done.headers["HX-Refresh"] == "true"
+        assert f'data-status-terminal="{outcome}"' in done.text
+        # Every outcome the endpoint can name has a sentence on the page.
+        assert outcome in (await client.get(f"/topics/{topic.id}")).text
+
+    async def test_detail_poll_waits_for_the_sends_after_the_result(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        """The guard outlives the result row while notifications go out; reloading in
+        between would show the finding as not notified and then reload again."""
+        from app.web.state import _checking_state
+
+        topic = _make_topic(db_conn, name="Still Sending")
+        owner = await _checking_state.start_check(topic.id)
+        create_check_result(db_conn, CheckResult(topic_id=topic.id, has_new_info=True))
+        db_conn.commit()
+        url = f"/topics/{topic.id}/check-progress?since_check_id=0"
+        assert (await client.get(url)).status_code == 204
+        await _checking_state.finish_check(topic.id, owner)
+        assert (await client.get(url)).headers["HX-Refresh"] == "true"
+
+    async def test_detail_poll_ends_when_the_topic_is_deleted(self, client: httpx.AsyncClient) -> None:
+        response = await client.get("/topics/9999/check-progress")
+        assert response.status_code == 200
+        assert response.text == ""
+        assert "HX-Refresh" not in response.headers
 
 
 @asynccontextmanager

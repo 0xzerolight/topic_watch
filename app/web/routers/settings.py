@@ -5,14 +5,17 @@ import logging
 import re
 import sqlite3
 from datetime import UTC, datetime
+from urllib.parse import unquote
 
 import litellm
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from starlette.datastructures import FormData
 
 from app.config import (
     CLOUD_PROVIDERS,
     LOCAL_PROVIDER_DEFAULTS,
+    NotificationSettings,
     Settings,
     config_revision,
     env_owned_field_paths,
@@ -24,12 +27,12 @@ from app.config import (
     strip_env_owned,
 )
 from app.crud import reset_all_heartbeat_state
-from app.notifications import send_notification
+from app.notifications import NotificationDelivery, send_notification_per_url
 from app.web.csrf import verify_csrf
 from app.web.dependencies import get_db_conn, get_settings
 from app.web.routers._validation import format_validation_errors, normalize_base_url
 from app.web.routers.templates import _mask_url, templates
-from app.webhooks import send_webhook
+from app.webhooks import WebhookOutcome, send_webhook
 
 logger = logging.getLogger(__name__)
 
@@ -784,90 +787,101 @@ async def test_llm_configuration(
     return _llm_test_result(True, "The credentials and model work with the same call analysis makes.")
 
 
-@router.post("/notifications/test", dependencies=[Depends(verify_csrf)])
+def _submitted_targets(form: FormData, field: str, saved: list[str], request: Request) -> list[str]:
+    """The delivery URLs to test for one text box: what is in it now, saved or not.
+
+    An absent field means the box was not on offer (the environment owns it, or
+    the caller sent no form), so the live value stands. An empty one means the
+    user cleared it.
+    """
+    raw = form.get(field)
+    if not isinstance(raw, str):
+        return saved
+    stored = getattr(_disk_settings(request).notifications, "urls" if field == "notification_urls" else field)
+    return restore_masked_targets([u.strip() for u in raw.splitlines() if u.strip()], stored, field=field)
+
+
+def _secret_safe_error(error: str | None, url: str) -> str:
+    """A delivery error for the page, unless it repeats part of the URL it failed on.
+
+    An unexpected exception's text goes through unchanged, and a parser's can quote
+    the password it choked on.
+    """
+    if not error:
+        return "delivery failed"
+    parts = re.split(r"[/:@?&=#]+", url.partition("://")[2])
+    if any(len(part) > 3 and (part in error or unquote(part) in error) for part in parts):
+        return "unexpected error, see the server logs"
+    return error
+
+
+@router.post("/notifications/test", response_class=HTMLResponse, dependencies=[Depends(verify_csrf)])
 async def test_notification(
     request: Request,
     settings: Settings = Depends(get_settings),
 ):
-    """Exercise every configured delivery channel and report each one's result.
+    """Send a test to every delivery target in the settings form and report each one.
 
-    Apprise and webhooks share one Notifications card and one Test button, but
-    the test used to cover only Apprise: a webhook-only setup was told it had
-    nothing configured and could not verify its sole delivery path before a real
-    event depended on it (AUG-108). Each configured channel is now attempted and
-    reported on its own.
+    Tests what is in the text boxes right now, like the LLM test does, so a target
+    can be tried before it is saved. Results are per target: "Apprise: failed" did
+    not say which of five URLs was wrong. A webhook-only setup is tested too
+    (AUG-108).
 
     Nothing is queued for retry — a test that failed is information, not a
     delivery the user is owed.
     """
-    apprise_urls = settings.notifications.urls
-    webhook_urls = settings.notifications.webhook_urls
-    if not apprise_urls and not webhook_urls:
-        return HTMLResponse(
-            '<article style="border-left: 4px solid var(--pico-color-orange-500, #f57c00); padding: 1rem;">'
-            "<strong>No notification URLs configured.</strong>"
-            "<p>To receive notifications, add one or more Apprise notification URLs to your config file "
-            "(<code>data/config.yml</code>) under <code>notifications.urls</code>, or a webhook endpoint "
-            "under <code>notifications.webhook_urls</code>.</p>"
-            "<p><small>Supported services include: Ntfy, Discord, Telegram, Slack, Email, Pushover, Gotify, "
-            "and <a href='https://github.com/caronc/apprise/wiki#notification-services' target='_blank'>"
-            "90+ more via Apprise</a>.</small></p>"
-            "<p><small>Example: <code>ntfy://YOUR_NTFY_TOPIC</code> (replace with your own topic)</small></p>"
-            "</article>",
-            status_code=200,
-        )
 
-    lines: list[str] = []
-    all_ok = True
+    def _result(**context: object) -> HTMLResponse:
+        return templates.TemplateResponse(request, "_notification_test_result.html", context)
+
+    form = await request.form()
+    saved = settings.notifications
     try:
-        if apprise_urls:
-            sent = await send_notification(
+        targets = NotificationSettings(
+            urls=_submitted_targets(form, "notification_urls", saved.urls, request),
+            webhook_urls=_submitted_targets(form, "webhook_urls", saved.webhook_urls, request),
+        )
+    except ValueError as exc:
+        return _result(error_title="Nothing was sent.", error=str(exc))
+
+    payload = {
+        "topic": "Topic Watch Test",
+        "summary": "This is a test webhook from Topic Watch.",
+        "test": True,
+        "timestamp": datetime.now(UTC).isoformat(),
+    }
+    try:
+        deliveries, hooks = await asyncio.gather(
+            send_notification_per_url(
                 "Topic Watch Test",
                 "This is a test notification from Topic Watch. "
                 "If you received this, notifications are working correctly.",
-                settings,
-            )
-            all_ok = all_ok and sent
-            lines.append(f"<li>Apprise: {'delivered' if sent else 'failed'}</li>")
-
-        if webhook_urls:
-            payload = {
-                "topic": "Topic Watch Test",
-                "summary": "This is a test webhook from Topic Watch.",
-                "test": True,
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
-            outcomes = await asyncio.gather(*(send_webhook(url, payload) for url in webhook_urls))
-            delivered = sum(1 for outcome in outcomes if outcome.ok)
-            all_ok = all_ok and delivered == len(webhook_urls)
-            lines.append(f"<li>Webhooks: {delivered}/{len(webhook_urls)} delivered</li>")
+                settings.model_copy(update={"notifications": targets}),
+            ),
+            asyncio.gather(*(send_webhook(url, payload) for url in targets.webhook_urls)),
+        )
     except Exception:
         # The old copy told the user to check the logs without ever writing one.
         logger.warning("Test notification failed unexpectedly", exc_info=True)
-        return HTMLResponse(
-            '<article style="border-left: 4px solid var(--pico-del-color, #c62828); padding: 1rem;">'
-            "<strong>Notification error.</strong>"
-            "<p><small>An unexpected error occurred. Check the server logs for details.</small></p>"
-            "</article>",
-            status_code=200,
+        return _result(
+            error_title="Notification error.",
+            error="An unexpected error occurred. Check the server logs for details.",
         )
 
-    per_channel = f"<ul>{''.join(lines)}</ul>"
-    if all_ok:
-        return HTMLResponse(
-            '<article style="border-left: 4px solid var(--pico-ins-color, #2e7d32); padding: 1rem;">'
-            "<strong>&#10003; Notification sent successfully!</strong>"
-            f"{per_channel}"
-            "<p><small>Check your notification service to confirm delivery.</small></p>"
-            "</article>",
-            status_code=200,
-        )
-    return HTMLResponse(
-        '<article style="border-left: 4px solid var(--pico-color-orange-500, #f57c00); padding: 1rem;">'
-        "<strong>Notification delivery failed.</strong>"
-        f"{per_channel}"
-        "<p><small>The service rejected the message. Check that your notification and webhook URLs "
-        "are correct and the services are reachable.</small></p>"
-        "</article>",
-        status_code=200,
+    outcomes_by_target: list[tuple[str, str, str, NotificationDelivery | WebhookOutcome]] = [
+        *(("Apprise", *row) for row in zip(mask_targets(targets.urls), targets.urls, deliveries, strict=True)),
+        *(
+            ("Webhook", *row)
+            for row in zip(mask_targets(targets.webhook_urls), targets.webhook_urls, hooks, strict=True)
+        ),
+    ]
+    # Labelled exactly as the settings page masks them, so a result can be matched to its line.
+    results = [
+        {"channel": channel, "target": label, "ok": outcome.ok, "error": _secret_safe_error(outcome.error, url)}
+        for channel, label, url, outcome in outcomes_by_target
+    ]
+    return _result(
+        results=results,
+        all_ok=all(result["ok"] for result in results),
+        unsaved=targets != saved,
     )

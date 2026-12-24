@@ -265,7 +265,7 @@ class TestBulkCheck:
         body = f"topic_ids={first.id}&topic_ids={second.id}&topic_ids={skipped.id}"
         with (
             patch("app.web.routers.background._run_single_check", new_callable=AsyncMock) as mock_check,
-            patch("app.web.routers.topics.create_check_intents", side_effect=create_check_intents) as spy_create,
+            patch("app.checker.create_check_intents", side_effect=create_check_intents) as spy_create,
         ):
             response = await client.post(
                 "/topics/bulk-check",
@@ -339,7 +339,7 @@ class TestBulkCheck:
         body = f"topic_ids={survivor.id}&topic_ids={doomed.id}"
         with (
             patch("app.web.routers.background._run_single_check", new_callable=AsyncMock) as mock_check,
-            patch("app.web.routers.topics.create_check_intents", side_effect=_vanish_then_insert),
+            patch("app.checker.create_check_intents", side_effect=_vanish_then_insert),
         ):
             response = await client.post(
                 "/topics/bulk-check",

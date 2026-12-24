@@ -207,11 +207,11 @@ async def test_force_notify_delivery_failure(
 # --- Force notify: no new info ---
 
 
-async def test_force_notify_no_new_info_returns_400(
+async def test_force_notify_no_new_info_says_so(
     client: httpx.AsyncClient,
     db_conn: sqlite3.Connection,
 ) -> None:
-    """Force notify returns 400 for a check result with has_new_info=False."""
+    """W-B5: the refusal is a 200, because htmx drops the body of a 4xx."""
     topic = _make_topic(db_conn)
     assert topic.id is not None
     check = _make_check_result(db_conn, topic.id, has_new_info=False, llm_response=None)
@@ -220,7 +220,7 @@ async def test_force_notify_no_new_info_returns_400(
     with patch("app.checker.send_single_notification", side_effect=_ok_send) as mock_send:
         response = await client.post(f"/topics/{topic.id}/checks/{check.id}/notify")
 
-    assert response.status_code == 400
+    assert response.status_code == 200
     assert "No new info" in response.text
     mock_send.assert_not_called()
 
@@ -401,7 +401,7 @@ async def test_force_notify_without_any_target_says_so(db_conn: sqlite3.Connecti
         ) as ac:
             response = await ac.post(f"/topics/{topic.id}/checks/{check.id}/notify")
 
-        assert response.status_code == 400
+        assert response.status_code == 200
         assert "No delivery target configured" in response.text
     finally:
         app.dependency_overrides.clear()

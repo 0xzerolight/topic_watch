@@ -2,14 +2,16 @@
 
 import asyncio
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.analysis.llm import NoveltyResult
 from app.config import LLMSettings, Settings
-from app.crud import create_check_result, create_knowledge_state, create_topic, mark_latest_check_seen
+from app.crud import create_check_result, create_knowledge_state, create_topic, mark_check_seen
 from app.main import app
 from app.models import CheckResult, KnowledgeState, Topic, TopicStatus
 
@@ -252,10 +254,10 @@ class TestAPIChecksSeenAt:
         # Seen/acknowledged is a separate field: the API must still report the raw
         # has_new_info, and expose the new nullable seen_at, after a topic is opened.
         topic = _seed_topic(db_conn)
-        _seed_check(db_conn, topic.id, has_new_info=True)
+        check = _seed_check(db_conn, topic.id, has_new_info=True)
         db_conn.commit()
 
-        mark_latest_check_seen(db_conn, topic.id)
+        mark_check_seen(db_conn, topic.id, check.id)
         db_conn.commit()
 
         from app.web.dependencies import get_db_conn
@@ -271,6 +273,126 @@ class TestAPIChecksSeenAt:
                 assert checks[0]["seen_at"] is not None
         finally:
             app.dependency_overrides.pop(get_db_conn, None)
+
+
+class TestAPIFindings:
+    """GET /api/v1/findings: the cross-topic feed browser alerts and scripts poll."""
+
+    @pytest.fixture
+    def client(self, db_conn: sqlite3.Connection):
+        from app.web.dependencies import get_db_conn
+
+        app.dependency_overrides[get_db_conn] = lambda: db_conn
+        try:
+            with TestClient(app) as test_client:
+                yield test_client
+        finally:
+            app.dependency_overrides.pop(get_db_conn, None)
+
+    @staticmethod
+    def _finding(conn: sqlite3.Connection, topic_id: int, summary: str = "News", **overrides) -> CheckResult:
+        novelty = NoveltyResult(
+            has_new_info=True,
+            summary=summary,
+            key_facts=["Fact"],
+            source_urls=["https://example.com/a"],
+            confidence=0.9,
+            relevance=0.8,
+            importance=4,
+            reasoning="private chain of thought",
+        )
+        fields = {
+            "topic_id": topic_id,
+            "has_new_info": True,
+            "llm_response": novelty.model_dump_json(),
+            "notify_disposition": "pending",
+            **overrides,
+        }
+        result = create_check_result(conn, CheckResult(**fields))
+        conn.commit()
+        return result
+
+    def test_finding_shape(self, client: TestClient, db_conn: sqlite3.Connection) -> None:
+        topic = _seed_topic(db_conn, "Launches")
+        check = self._finding(db_conn, topic.id, "It launched.")
+
+        response = client.get("/api/v1/findings")
+        assert response.status_code == 200
+        assert "private chain of thought" not in response.text
+        data = response.json()
+        checked_at = data["findings"][0].pop("checked_at")
+        assert datetime.fromisoformat(checked_at) == check.checked_at
+        assert data == {
+            "findings": [
+                {
+                    "id": check.id,
+                    "topic_id": topic.id,
+                    "topic_name": "Launches",
+                    "summary": "It launched.",
+                    "key_facts": ["Fact"],
+                    "source_urls": ["https://example.com/a"],
+                    "confidence": 0.9,
+                    "relevance": 0.8,
+                    "importance": 4,
+                }
+            ],
+            "last_id": check.id,
+        }
+
+    def test_only_intended_findings_are_listed(self, client: TestClient, db_conn: sqlite3.Connection) -> None:
+        topic = _seed_topic(db_conn)
+        listed = [
+            self._finding(db_conn, topic.id).id,
+            self._finding(db_conn, topic.id, notify_disposition="pending_knowledge_stale").id,
+        ]
+        # Opening the topic clears the badge, not the feed.
+        mark_check_seen(db_conn, topic.id, listed[0])
+        self._finding(db_conn, topic.id, notify_disposition="suppressed_importance")
+        self._finding(db_conn, topic.id, notify_disposition="below_confidence")
+        _seed_check(db_conn, topic.id)
+        db_conn.commit()
+
+        assert [f["id"] for f in client.get("/api/v1/findings").json()["findings"]] == listed
+
+    def test_cursor_walks_every_finding_once(self, client: TestClient, db_conn: sqlite3.Connection) -> None:
+        first_topic, second_topic = _seed_topic(db_conn, "One"), _seed_topic(db_conn, "Two")
+        ids = [self._finding(db_conn, t.id).id for t in (first_topic, second_topic, first_topic, second_topic)]
+
+        newest = client.get("/api/v1/findings?limit=1").json()
+        assert [f["id"] for f in newest["findings"]] == ids[-1:]
+
+        page = client.get("/api/v1/findings?after_id=0&limit=3").json()
+        assert [f["id"] for f in page["findings"]] == ids[:3]
+        rest = client.get(f"/api/v1/findings?after_id={page['last_id']}&limit=3").json()
+        assert [f["id"] for f in rest["findings"]] == ids[3:]
+        assert client.get(f"/api/v1/findings?after_id={rest['last_id']}").json() == {
+            "findings": [],
+            "last_id": ids[-1],
+        }
+
+    def test_cursor_above_every_check_is_lowered(self, client: TestClient, db_conn: sqlite3.Connection) -> None:
+        """Check ids are reused after a delete, so a stale cursor must not hide news."""
+        assert client.get("/api/v1/findings?after_id=50").json() == {"findings": [], "last_id": 0}
+        topic = _seed_topic(db_conn)
+        newest = _seed_check(db_conn, topic.id)
+        db_conn.commit()
+        assert client.get("/api/v1/findings?after_id=50").json()["last_id"] == newest.id
+
+    def test_unreadable_findings_still_list(self, client: TestClient, db_conn: sqlite3.Connection) -> None:
+        topic = _seed_topic(db_conn)
+        self._finding(db_conn, topic.id, llm_response="{not json")
+        finding = client.get("/api/v1/findings").json()["findings"][0]
+        assert (finding["summary"], finding["key_facts"], finding["importance"]) == (None, [], None)
+
+    @pytest.mark.parametrize("query", ["after_id=-1", f"after_id={2**63}", "after_id=x"])
+    def test_bad_cursor_is_a_422(self, client: TestClient, query: str) -> None:
+        assert client.get(f"/api/v1/findings?{query}").status_code == 422
+
+    @pytest.mark.parametrize("limit", [-5, 0, 10**9])
+    def test_limit_is_clamped(self, client: TestClient, db_conn: sqlite3.Connection, limit: int) -> None:
+        topic = _seed_topic(db_conn)
+        self._finding(db_conn, topic.id)
+        assert len(client.get(f"/api/v1/findings?limit={limit}").json()["findings"]) == 1
 
 
 class TestAPIGetTopic:

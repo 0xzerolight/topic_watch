@@ -6,60 +6,28 @@ database connection. State is tracked via the shared ``_checking_state``.
 
 import asyncio
 import logging
-import math
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
-from app.checker import _RETRY_DRAIN_LIMIT, CHECK_TIMEOUT_SECONDS, check_all_topics, run_check_intent
+from app.checker import retry_pending_check_intents, run_check_intent
 from app.config import Settings
-from app.crud import get_topic, get_topics_due_for_check, list_due_check_intents, update_topic_init_status
-from app.models import CheckIntent, TopicStatus, to_db_utc
+from app.crud import get_topic, topic_ids_awaiting_check, update_topic_init_status
+from app.models import CheckIntent, TopicStatus
 from app.web.state import _checking_state
 
 logger = logging.getLogger(__name__)
 
 _INIT_TIMEOUT_SECONDS = 600  # 10 minutes
 
-# Fixed overhead of a cycle, on top of what the backlog itself needs: the due
-# query and both retry drains.
-_CHECK_ALL_TIMEOUT_SECONDS = 1800  # 30 minutes
 
+async def topic_ids_in_progress(conn: sqlite3.Connection) -> set[int]:
+    """Topics with a check running or accepted, however it was started.
 
-def _check_all_deadline_seconds(due_count: int, concurrency: int) -> float:
-    """The bound for one check-all: overhead plus what the backlog can legitimately take.
-
-    One fixed 1800-second deadline was count-blind, so a perfectly healthy large
-    backlog was cancelled partway through — at the default concurrency of 3, 500
-    topics need only ~11 seconds each to exceed it — and cancellation propagates
-    through the gather to topics that had not started (AUG-211). Each topic is
-    itself bounded now (``CHECK_TIMEOUT_SECONDS``), so the worst legitimate cycle
-    is one bounded wave per batch of ``concurrency`` topics; the deadline is that
-    plus the fixed overhead, and stays a safety net for a wedged cycle rather
-    than a cap on how much work is allowed.
+    What every "Checking…" state is rendered from. The guard alone misses a check
+    that is accepted but not claimed yet; the intents alone miss a scheduled one.
     """
-    waves = math.ceil(max(due_count, 0) / max(concurrency, 1))
-    return _CHECK_ALL_TIMEOUT_SECONDS + waves * CHECK_TIMEOUT_SECONDS
-
-
-def _due_topic_count(settings: Settings, db_path: Path | None) -> int:
-    """How many topics this cycle has to get through, for the deadline above.
-
-    The cycle also resumes due check intents, and each of those is a full check —
-    so the deadline counts them too. The list query, not a COUNT(*): the drain
-    itself runs at most ``_RETRY_DRAIN_LIMIT`` per cycle, and a bigger count would
-    only inflate the deadline past the work the cycle can actually do.
-    """
-    try:
-        from app.database import get_db
-
-        with get_db(db_path) as conn:
-            due = len(get_topics_due_for_check(conn, settings.check_interval_minutes))
-            return due + len(list_due_check_intents(conn, to_db_utc(datetime.now(UTC)), _RETRY_DRAIN_LIMIT))
-    except Exception:
-        # The cycle itself will report the real problem; fall back to the
-        # overhead-only bound rather than refusing to run.
-        logger.warning("Could not size the check-all backlog; using the base deadline", exc_info=True)
-        return 0
+    return await _checking_state.checking_ids() | topic_ids_awaiting_check(conn)
 
 
 async def _run_init(
@@ -157,22 +125,15 @@ async def _run_single_check(intent: CheckIntent, settings: Settings, db_path: Pa
         logger.error("Background check failed for topic %s", intent.topic_id, exc_info=True)
 
 
-async def _run_check_all(settings: Settings, db_path: Path | None = None, owner: str | None = None) -> None:
-    """Background task: check all topics for new information.
+async def _run_admitted_checks(settings: Settings, db_path: Path | None = None) -> None:
+    """Background task: start on the checks Check All just admitted.
 
-    The web ``/check-all`` handler acquires the whole-cycle ``start_check_all``
-    gate synchronously to decide whether to enqueue, so this task runs the cycle
-    with ``guard=False`` and releases the gate — with the handler's owner token —
-    in ``finally`` (OVH-034/AUG-264).
+    One drain, not one task per topic: the drain runs a bounded number at the
+    configured concurrency, and the scheduler's own drain takes the rest on the
+    following ticks. A drain already in progress makes this a no-op for the same
+    reason.
     """
     try:
-        deadline = _check_all_deadline_seconds(_due_topic_count(settings, db_path), settings.topic_check_concurrency)
-        try:
-            await asyncio.wait_for(check_all_topics(settings, db_path, guard=False), timeout=deadline)
-        except TimeoutError:
-            logger.error("Check all timed out after %d seconds", deadline)
+        await retry_pending_check_intents(settings, db_path=db_path)
     except Exception:
         logger.error("Check all background task failed", exc_info=True)
-    finally:
-        if owner is not None:
-            _checking_state.finish_check_all(owner)

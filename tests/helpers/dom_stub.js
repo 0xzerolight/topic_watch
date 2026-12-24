@@ -107,24 +107,30 @@ class FakeDocument extends FakeEventTarget {
  * @param {boolean} [opts.constructorThrows] - simulate the Android "Illegal
  *   constructor" case (AUG-128)
  * @param {boolean} [opts.ajaxThrows] - make window.htmx.ajax() throw
+ * @param {object} [opts.storage] - initial localStorage contents
  * @param {boolean} [opts.brokenStorage] - make localStorage throw (private mode)
  */
 function createHarness(opts) {
     opts = opts || {};
     const document = new FakeDocument();
 
-    const storageBacking = {};
-    const localStorage = {
-        getItem(key) {
-            return Object.prototype.hasOwnProperty.call(storageBacking, key) ? storageBacking[key] : null;
-        },
-        setItem(key, val) {
-            storageBacking[key] = String(val);
-        },
-        removeItem(key) {
-            delete storageBacking[key];
-        },
-    };
+    function fakeStorage() {
+        const backing = {};
+        return {
+            getItem(key) {
+                return Object.prototype.hasOwnProperty.call(backing, key) ? backing[key] : null;
+            },
+            setItem(key, val) {
+                backing[key] = String(val);
+            },
+            removeItem(key) {
+                delete backing[key];
+            },
+        };
+    }
+    const localStorage = fakeStorage();
+    Object.entries(opts.storage || {}).forEach(([key, val]) => localStorage.setItem(key, val));
+    const sessionStorage = fakeStorage();
     if (opts.brokenStorage) {
         localStorage.getItem = () => {
             throw new Error("storage disabled");
@@ -151,6 +157,22 @@ function createHarness(opts) {
         });
     }
 
+    const intervals = [];
+    function fakeSetInterval(fn, delay) {
+        intervals.push({ fn, delay });
+        return intervals.length;
+    }
+
+    // Queue bodies with respondWith(); an unanswered fetch fails like a dead server.
+    const fetchCalls = [];
+    const fetchBodies = [];
+    function fakeFetch(url) {
+        fetchCalls.push(url);
+        if (!fetchBodies.length) return Promise.reject(new TypeError("Failed to fetch"));
+        const body = fetchBodies.shift();
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+    }
+
     const ajaxCalls = [];
     const htmx = {
         ajax(verb, path, config) {
@@ -161,9 +183,10 @@ function createHarness(opts) {
 
     const locationState = { href: "http://test/dashboard" };
     let reloadCalls = 0;
-    const window = {
+    const window = Object.assign(new FakeEventTarget(), {
         document,
         localStorage,
+        sessionStorage,
         htmx,
         location: {
             get href() {
@@ -177,7 +200,7 @@ function createHarness(opts) {
             },
         },
         focus() {},
-    };
+    });
 
     let permission = opts.permission || "default";
     const constructedNotifications = [];
@@ -216,9 +239,12 @@ function createHarness(opts) {
         window,
         document,
         localStorage,
+        sessionStorage,
         Notification,
         setTimeout: fakeSetTimeout,
         clearTimeout: fakeClearTimeout,
+        setInterval: fakeSetInterval,
+        fetch: fakeFetch,
         console,
     });
 
@@ -227,6 +253,7 @@ function createHarness(opts) {
         window,
         document,
         localStorage,
+        sessionStorage,
         ajaxCalls,
         get reloadCalls() {
             return reloadCalls;
@@ -235,6 +262,9 @@ function createHarness(opts) {
             return locationState.href;
         },
         constructedNotifications,
+        fetchCalls,
+        respondWith: (body) => fetchBodies.push(body),
+        intervals,
         flushTimers,
         getPermission: () => permission,
         setPermission: (v) => {

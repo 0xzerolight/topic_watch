@@ -4,7 +4,8 @@
     {%- if topic.status.value == "error" %}{% set _ = row_classes.append("row-problem") %}{% endif -%}
     {% if row_classes %} class="{{ row_classes | join(' ') }}"{% endif %}
     data-topic-name="{{ topic.name }}"
-    {#- The browser-notification gate (dashboard.html reads data-new-info). It
+    {#- What makes a fresh check announce itself at once (dashboard.html reads
+        data-new-info) instead of at the next findings poll. It
         requires the check to have intended a send, so a finding the importance
         gate muted never pops a desktop alert announcing it (AUG-129). -#}
     {% if last_check and last_check.has_new_info and last_check.notification_intended and not last_check.seen_at %}data-new-info="true"{% endif %}
@@ -19,12 +20,12 @@
     hx-trigger="every {{ '3s' if topic.status.value == 'researching' else '30s' }}"
     hx-swap="outerHTML"
     {% elif checking %}
-    {#- A just-queued manual check (AUG-217): status stays "ready" throughout,
+    {#- A check accepted or running (AUG-217): status stays "ready" throughout,
         so completion is detected by a newer check_results row, not a status
         transition. Same self-terminating shape as the researching/new poll
-        above — the re-rendered row carries no ``checking`` context, so this
+        above — the finished row is rendered with ``checking`` false, so this
         block is absent and the poll stops itself. -#}
-    hx-get="/topics/{{ topic.id }}/row?since_check_id={{ baseline_check_id or 0 }}"
+    hx-get="/topics/{{ topic.id }}/row?since_check_id={{ last_check.id if last_check else 0 }}"
     hx-trigger="every 2s"
     hx-swap="outerHTML"
     {% endif %}>
@@ -44,7 +45,9 @@
     </td>
     <td data-label="Status">
         {% if topic.status.value == "ready" %}
-            {% if last_check and last_check.has_new_info and not last_check.seen_at %}
+            {# Every unopened finding, not just the newest check's: reading only that
+               row made the badge vanish at the next quiet check. #}
+            {% if unseen_count %}
                 <span class="badge badge--signal"><span class="badge-dot"></span>Ready &middot; new info</span>
             {% else %}
                 <span class="badge badge--ok"><span class="badge-dot"></span>Ready</span>
@@ -62,7 +65,11 @@
     </td>
     <td class="cell-stack" data-label="Last Check">
         {% if last_check %}
-            <span class="num" title="{{ last_check.checked_at.strftime('%Y-%m-%d %H:%M') }}">{{ last_check.checked_at | timeago }}</span>
+            {% set next_check = "" %}
+            {% if topic.is_active and topic.status.value == "ready" %}
+                {% set next_check = "Next check " ~ (next_check_at | timeago if next_check_at else "due now") %}
+            {% endif %}
+            <span class="num">{{ last_check.checked_at | localtime(relative=true, note=next_check) }}</span>
             {{ last_check.confidence | confidence_value }}
         {% else %}
             Never
@@ -81,7 +88,7 @@
         >
             Check Now <span class="htmx-indicator spinner"></span>
         </button>
-        {% elif checking %}
+        {% elif checking and topic.status.value == "ready" %}
         <button class="btn-sm" disabled>
             Checking&hellip; <span class="spinner" style="display:inline-block"></span>
         </button>
@@ -89,7 +96,8 @@
         {# The desired state travels with the request, so replaying the POST after
            an ambiguous network failure re-applies it instead of flipping it back
            (AUG-290). #}
-        <button
+        {# htmx restores keyboard focus after the row swap only to an element with an id. #}
+        <button id="toggle-{{ topic.id }}"
             hx-post="/topics/{{ topic.id }}/toggle-active"
             hx-vals='{"active": "{{ 'false' if topic.is_active else 'true' }}"}'
             hx-target="#topic-{{ topic.id }}"

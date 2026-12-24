@@ -1,0 +1,33 @@
+{# Outcome of "Send Test Notification", swapped into the settings page's live region.
+   The settings script looks for "sent successfully" in this text. #}
+{% if error %}
+<div class="alert alert-error">
+    <strong>{{ error_title }}</strong>
+    <p><small>{{ error }}</small></p>
+</div>
+{% elif not results %}
+<div class="alert alert-warning">
+    <strong>No notification URLs configured.</strong>
+    <p>To receive notifications, add one or more Apprise notification URLs or a webhook URL above, then test again.</p>
+    <p><small>Supported services include: Ntfy, Discord, Telegram, Slack, Email, Pushover, Gotify,
+        and <a href="https://github.com/caronc/apprise/wiki#notification-services" target="_blank">90+ more via Apprise</a>.</small></p>
+    <p><small>Example: <code>ntfy://YOUR_NTFY_TOPIC</code> (replace with your own topic)</small></p>
+</div>
+{% else %}
+<div class="alert {{ 'alert-success' if all_ok else 'alert-warning' }}">
+    <strong>{% if all_ok %}&#10003; Notification sent successfully!{% else %}Notification delivery failed.{% endif %}</strong>
+    <ul>
+        {% for result in results %}
+        <li>{{ result.channel }} <code>{{ result.target }}</code>: {% if result.ok %}delivered{% else %}failed ({{ result.error }}){% endif %}</li>
+        {% endfor %}
+    </ul>
+    {% if all_ok %}
+    <p><small>Check your notification service to confirm delivery.</small></p>
+    {% else %}
+    <p><small>Check that the failed URLs are correct and the services are reachable.</small></p>
+    {% endif %}
+    {% if unsaved %}
+    <p><small>These URLs are not saved yet. Save the settings to use them.</small></p>
+    {% endif %}
+</div>
+{% endif %}

@@ -63,7 +63,7 @@ All application code lives under `app/`.
 | Module | Responsibility |
 |--------|---------------|
 | `checker.py` | Orchestrates the full check pipeline in phases that never hold a database connection across a network or LLM call: snapshot (P0) → fetch (P1) → analyze (P2) → generate the knowledge update (P3) → one durable transaction committing knowledge + article state + `CheckResult` + delivery intents (C3) → notification/webhook sends (P4) → record the delivery outcome (C4) → Silence Heartbeat (P5). `check_topic()` is the primary entry point. `check_all_topics()` iterates due topics. `retry_pending_notifications()` drains queued delivery intents; `retry_pending_check_intents()` resumes accepted manual checks a dead process left behind. `initialize_new_topic()` builds initial knowledge for NEW topics through the same snapshot/offline-work/durable-commit shape. |
-| `scheduler.py` | APScheduler 3.x `AsyncIOScheduler`, four jobs: every-minute tick (`_scheduled_check` — runs the check cycle, then initializes one NEW topic), stuck-topic recovery (every 5 min, 15-min timeout), weekly verified backup then VACUUM (Sun 3 AM; a failed backup skips the VACUUM), daily cleanup (4 AM: articles, delivery/check-intent ledgers, model answers of old quiet checks, health rows of feeds no topic uses). Only the minute tick has jitter; all jobs coalesce and are single-instance. One process at a time runs a scheduler: `start_scheduler()` takes an advisory lock on `scheduler.lock` beside the database and returns `None` without one, so extra web workers serve requests only. Per-job outcomes (last success/error, consecutive failures, missed runs) are recorded and reported by `/health`. The check cycle (`_run_check_cycle`) snapshots due topics, then drains pending notification/webhook retries and resumes accepted check intents *alongside* the per-topic checks in one `asyncio.gather()` rather than ahead of them, so a retry backlog cannot delay a tick's due-topic work. The lease is `fcntl.flock`, so it is enforced on POSIX only; on a platform without `fcntl` the acquire is a no-op and the documented one-worker rule is all there is. Each due topic runs under `CHECK_TIMEOUT_SECONDS` (540 s, under the 600 s guard-eviction threshold); the whole-cycle deadline (`_CHECK_ALL_TIMEOUT_SECONDS` plus the backlog's share) wraps only the web UI's Check All Now — the scheduler tick relies on the per-topic bound plus APScheduler `max_instances=1` / `coalesce=True`; the CLI on the per-topic bound alone. |
+| `scheduler.py` | APScheduler 3.x `AsyncIOScheduler`, four jobs: every-minute tick (`_scheduled_check` — runs the check cycle, then initializes one NEW topic), stuck-topic recovery (every 5 min, 15-min timeout), weekly verified backup then VACUUM (Sun 3 AM; a failed backup skips the VACUUM), daily cleanup (4 AM: articles, delivery/check-intent ledgers, model answers of old quiet checks, health rows of feeds no topic uses). Only the minute tick has jitter; all jobs coalesce and are single-instance. One process at a time runs a scheduler: `start_scheduler()` takes an advisory lock on `scheduler.lock` beside the database and returns `None` without one, so extra web workers serve requests only. Per-job outcomes (last success/error, consecutive failures, missed runs) are recorded and reported by `/health`. The check cycle (`_run_check_cycle`) snapshots due topics, then drains pending notification/webhook retries and resumes accepted check intents *alongside* the per-topic checks in one `asyncio.gather()` rather than ahead of them, so a retry backlog cannot delay a tick's due-topic work. The lease is `fcntl.flock`, so it is enforced on POSIX only; on a platform without `fcntl` the acquire is a no-op and the documented one-worker rule is all there is. Each due topic runs under `CHECK_TIMEOUT_SECONDS` (540 s, under the 600 s guard-eviction threshold); there is no whole-cycle deadline — the scheduler tick relies on that bound plus APScheduler `max_instances=1` / `coalesce=True`, the web UI and the CLI on the per-topic bound alone. |
 
 ### LLM Analysis
 
@@ -108,15 +108,16 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 |--------|---------------|
 | `web/routers/__init__.py` | Aggregate router. Includes the per-domain routers in include-order so static topic paths (`/topics/search`, `/topics/new`) register before the dynamic `/topics/{topic_id}` route. |
 | `web/routers/dashboard.py` | Dashboard page, `/health` check (liveness plus a `scheduler` block reporting background-monitoring freshness; the status code reflects liveness only), and topic search. Computes dashboard stats directly on each request via `get_dashboard_stats()` — no cache; a TTL cache here used to lag every stat card for up to 60s after a mutation. |
-| `web/routers/topics.py` | Topic CRUD, detail/articles pages, manual check + init triggers, and the knowledge revision timeline — `GET /topics/{topic_id}/knowledge-diff/{revision_id}` returns one revision's diff against its predecessor as an HTMX partial. |
+| `web/routers/topics.py` | Topic CRUD, detail/articles pages, manual check + init triggers, and the knowledge revision timeline — `GET /topics/{topic_id}/knowledge-diff/{revision_id}` returns one revision's diff against its predecessor as an HTMX partial. `GET /topics/{topic_id}/check-progress` is what the detail page polls while a check is accepted or running. |
 | `web/routers/exports.py` | Data export endpoints: all-topics JSON (`/export/topics/json`) and per-topic JSON/CSV (`/topics/{id}/export/json`, `/topics/{id}/export/csv`). |
-| `web/routers/settings.py` | Setup wizard, settings editor, and notification-test endpoint. Reads/writes config via `load_settings()` / `save_settings_to_yaml()`. |
+| `web/routers/settings.py` | Setup wizard, settings editor, and notification-test endpoint (tests the URLs in the form, saved or not). Reads/writes config via `load_settings()` / `save_settings_to_yaml()`. |
 | `web/routers/feed_health.py` | Global feed-health dashboard and feed-URL validation endpoint (rate-limited). |
 | `web/routers/opml.py` | OPML import/export. Bulk topics-JSON export lives in `exports.py`, not here. |
-| `web/routers/background.py` | Background-task helpers (`_run_init`, check-all) that run after the request connection closes, each opening its own DB connection. Coordinates via the shared `_checking_state`. |
-| `web/routers/templates.py` | Shared `Jinja2Templates` instance and template filters (`timeago`, `sanitize_error`, `mask_url`, `confidence_badge`). Filters are module-level for unit testing. |
+| `web/routers/background.py` | Background-task helpers (`_run_init`, admitted checks) that run after the request connection closes, each opening its own DB connection. Coordinates via the shared `_checking_state`. |
+| `web/routers/templates.py` | Shared `Jinja2Templates` instance and template filters (`timeago`, `localtime`, `sanitize_error`, `mask_url`, `confidence_badge`). Filters are module-level for unit testing. |
 | `web/routers/_validation.py` | Shared topic-form validation (`validate_topic_form`) used by create and edit handlers. |
-| `web/api.py` | JSON API v1 (`/api/v1`). Read-only endpoints (list/get topics, checks, knowledge) plus one CSRF-protected mutation to trigger a check. Reuses CRUD and Pydantic models. |
+| `web/api.py` | JSON API v1 (`/api/v1`). Read-only endpoints (list/get topics, checks, knowledge, findings) plus one CSRF-protected mutation to trigger a check. Reuses CRUD and Pydantic models. |
+| `web/findings.py` | `stored_findings()`: reads a check's recorded novelty findings back for the pages and the API. |
 | `web/state.py` | Process-global web state: `CheckingState` (in-progress check tracking with stale-lock detection) and the in-memory feed-validation rate limiter. No cache — dashboard stats are queried at render time. |
 | `web/csrf.py` | Signed double-submit cookie CSRF middleware + `verify_csrf` dependency. Sets an HMAC-signed token cookie on responses (an unsigned legacy cookie is adopted and upgraded in place), validates POST/PUT/DELETE via `Sec-Fetch-Site` first, then the `X-CSRF-Token` header (HTMX) or `csrf_token` form field. |
 | `web/dependencies.py` | FastAPI dependency injection: `get_db_conn` (per-request connection with auto-commit/rollback), `get_settings` (from `app.state`). |
@@ -145,7 +146,8 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 - `static/themes.css` - Color themes (Nord, Dracula, Solarized, High Contrast, Tokyo Night).
 - `static/components.css` - Component styles (cards, badges, tables) layered on Pico.
 - `static/theme.js` - Theme switcher with localStorage persistence.
-- `static/notifications.js` - Browser push notification wrapper.
+- `static/notifications.js` - Browser notifications: polls `/api/v1/findings` from any open tab. Also the htmx error toast.
+- `static/localtime.js` - Shows server-rendered UTC times in the browser's time zone.
 - `static/vendor/` - Vendored Pico CSS + HTMX. No build tooling.
 
 ## Key Design Decisions
@@ -251,7 +253,7 @@ from the latch, so it always reflects the last check's real outcome.
 1. User clicks "Check Now" on the topic detail page.
 2. POST to `/topics/{id}/check` with CSRF token.
 3. One `check_intents` row per topic is committed before the response (AUG-286); a topic already being checked, or not READY, admits nothing.
-4. The background task claims it and runs `check_topic()`; a row a dead process left behind is re-armed and run by the next scheduler check cycle (after the 10-minute claim lease when the process died mid-check) — the page's poll may have ended by then, so the result shows on the next load. Check All Now is not admitted this way: it runs one scheduler cycle, and the next minute tick is its resume.
+4. The background task claims it and runs `check_topic()`; a row a dead process left behind is re-armed and run by the next scheduler check cycle (after the 10-minute claim lease when the process died mid-check) — the page's poll may have ended by then, so the result shows on the next load. Check Selected and Check All go through the same admission (`admit_checks()`): one row per topic, committed together. Check All covers every active READY topic, due or not, and starts a single drain; the drain is capped per run, so the minute ticks take what is left of a large batch.
 
 ### Topic Creation
 
@@ -368,6 +370,7 @@ A read-only JSON API lives under `/api/v1`, plus one endpoint to trigger a check
 | `GET` | `/api/v1/topics/{id}` | One topic plus its knowledge state |
 | `GET` | `/api/v1/topics/{id}/checks` | Check history, paginated (`page`, `per_page`; `per_page` capped at 100) |
 | `GET` | `/api/v1/topics/{id}/knowledge` | Current knowledge state |
+| `GET` | `/api/v1/findings` | New findings across all topics, oldest first. `after_id` returns only those after a check id (pass back `last_id`); `limit` is capped at 100 |
 | `POST` | `/api/v1/topics/{id}/check` | Trigger a check. Runs synchronously; requires `X-CSRF-Token`. Returns `409` unless the topic status is `ready` |
 
 The check endpoint returns the recorded outcome: `status`, `check_result_id`, `has_new_info`, `articles_found`, `articles_new`, `stage_error`, `notification_sent`, `notification_error`, `notify_disposition` (AUG-203) — the pipeline is fail-safe, so an unreachable source or a failed delivery still returns `200` with `has_new_info=false`, and these fields are what let a caller tell that apart from a clean quiet run.

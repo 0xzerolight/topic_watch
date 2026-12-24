@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 from app.log_redaction import redact_url
 from app.models import (
+    _SUPPRESSED_DISPOSITIONS,
     DELIVERY_MAX_RETRIES,
     Article,
     CheckIntent,
@@ -28,6 +29,7 @@ from app.models import (
     PendingWebhook,
     Topic,
     TopicStatus,
+    _coerce_dt,
     to_db_utc,
     to_utc,
 )
@@ -309,6 +311,27 @@ rowid), so it is the tie-break everywhere. No new columns: the wave-A ordering
 policy declines ``started_at``/``completed_at``.
 """
 
+# What counts as a finding the user was meant to hear about: new info whose send
+# was intended. The SQL twin of ``CheckResult.notification_intended``; a NULL
+# disposition (rows older than migration 026) counts as intended there and here.
+# Shared by the unseen badge, the findings API and the
+# detail page's latest-finding card, so the badge and an alert can never disagree
+# about what a finding is (AUG-129). Bind :data:`_FINDING_PARAMS` for it.
+_FINDING_PARAMS: tuple[str, ...] = tuple(sorted(_SUPPRESSED_DISPOSITIONS))
+_FINDING_SQL = (
+    "has_new_info = 1 AND (notify_disposition IS NULL "
+    f"OR notify_disposition NOT IN ({', '.join('?' * len(_FINDING_PARAMS))}))"
+)
+# ``has_new_info = 1 AND seen_at IS NULL`` is spelled exactly as in
+# idx_check_results_unseen (migration 035), or SQLite will not use that index.
+_UNSEEN_COUNT_SQL = f"SELECT COUNT(*) FROM check_results WHERE {_FINDING_SQL} AND seen_at IS NULL AND topic_id = "
+
+# The check a topic's next one is counted from; see _DUE_TOPICS_SQL, which decides
+# with the same rule. Binds one value, the schedule horizon.
+_SCHEDULE_ANCHOR_SQL = """SELECT checked_at FROM check_results
+             WHERE topic_id = t.id AND checked_at <= ?
+             ORDER BY checked_at DESC LIMIT 1"""
+
 _DASHBOARD_SELECT = f"""
     SELECT t.*,
            cr.id AS cr_id,
@@ -322,7 +345,9 @@ _DASHBOARD_SELECT = f"""
            cr.stage_error AS cr_stage_error,
            cr.seen_at AS cr_seen_at,
            cr.notify_disposition AS cr_notify_disposition,
-           (SELECT COUNT(*) FROM articles WHERE articles.topic_id = t.id) AS article_count
+           (SELECT COUNT(*) FROM articles WHERE articles.topic_id = t.id) AS article_count,
+           ({_UNSEEN_COUNT_SQL} t.id) AS unseen_count,
+           ({_SCHEDULE_ANCHOR_SQL}) AS schedule_anchor
     FROM topics t
     LEFT JOIN check_results cr ON cr.id = (
         SELECT id FROM check_results
@@ -344,7 +369,7 @@ def _query_dashboard_rows(
     """
     rows = conn.execute(
         f"{_DASHBOARD_SELECT}{where_sql} ORDER BY t.name",
-        params,
+        [*_FINDING_PARAMS, _schedule_horizon(), *params],
     ).fetchall()
 
     result = []
@@ -362,6 +387,8 @@ def _query_dashboard_rows(
                 "topic": topic,
                 "last_check": last_check,
                 "article_count": row["article_count"],
+                "unseen_count": row["unseen_count"],
+                "schedule_anchor": _coerce_dt(row["schedule_anchor"], "checked_at"),
             }
         )
     return result
@@ -382,6 +409,13 @@ def _search_canonical(text: str) -> str:
     return unicodedata.normalize("NFC", text).casefold()
 
 
+def _needs_attention(item: dict) -> bool:
+    last_check = item["last_check"]
+    return bool(
+        item["topic"].status is TopicStatus.ERROR or (last_check and last_check.sources_failing) or item["unseen_count"]
+    )
+
+
 def search_dashboard_data(
     conn: sqlite3.Connection,
     query: str | None = None,
@@ -393,11 +427,14 @@ def search_dashboard_data(
     description (AUG-103), NFC-normalized and casefolded on both sides so
     Unicode-equivalent and differently-cased text still matches, and trimmed
     of surrounding whitespace (AUG-337).
+
+    ``status`` is a topic status, or ``"attention"`` for the topics that want the
+    user: failed research, no working source, or findings not opened yet.
     """
     where_clauses = []
     params: list = []
 
-    if status:
+    if status and status != "attention":
         where_clauses.append("t.status = ?")
         params.append(status)
 
@@ -406,6 +443,8 @@ def search_dashboard_data(
         where_sql = " WHERE " + " AND ".join(where_clauses)
 
     rows = _query_dashboard_rows(conn, where_sql, params)
+    if status == "attention":
+        rows = [item for item in rows if _needs_attention(item)]
 
     query = query.strip() if query else None
     if query:
@@ -477,6 +516,32 @@ _DUE_TOPICS_SQL = """
 """
 
 
+def _schedule_horizon() -> str:
+    """The newest timestamp a check may carry and still anchor its topic's schedule."""
+    return to_db_utc(datetime.now(UTC) + timedelta(minutes=FUTURE_ANCHOR_SKEW_MINUTES))
+
+
+def get_schedule_anchor(conn: sqlite3.Connection, topic_id: int) -> datetime | None:
+    """The check time one topic's next check is counted from, or None if it has none."""
+    row = conn.execute(
+        f"SELECT ({_SCHEDULE_ANCHOR_SQL}) AS anchor FROM topics t WHERE t.id = ?",  # noqa: S608 - constant fragment
+        (_schedule_horizon(), topic_id),
+    ).fetchone()
+    return _coerce_dt(row["anchor"], "checked_at") if row else None
+
+
+def next_check_at(topic: Topic, anchor: datetime | None, default_interval_minutes: int) -> datetime | None:
+    """When the scheduler will next pick this active READY topic up, or None if it is due now.
+
+    Due includes the coming minute: the scheduler ticks once a minute, so a time
+    closer than that says nothing.
+    """
+    if anchor is None:
+        return None
+    due = anchor + timedelta(minutes=topic.check_interval_minutes or default_interval_minutes)
+    return due if due - datetime.now(UTC) >= timedelta(minutes=1) else None
+
+
 def get_topics_due_for_check(conn: sqlite3.Connection, default_interval_minutes: int) -> list[Topic]:
     """Get active READY topics whose check interval has elapsed.
 
@@ -486,10 +551,9 @@ def get_topics_due_for_check(conn: sqlite3.Connection, default_interval_minutes:
     :data:`_DUE_TOPICS_SQL`). NULLIF guards against a stored 0 falling through
     COALESCE as non-NULL.
     """
-    horizon = to_db_utc(datetime.now(UTC) + timedelta(minutes=FUTURE_ANCHOR_SKEW_MINUTES))
     rows = conn.execute(
         _DUE_TOPICS_SQL,
-        {"horizon": horizon, "default_interval": default_interval_minutes},
+        {"horizon": _schedule_horizon(), "default_interval": default_interval_minutes},
     ).fetchall()
     topics = []
     for row in rows:
@@ -1046,60 +1110,66 @@ def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None
     )
 
 
-def mark_latest_check_seen(conn: sqlite3.Connection, topic_id: int) -> None:
-    """Stamp ``seen_at`` on a topic's latest check when it carries unseen new info.
-
-    Called when the topic detail page is opened, to clear the dashboard's "new
-    info" badge (gated on ``has_new_info AND seen_at IS NULL``). The WHERE clause
-    scopes the write to the single latest row and guards on ``has_new_info = 1 AND
-    seen_at IS NULL`` so re-views are no-ops (the timestamp never churns) and older
-    rows are never touched. Uses a Python UTC-ISO timestamp for parity with every
-    other datetime column (SQLite ``datetime('now')`` would diverge). The caller
-    commits.
-    """
-    conn.execute(
-        f"""
-        UPDATE check_results SET seen_at = ?
-        WHERE id = (
-            SELECT id FROM check_results
-            WHERE topic_id = ?
-            {_LATEST_CHECK_ORDER} LIMIT 1
-        )
-          AND has_new_info = 1
-          AND seen_at IS NULL
-        """,  # noqa: S608 - the interpolated fragment is a fixed ORDER BY constant
-        (to_db_utc(datetime.now(UTC)), topic_id),
-    )
-
-
 def mark_check_seen(conn: sqlite3.Connection, topic_id: int, check_id: int) -> None:
-    """Stamp ``seen_at`` on one specific check result (TW-AUD-024).
+    """Acknowledge every unseen finding of a topic up to and including ``check_id``.
 
-    Companion to :func:`mark_latest_check_seen`, keyed to an explicit ``check_id``
-    instead of "whichever row is latest right now". The detail GET route no
-    longer mutates on read (a prefetch, retry, or failed render used to clear the
-    dashboard badge before the user ever saw the detail); this is called instead,
-    once the page has actually rendered, acknowledging the exact check it
-    displayed. The extra ``id =`` subquery guard means a check that lands after
-    render is never silently marked seen by a late-arriving ack for a stale page.
-    Same ``has_new_info`` / ``seen_at IS NULL`` guards as the sibling function
-    keep re-acks a no-op. The caller commits.
+    The detail GET route never mutates on read (a prefetch, retry, or failed
+    render used to clear the dashboard badge before the user ever saw the detail,
+    TW-AUD-024); this is called once the page has rendered, naming the newest
+    check it displayed. The badge counts every unacknowledged finding, so opening
+    the topic has to clear the older ones too. A check that lands after the render
+    has a higher id and stays unseen. ``seen_at IS NULL`` keeps a repeat a no-op,
+    so the timestamp never churns. The caller commits.
     """
     conn.execute(
-        f"""
+        """
         UPDATE check_results SET seen_at = ?
-        WHERE id = ?
-          AND topic_id = ?
+        WHERE topic_id = ?
+          AND id <= ?
           AND has_new_info = 1
           AND seen_at IS NULL
-          AND id = (
-              SELECT id FROM check_results
-              WHERE topic_id = ?
-              {_LATEST_CHECK_ORDER} LIMIT 1
-          )
-        """,  # noqa: S608 - the interpolated fragment is a fixed ORDER BY constant
-        (to_db_utc(datetime.now(UTC)), check_id, topic_id, topic_id),
+        """,
+        (to_db_utc(datetime.now(UTC)), topic_id, check_id),
     )
+
+
+def count_unseen_findings(conn: sqlite3.Connection, topic_id: int) -> int:
+    """How many findings of one topic the user has not opened yet."""
+    row = conn.execute(f"{_UNSEEN_COUNT_SQL} ?", (*_FINDING_PARAMS, topic_id)).fetchone()
+    return int(row[0])
+
+
+def list_findings(
+    conn: sqlite3.Connection,
+    *,
+    topic_id: int | None = None,
+    after_id: int | None = None,
+    limit: int = 50,
+) -> list[tuple[CheckResult, str]]:
+    """Findings (see :data:`_FINDING_SQL`) with their topic's name, oldest first.
+
+    With ``after_id`` the page starts right after that check id, so a caller that
+    passes the last id it saw walks every finding exactly once however many landed
+    in between. Without it, the page is the newest ``limit``. Ordered by ``id``,
+    the commit order: ``checked_at`` is allocated before the pipeline's awaits, so
+    a slow check can land behind a cursor that sorted on it (AUG-279).
+    """
+    where = [_FINDING_SQL]
+    params: list = [*_FINDING_PARAMS]
+    if topic_id is not None:
+        where.append("cr.topic_id = ?")
+        params.append(topic_id)
+    if after_id is not None:
+        where.append("cr.id > ?")
+        params.append(after_id)
+    direction = "DESC" if after_id is None else "ASC"
+    rows = conn.execute(
+        f"""SELECT cr.*, t.name AS topic_name FROM check_results cr JOIN topics t ON t.id = cr.topic_id
+            WHERE {" AND ".join(where)} ORDER BY cr.id {direction} LIMIT ?""",  # noqa: S608 - constant fragments
+        [*params, limit],
+    ).fetchall()
+    findings = [(CheckResult.from_row(row), str(row["topic_name"])) for row in rows]
+    return findings if after_id is not None else findings[::-1]
 
 
 def get_check_result(conn: sqlite3.Connection, check_id: int) -> CheckResult | None:
@@ -1147,14 +1217,17 @@ def count_check_results(conn: sqlite3.Connection, topic_id: int, cutoff_id: int 
     return int(row[0])
 
 
-def max_check_result_id(conn: sqlite3.Connection, topic_id: int) -> int | None:
-    """Highest ``check_results.id`` for a topic, or None if it has none.
+def max_check_result_id(conn: sqlite3.Connection, topic_id: int | None = None) -> int | None:
+    """Highest ``check_results.id`` for a topic (or for all of them), or None if there is none.
 
     Mints a stable pagination cutoff: the first page of a traversal captures
     this value and later pages pass it back, so a check committing mid-browse
     cannot shift rows underneath an OFFSET-based page 2+ (AUG-314).
     """
-    row = conn.execute("SELECT MAX(id) FROM check_results WHERE topic_id = ?", (topic_id,)).fetchone()
+    if topic_id is None:
+        row = conn.execute("SELECT MAX(id) FROM check_results").fetchone()
+    else:
+        row = conn.execute("SELECT MAX(id) FROM check_results WHERE topic_id = ?", (topic_id,)).fetchone()
     return int(row[0]) if row[0] is not None else None
 
 
@@ -1745,6 +1818,21 @@ def list_due_check_intents(conn: sqlite3.Connection, now_iso: str, limit: int) -
     return [CheckIntent.from_row(row) for row in rows]
 
 
+def topic_ids_awaiting_check(conn: sqlite3.Connection) -> set[int]:
+    """Topics with an accepted check that has not produced a result yet.
+
+    An intent whose topic already has a newer result than its baseline is
+    satisfied — the next drain only has to notice — so it does not count.
+    """
+    rows = conn.execute(
+        """SELECT DISTINCT i.topic_id FROM check_intents i
+           WHERE i.status IN ('pending', 'running')
+             AND NOT EXISTS (SELECT 1 FROM check_results r
+                              WHERE r.topic_id = i.topic_id AND r.id > COALESCE(i.baseline_check_id, 0))"""
+    ).fetchall()
+    return {int(row["topic_id"]) for row in rows}
+
+
 def claim_check_intent(conn: sqlite3.Connection, intent_id: int, claim_token: str, now_iso: str) -> bool:
     """Atomically take ownership of one intent; True only for the winner.
 
@@ -2175,6 +2263,17 @@ def count_deliveries_by_status(conn: sqlite3.Connection) -> dict[str, dict[str, 
 
 
 # --- Dashboard Stats ---
+
+
+def count_abandoned_deliveries(conn: sqlite3.Connection, days: int = 7) -> int:
+    """Notifications and webhooks of the last ``days`` days that ran out of retries."""
+    cutoff = to_db_utc(datetime.now(UTC) - timedelta(days=days))
+    row = conn.execute(
+        """SELECT (SELECT COUNT(*) FROM pending_notifications WHERE status = 'abandoned' AND created_at >= :cutoff)
+                + (SELECT COUNT(*) FROM pending_webhooks WHERE status = 'abandoned' AND created_at >= :cutoff)""",
+        {"cutoff": cutoff},
+    ).fetchone()
+    return int(row[0])
 
 
 def get_dashboard_stats(conn: sqlite3.Connection) -> DashboardStats:

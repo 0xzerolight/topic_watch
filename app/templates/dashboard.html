@@ -7,6 +7,22 @@
 {% if msg %}
 <div class="alert alert-success" role="status">{{ msg }}</div>
 {% endif %}
+{% if monitoring in ("failing", "stale", "stopped") %}
+<div class="alert alert-warning">
+    {% if monitoring == "failing" %}
+    <strong>Scheduled checks are failing.</strong> <small>The last check cycle ended with an error. See the server logs.</small>
+    {% elif monitoring == "stale" %}
+    <strong>Scheduled checks have stalled.</strong> <small>No check cycle has finished recently. Restart Topic Watch if this stays.</small>
+    {% else %}
+    <strong>This process is not running scheduled checks.</strong> <small>That is normal if another Topic Watch process runs them. Otherwise restart Topic Watch.</small>
+    {% endif %}
+</div>
+{% endif %}
+{% if stats.total_topics and not has_notification_target %}
+<div class="alert alert-warning">
+    <strong>No notification target is set up.</strong> <small>New findings will only show up here. <a href="/settings#notifications">Add a target in Settings</a>.</small>
+</div>
+{% endif %}
 <div class="page-header masthead">
     <h1>Topics</h1>
     <div class="action-row">
@@ -47,8 +63,8 @@
     </div>
     <div class="stat-card">
         <span class="card-kicker">Last notified</span>
-        <span class="stat-value">{% if stats.last_notification_at %}{{ stats.last_notification_at | timeago }}{% else %}&mdash;{% endif %}</span>
-        <span class="stat-sub">most recent alert</span>
+        <span class="stat-value">{% if stats.last_notification_at %}{{ stats.last_notification_at | localtime(relative=true) }}{% else %}&mdash;{% endif %}</span>
+        <span class="stat-sub">{% if abandoned_deliveries %}{{ abandoned_deliveries }} {{ "delivery" if abandoned_deliveries == 1 else "deliveries" }} abandoned in 7 days{% else %}most recent alert{% endif %}</span>
     </div>
 </div>
 {% if active_tag %}
@@ -93,6 +109,7 @@
             hx-target="#topic-list"
             hx-include="[name='q'],[name='tag']">
         <option value="all">All Statuses</option>
+        <option value="attention">Needs attention</option>
         <option value="new">New</option>
         <option value="ready">Ready</option>
         <option value="researching">Researching</option>
@@ -195,7 +212,7 @@ function submitBulk(action) {
     return false;
 }
 
-// Browser notification when a check finds new info
+// A swapped row: resync the bulk bar, and announce a check that found new info.
 document.body.addEventListener("htmx:afterSwap", function(event) {
     var detailTarget = event.detail.target;
     if (detailTarget && detailTarget.id && detailTarget.id.startsWith("topic-")) {
@@ -205,22 +222,11 @@ document.body.addEventListener("htmx:afterSwap", function(event) {
         // A row swap (status poll, check, toggle) rebuilds the checkbox unchecked;
         // re-sync the bulk bar so its count doesn't include the lost selection.
         if (typeof updateBulkBar === "function") updateBulkBar();
-        // Only fire for a fresh check: the /check response sets data-just-checked,
-        // while unrelated row re-renders (e.g. toggle-active) do not. Without this
-        // gate, toggling a topic whose last check found new info re-fires a
-        // duplicate notification for stale info (OVH-119).
-        var justChecked = target.getAttribute("data-just-checked");
-        var newInfo = target.getAttribute("data-new-info");
-        var topicName = target.getAttribute("data-topic-name");
-        if (justChecked === "true" && newInfo === "true" && topicName) {
-            var link = target.querySelector("a");
-            // AUG-219: tag scoped to this topic's row id, so a fresh alert for one
-            // topic never replaces an unread alert for another.
-            TopicWatchNotifications.show(
-                "New Info: " + topicName,
-                "Topic Watch found new information for \"" + topicName + "\".",
-                { url: link ? link.href : "/", tag: detailTarget.id }
-            );
+        // Only a fresh check sets data-just-checked; unrelated re-renders (e.g.
+        // toggle-active) do not (OVH-119). The findings poll does the announcing, so
+        // the finding is claimed once instead of being shown again a minute later.
+        if (target.getAttribute("data-just-checked") === "true" && target.getAttribute("data-new-info") === "true") {
+            TopicWatchNotifications.pollFindings();
         }
     }
 });

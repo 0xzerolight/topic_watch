@@ -38,7 +38,7 @@
         {% if topic.is_active and topic.status.value == "ready" %}
         <form method="post" action="/topics/{{ topic.id }}/check" style="margin: 0;">
             <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
-            <button type="submit" style="margin: 0;">Check Now</button>
+            <button type="submit" style="margin: 0;"{% if checking %} disabled{% endif %}>{% if checking %}Checking&hellip;{% else %}Check Now{% endif %}</button>
         </form>
         {% endif %}
         <a href="/topics/{{ topic.id }}/edit" role="button" class="secondary" style="margin: 0;">Edit</a>
@@ -56,6 +56,16 @@
    <small class="quiet">This topic is currently disabled and will not be checked automatically.</small></p>
 {% endif %}
 
+{# The reason for opening this page: what is new, before the settings and the
+   history that lead there. SIBLING of #status-area — never inside it. #}
+{% if latest_novelty %}
+<section class="card" aria-labelledby="latest-finding-kicker">
+    <span class="card-kicker" id="latest-finding-kicker">Latest finding</span>
+    <small class="quiet">{{ latest_finding.checked_at | localtime(relative=true) }}</small>
+    {% with novelty = latest_novelty %}{% include "_check_detail.html" %}{% endwith %}
+</section>
+{% endif %}
+
 {# At-a-glance metadata. SIBLING of #status-area — never inside it. #}
 <dl class="meta-grid">
     <div>
@@ -69,18 +79,32 @@
         </dd>
     </div>
     <div>
+        <dt>Next check</dt>
+        <dd>
+            {% if not topic.is_active %}
+                Paused
+            {% elif topic.status.value != "ready" %}
+                -
+            {% elif next_check_at %}
+                {{ next_check_at | localtime(relative=true) }}
+            {% else %}
+                due now
+            {% endif %}
+        </dd>
+    </div>
+    <div>
         <dt>Feed mode</dt>
         <dd>{% if topic.feed_mode.value == "auto" %}Automatic{% elif topic.feed_mode.value == "exa" %}Exa AI search{% else %}Manual{% endif %}</dd>
     </div>
     <div>
         <dt>Created</dt>
-        <dd><span title="{{ topic.created_at.strftime('%Y-%m-%d %H:%M') }}">{{ topic.created_at | timeago }}</span></dd>
+        <dd>{{ topic.created_at | localtime(relative=true) }}</dd>
     </div>
     <div>
         <dt>Status changed</dt>
         <dd>
             {% if topic.status_changed_at %}
-                <span title="{{ topic.status_changed_at.strftime('%Y-%m-%d %H:%M') }}">{{ topic.status_changed_at | timeago }}</span>
+                {{ topic.status_changed_at | localtime(relative=true) }}
             {% else %}
                 -
             {% endif %}
@@ -138,10 +162,14 @@
     </dl>
 </section>
 
+{# SIBLING of #status-area — never inside it. #}
+<div id="check-progress">
+    {% include "_check_progress.html" %}
+</div>
+
 {# AUG-236: visually hidden live region, SIBLING of #status-area (never nested —
-   see the CRITICAL note below). Announces the concise terminal outcome once the
-   researching poll lands on a data-status-terminal fragment; see the afterSwap
-   handler below. #}
+   see the CRITICAL note below). Announces how research or a check ended; see the
+   script below. #}
 <div id="status-announce" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
 {# CRITICAL: #status-area is a leaf. Its ONLY child is the status include — the
@@ -152,19 +180,56 @@
 </div>
 
 <script>
-document.body.addEventListener("htmx:afterSwap", function (event) {
-    var target = event.detail && event.detail.target;
-    if (!target || target.id !== "status-area") return;
-    var terminal = target.querySelector("[data-status-terminal]");
-    var announce = document.getElementById("status-announce");
-    if (!terminal || !announce) return;
+(function () {
+    var ANNOUNCE_KEY = "topic-watch-announce";
     var messages = {
         ready: "Research complete. Knowledge state updated.",
         error: "Research failed.",
-        removed: "Topic removed."
+        removed: "Topic removed.",
+        "check-new": "Check finished. New information found.",
+        "check-quiet": "Check finished. Nothing new.",
+        "check-error": "Check finished with an error.",
+        "check-none": "The check ended without a result."
     };
-    announce.textContent = messages[terminal.getAttribute("data-status-terminal")] || "";
-});
+
+    function say(text) {
+        document.getElementById("status-announce").textContent = text;
+    }
+
+    function announce(outcome) {
+        say(messages[outcome] || "");
+    }
+
+    // Research and checks both end with an HX-Refresh, which reloads the page
+    // before any swap: an announcement made now would be cut off. Carry it over.
+    document.body.addEventListener("htmx:beforeOnLoad", function (event) {
+        var xhr = event.detail.xhr;
+        if (xhr.getResponseHeader("HX-Refresh") !== "true") return;
+        var terminal = /data-status-terminal="([a-z-]+)"/.exec(xhr.responseText);
+        try {
+            if (terminal) sessionStorage.setItem(ANNOUNCE_KEY, terminal[1]);
+        } catch (e) {}
+    });
+
+    document.body.addEventListener("htmx:afterSwap", function (event) {
+        var target = event.detail && event.detail.target;
+        if (target && target.id.startsWith("notify-result-")) say(target.textContent.trim());
+        if (!target || target.id !== "status-area") return;
+        // The one end state that swaps instead of reloading: the topic is gone.
+        var terminal = target.querySelector("[data-status-terminal]");
+        if (terminal) announce(terminal.getAttribute("data-status-terminal"));
+    });
+
+    // Screen readers announce a change to a live region they already know, so the
+    // text goes in after the page has loaded rather than while it is parsed.
+    window.addEventListener("load", function () {
+        try {
+            var outcome = sessionStorage.getItem(ANNOUNCE_KEY);
+            sessionStorage.removeItem(ANNOUNCE_KEY);
+        } catch (e) {}
+        if (outcome) setTimeout(function () { announce(outcome); }, 200);
+    });
+})();
 </script>
 
 {% include "_knowledge_history.html" %}
@@ -195,8 +260,8 @@ document.body.addEventListener("htmx:afterSwap", function (event) {
                 <td data-label="Title"><a href="{{ article.url|safe_href }}" target="_blank">{{ article.title }}</a></td>
                 <td data-label="Source"><small>{{ article.source_feed|feed_source_name }}</small></td>
                 <td data-label="Provider"><small>{{ article.source_provider if article.source_provider else "-" }}</small></td>
-                <td data-label="Published">{{ article.published_at.strftime("%Y-%m-%d %H:%M") if article.published_at else "-" }}</td>
-                <td data-label="Fetched">{{ article.fetched_at.strftime("%Y-%m-%d %H:%M") }}</td>
+                <td data-label="Published">{{ article.published_at | localtime if article.published_at else "-" }}</td>
+                <td data-label="Fetched">{{ article.fetched_at | localtime }}</td>
             </tr>
             {% endfor %}
         </tbody>
@@ -229,11 +294,12 @@ document.body.addEventListener("htmx:afterSwap", function (event) {
 {% endif %}
 {% if checks %}
 {% if page == 1 %}
-{# TW-AUD-024: acknowledges the topic's latest check now that it has actually
-   rendered, instead of the old GET-time mutation. Keyed to checks[0].id, the
-   check this page is displaying (only page 1 shows the latest one). Fires once
-   per page load; the route's own guards make repeats a no-op. #}
-<div hx-post="/topics/{{ topic.id }}/checks/{{ checks[0].id }}/seen"
+{# TW-AUD-024: acknowledges the topic's findings now that they have actually
+   rendered, instead of the old GET-time mutation. Keyed to the highest id shown,
+   not checks[0]: rows sort by checked_at, and a slower check can commit later
+   under an older time. Only page 1 shows the newest checks. Fires once per page
+   load; the route's own guards make repeats a no-op. #}
+<div hx-post="/topics/{{ topic.id }}/checks/{{ checks | map(attribute='id') | max }}/seen"
      hx-trigger="load"
      hx-swap="none"
      hx-headers='{"X-CSRF-Token": "{{ request.state.csrf_token }}"}'
@@ -259,7 +325,7 @@ document.body.addEventListener("htmx:afterSwap", function (event) {
            second per-row json.loads through the importance_score filter. #}
         {% set check_importance = check.importance %}
         <tr{% if check.stage_error %} class="row-problem"{% endif %}>
-            <td data-label="Time"><span title="{{ check.checked_at.strftime('%Y-%m-%d %H:%M') }}">{{ check.checked_at | timeago }}</span></td>
+            <td data-label="Time">{{ check.checked_at | localtime(relative=true) }}</td>
             <td data-label="Articles Found" class="num">{{ check.articles_found }}</td>
             <td data-label="New Articles" class="num">{{ check.articles_new }}</td>
             <td data-label="New Info" class="cell-stack">
@@ -321,6 +387,8 @@ document.body.addEventListener("htmx:afterSwap", function (event) {
                     {# Rows written before the disposition column exists have nothing
                        recorded; the recompute is the only signal they carry. #}
                     <span title="Importance {{ check_importance }}/5 is below this topic's threshold of {{ topic.importance_threshold }}/5">Suppressed</span>
+                {% elif check.has_new_info and check.notification_intended and not has_notification_target %}
+                    <span title="No notification target is set up">No target</span>
                 {% else %}
                     -
                 {% endif %}

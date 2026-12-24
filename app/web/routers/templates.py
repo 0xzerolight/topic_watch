@@ -120,6 +120,22 @@ def _timeago(dt: datetime) -> str:
     return f"{span} ago" if span else dt.strftime("%Y-%m-%d")
 
 
+def _localtime(dt: datetime, relative: bool = False, note: str = "") -> Markup:
+    """Render a stored time for localtime.js to put into the reader's time zone.
+
+    ``relative`` shows the coarse "3h ago" and keeps the exact time as the tooltip,
+    with ``note`` after it. Until the script runs the exact time is UTC and says so:
+    a bare number read as local time was off by the reader's whole offset.
+    """
+    exact = f"{dt.strftime('%Y-%m-%d %H:%M')} UTC"
+    if not relative:
+        return Markup('<time datetime="{}" data-localtime>{}</time>').format(dt.isoformat(), exact)
+    title = f"{exact} \u00b7 {note}" if note else exact
+    return Markup('<time datetime="{}" title="{}" data-localtime="title" data-note="{}">{}</time>').format(
+        dt.isoformat(), title, note, _timeago(dt)
+    )
+
+
 def _sanitize_error(error_message: str | None) -> Markup:
     """Format error messages for display, collapsing long tracebacks."""
     if not error_message:
@@ -321,6 +337,7 @@ def _feed_source_name(feed_url: str) -> str:
 
 
 templates.env.filters["timeago"] = _timeago
+templates.env.filters["localtime"] = _localtime
 templates.env.filters["sanitize_error"] = _sanitize_error
 templates.env.filters["markdown"] = _markdown
 templates.env.filters["mask_url"] = _mask_url

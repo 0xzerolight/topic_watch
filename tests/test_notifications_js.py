@@ -97,6 +97,21 @@ def test_unsafe_verb_error_never_replays_and_offers_reload_instead() -> None:
     assert result["reloadCalls"] == 1
 
 
+def test_client_error_says_the_change_was_not_applied() -> None:
+    """W-B5: a 4xx is a refusal, so its outcome is known."""
+    result = run_scenario(
+        """
+        harness.loadScript(NOTIFICATIONS_JS);
+        harness.document.dispatchEvent({
+            type: "htmx:responseError",
+            detail: { xhr: { status: 409 }, requestConfig: { verb: "post" } },
+        });
+        result = { message: harness.document.body.findByClass("tw-toast-message")[0].textContent };
+        """
+    )
+    assert result["message"] == "Request failed (HTTP 409). The change was not applied."
+
+
 def test_send_error_surfaces_a_network_message_and_retries_on_click() -> None:
     result = run_scenario(
         """
@@ -295,3 +310,145 @@ def test_enabled_state_round_trips_through_local_storage() -> None:
     assert result["afterTrue"] is True
     assert result["stored"] == "true"
     assert result["afterFalse"] is False
+
+
+# --- New findings poll (W-I1/W-B2) ---
+
+_ENABLED = {"topic-watch-browser-notifications": "true"}
+
+_FINDINGS = """
+    const finding = (id, topicId) => ({ id, topic_id: topicId, topic_name: "Topic " + topicId, summary: "News " + id });
+    const page = (last_id, ...findings) => ({ findings, last_id });
+    const stored = () => harness.localStorage.getItem("topic-watch-last-finding-id");
+    const shown = () => harness.constructedNotifications.map((n) => n.title + "|" + n.body + "|" + n.tag);
+    const poll = () => harness.window.TopicWatchNotifications.pollFindings();
+"""
+
+
+def _poll_scenario(body: str, *, storage: dict | None = None, permission: str = "granted") -> dict:
+    return run_scenario(
+        _FINDINGS + body, opts={"permission": permission, "storage": _ENABLED if storage is None else storage}
+    )
+
+
+def test_every_page_polls_each_minute_once_enabled() -> None:
+    result = _poll_scenario(
+        """
+        harness.loadScript(NOTIFICATIONS_JS);
+        result = { fetches: harness.fetchCalls, delays: harness.intervals.map((i) => i.delay) };
+        """
+    )
+    assert result == {"fetches": ["/api/v1/findings?limit=1"], "delays": [60000]}
+
+
+@pytest.mark.parametrize(("storage", "permission"), [({}, "granted"), (_ENABLED, "default"), (_ENABLED, "denied")])
+def test_no_request_while_browser_notifications_are_off(storage: dict, permission: str) -> None:
+    result = _poll_scenario(
+        """
+        harness.loadScript(NOTIFICATIONS_JS);
+        await harness.intervals[0].fn();
+        result = { fetches: harness.fetchCalls };
+        """,
+        storage=storage,
+        permission=permission,
+    )
+    assert result["fetches"] == []
+
+
+def test_first_poll_sets_the_baseline_without_announcing_history() -> None:
+    result = _poll_scenario(
+        """
+        harness.loadScript(NOTIFICATIONS_JS);
+        harness.respondWith(page(7, finding(7, 1)));
+        await poll();
+        const baseline = { stored: stored(), shown: shown() };
+        harness.respondWith(page(8, finding(8, 2)));
+        await poll();
+        result = { baseline, lastFetch: harness.fetchCalls.at(-1), stored: stored(), shown: shown() };
+        """
+    )
+    assert result["baseline"] == {"stored": "7", "shown": []}
+    assert result["lastFetch"] == "/api/v1/findings?limit=100&after_id=7"
+    assert result["stored"] == "8"
+    assert result["shown"] == ["New Info: Topic 2|News 8|finding-8"]
+
+
+def test_second_tab_refreshes_its_row_but_does_not_announce_again() -> None:
+    """Both tabs asked after id 7; the other one already announced 8 and 9."""
+    result = _poll_scenario(
+        """
+        const row = harness.document.createElement("tr");
+        row.id = "topic-2";
+        harness.document.body.appendChild(row);
+        harness.loadScript(NOTIFICATIONS_JS);
+        harness.localStorage.setItem("topic-watch-last-finding-id", "9");
+        harness.respondWith(page(9, finding(8, 2), finding(9, 2)));
+        await poll();
+        result = {
+            shown: shown(),
+            stored: stored(),
+            refreshed: harness.ajaxCalls.map((c) => c.path + " " + c.config.swap),
+        };
+        """,
+        storage={**_ENABLED, "topic-watch-last-finding-id": "7"},
+    )
+    assert result == {"shown": [], "stored": "9", "refreshed": ["/topics/2/row outerHTML"]}
+
+
+def test_a_backlog_becomes_one_notification() -> None:
+    result = _poll_scenario(
+        """
+        harness.loadScript(NOTIFICATIONS_JS);
+        harness.respondWith(page(14, finding(11, 1), finding(12, 2), finding(13, 3), finding(14, 1)));
+        await poll();
+        result = { shown: shown() };
+        """,
+        storage={**_ENABLED, "topic-watch-last-finding-id": "10"},
+    )
+    assert result["shown"] == ["Topic Watch|4 new findings|findings-14"]
+
+
+def test_a_cursor_from_a_deleted_topic_heals() -> None:
+    result = _poll_scenario(
+        """
+        harness.loadScript(NOTIFICATIONS_JS);
+        harness.respondWith(page(5));
+        await poll();
+        const lowered = stored();
+        harness.respondWith(page(6, finding(6, 1)));
+        await poll();
+        result = { lowered, shown: shown() };
+        """,
+        storage={**_ENABLED, "topic-watch-last-finding-id": "50"},
+    )
+    assert result == {"lowered": "5", "shown": ["New Info: Topic 1|News 6|finding-6"]}
+
+
+def test_a_failed_poll_keeps_the_cursor_and_the_next_one_recovers() -> None:
+    result = _poll_scenario(
+        """
+        harness.loadScript(NOTIFICATIONS_JS);
+        await poll();
+        const kept = stored();
+        harness.respondWith(page(8, finding(8, 1)));
+        await poll();
+        result = { kept, shown: shown().length };
+        """,
+        storage={**_ENABLED, "topic-watch-last-finding-id": "7"},
+    )
+    assert result == {"kept": "7", "shown": 1}
+
+
+def test_switching_off_forgets_the_cursor() -> None:
+    result = _poll_scenario(
+        """
+        harness.loadScript(NOTIFICATIONS_JS);
+        harness.window.TopicWatchNotifications.setEnabled(false);
+        const off = stored();
+        harness.window.TopicWatchNotifications.setEnabled(true);
+        result = { off, lastFetch: harness.fetchCalls.at(-1) };
+        """,
+        storage={**_ENABLED, "topic-watch-last-finding-id": "7"},
+    )
+    # Switching back on asks where "now" is instead of announcing the gap.
+    assert result == {"off": None, "lastFetch": "/api/v1/findings?limit=1"}

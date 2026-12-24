@@ -30,8 +30,7 @@
 
         <div class="field-group">
             <label for="description">Description (what you care about)</label>
-            <input type="text" id="description" name="description" required
-                   value="{{ description if description is defined else topic.description }}">
+            <textarea id="description" name="description" rows="3" required>{{ description if description is defined else topic.description }}</textarea>
             <small class="help">Be specific. The AI only reports on aspects you describe here. "Release date and pricing" works better than "any news."</small>
         </div>
     </section>
