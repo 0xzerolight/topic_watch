@@ -1324,11 +1324,12 @@ def list_recent_alert_summaries(conn: sqlite3.Connection, topic_id: int, limit: 
     baseline would never learn it. The dispositions that mean "no send intended"
     are left out by name, so one added later counts as reported. A finding waiting
     for its digest counts as reported: the user is owed it, and a repeat would only
-    put the same line in the digest twice.
+    put the same line in the digest twice. So does the retry of a failed merge
+    once it lands (``already_alerted`` with no ``knowledge_*`` error): the alert
+    went out with the failed check, which stays left out.
     """
-    not_reported = sorted(
-        {*_SUPPRESSED_DISPOSITIONS, NotifyDisposition.PENDING_KNOWLEDGE_STALE} - {NotifyDisposition.DIGEST_QUEUED}
-    )
+    reported = {NotifyDisposition.DIGEST_QUEUED, NotifyDisposition.ALREADY_ALERTED}
+    not_reported = sorted({*_SUPPRESSED_DISPOSITIONS, NotifyDisposition.PENDING_KNOWLEDGE_STALE} - reported)
     placeholders = ", ".join("?" for _ in not_reported)
     rows = conn.execute(
         f"""SELECT date(checked_at) AS day, json_extract(llm_response, '$.summary') AS summary

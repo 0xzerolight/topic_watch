@@ -73,6 +73,10 @@ class TestListRecentAlertSummaries:
                 "notify_disposition": NotifyDisposition.DIGEST_QUEUED,
                 "stage_error": "knowledge_update_failed: Timeout",
             },
+            {
+                "notify_disposition": NotifyDisposition.ALREADY_ALERTED,
+                "stage_error": "knowledge_update_failed: Timeout",
+            },
         ],
     )
     def test_alert_whose_merge_did_not_land_is_left_out(self, db_conn: sqlite3.Connection, overrides: dict) -> None:
@@ -90,6 +94,15 @@ class TestListRecentAlertSummaries:
         _check(db_conn, topic, 0, "queued", notify_disposition=disposition)
 
         assert list_recent_alert_summaries(db_conn, topic.id) == ["2026-03-01: queued"]
+
+    def test_alert_counts_once_its_retried_merge_lands(self, db_conn: sqlite3.Connection) -> None:
+        """The alert went out with the failed merge; the retry that lands sends nothing
+        and is the only row left to say the finding was reported."""
+        topic = _topic(db_conn)
+        _check(db_conn, topic, 0, "sent", notify_disposition=NotifyDisposition.PENDING_KNOWLEDGE_STALE)
+        _check(db_conn, topic, 1, "sent, merged", notify_disposition=NotifyDisposition.ALREADY_ALERTED)
+
+        assert list_recent_alert_summaries(db_conn, topic.id) == ["2026-03-02: sent, merged"]
 
     def test_other_topics_are_left_out(self, db_conn: sqlite3.Connection) -> None:
         topic = _topic(db_conn)
@@ -169,3 +182,4 @@ async def test_alert_whose_merge_failed_is_not_called_reported_on_the_retry(
     assert retry.notify_disposition == NotifyDisposition.ALREADY_ALERTED
     assert retry.stage_error is None
     assert db_conn.execute("SELECT COUNT(*) FROM knowledge_revisions").fetchone()[0] == 1
+    assert list_recent_alert_summaries(db_conn, topic.id) == [f"{datetime.now(UTC).date()}: Bridge closed."]
