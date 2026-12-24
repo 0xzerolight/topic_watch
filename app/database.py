@@ -4,6 +4,7 @@ Configures WAL mode for concurrent access from FastAPI and APScheduler.
 Provides connection factory and schema initialization.
 """
 
+import filecmp
 import logging
 import os
 import sqlite3
@@ -259,13 +260,8 @@ def backup_database(src_conn: sqlite3.Connection, dest_path: Path) -> None:
     _secure_db_file(dest_path)
 
 
-def _backup_beside(conn: sqlite3.Connection, db_path: Path, prefix: str, keep: int | None) -> Path:
-    """Write a timestamped backup into ``backups/`` beside the database.
-
-    ``keep`` bounds how many backups with this prefix remain, oldest removed first;
-    None keeps them all. Pruning runs only after the new backup is verified, so a
-    failing backup never costs a good one.
-    """
+def _backup_beside(conn: sqlite3.Connection, db_path: Path, prefix: str) -> Path:
+    """Write a timestamped backup into ``backups/`` beside the database."""
     backup_dir = db_path.parent / "backups"
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup_path = backup_dir / f"{prefix}.{timestamp}.db"
@@ -275,22 +271,35 @@ def _backup_beside(conn: sqlite3.Connection, db_path: Path, prefix: str, keep: i
     except OSError as exc:  # pragma: no cover - platform/filesystem dependent
         logger.debug("Could not set owner-only mode on %s: %s", backup_dir, exc)
     logger.info("Database backup created: %s", backup_path.name)
-
-    if keep is not None:
-        for old_backup in sorted(backup_dir.glob(f"{prefix}.*.db"))[:-keep]:
-            old_backup.unlink()
     return backup_path
+
+
+def _prune_backups(db_path: Path, prefix: str, keep: int) -> None:
+    """Delete all but the newest ``keep`` backups with this prefix."""
+    for old_backup in sorted((db_path.parent / "backups").glob(f"{prefix}.*.db"))[:-keep]:
+        old_backup.unlink()
 
 
 def _backup_db(conn: sqlite3.Connection, db_path: Path) -> Path | None:
     """Create a timestamped backup of the database before running migrations.
 
-    Keeps at most ``_MAX_BACKUPS`` of them. Returns the backup path, or None if the
-    DB file doesn't exist yet.
+    A container that fails to migrate restarts and lands here again. Nothing is
+    pruned at this point, or that loop would push out the backup from before the
+    update; instead a new backup replaces the previous one when the two are
+    identical, so the loop leaves one per schema version it started from. The new one
+    is kept because the updaters only restore a backup newer than those that existed
+    before they ran. Identical content, not an equal schema version: a database that
+    was restored and used since the earlier attempt needs its own backup.
+
+    Returns the backup path, or None if the DB file doesn't exist yet.
     """
     if not db_path.exists():
         return None
-    return _backup_beside(conn, db_path, _MIGRATION_BACKUP_PREFIX, _MAX_BACKUPS)
+    previous = max((db_path.parent / "backups").glob(f"{_MIGRATION_BACKUP_PREFIX}.*.db"), default=None)
+    backup_path = _backup_beside(conn, db_path, _MIGRATION_BACKUP_PREFIX)
+    if previous is not None and previous != backup_path and filecmp.cmp(previous, backup_path, shallow=False):
+        previous.unlink()
+    return backup_path
 
 
 def create_weekly_backup(conn: sqlite3.Connection, db_path: Path | None = None) -> Path:
@@ -299,7 +308,10 @@ def create_weekly_backup(conn: sqlite3.Connection, db_path: Path | None = None) 
     Until this existed, backups were written only before a migration, so an install
     that never upgraded had none.
     """
-    return _backup_beside(conn, db_path or DEFAULT_DB_PATH, _WEEKLY_BACKUP_PREFIX, _MAX_WEEKLY_BACKUPS)
+    path = db_path or DEFAULT_DB_PATH
+    backup_path = _backup_beside(conn, path, _WEEKLY_BACKUP_PREFIX)
+    _prune_backups(path, _WEEKLY_BACKUP_PREFIX, _MAX_WEEKLY_BACKUPS)
+    return backup_path
 
 
 def create_manual_backup(db_path: Path, dest: Path | None = None) -> Path:
@@ -313,7 +325,7 @@ def create_manual_backup(db_path: Path, dest: Path | None = None) -> Path:
     src_conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     try:
         if dest is None:
-            return _backup_beside(src_conn, db_path, _MANUAL_BACKUP_PREFIX, None)
+            return _backup_beside(src_conn, db_path, _MANUAL_BACKUP_PREFIX)
         if dest.is_dir():
             timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
             dest = dest / f"{_MANUAL_BACKUP_PREFIX}.{timestamp}.db"
@@ -363,7 +375,8 @@ def run_migrations(conn: sqlite3.Connection, db_path: Path | None = None) -> Non
     """Apply any pending database migrations.
 
     Validates the recorded ledger, backs the database up, then applies each
-    pending migration and its ``schema_version`` row as one transaction.
+    pending migration and its ``schema_version`` row as one transaction. Old backups
+    are pruned only once all of them have succeeded.
     """
     conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)")
     applied = [row[0] for row in conn.execute("SELECT version FROM schema_version ORDER BY version").fetchall()]
@@ -426,6 +439,8 @@ def run_migrations(conn: sqlite3.Connection, db_path: Path | None = None) -> Non
                 )
             raise
         logger.info("Applied migration %d: %s", version, description)
+
+    _prune_backups(path, _MIGRATION_BACKUP_PREFIX, _MAX_BACKUPS)
 
 
 def get_schema_version(conn: sqlite3.Connection) -> int:
