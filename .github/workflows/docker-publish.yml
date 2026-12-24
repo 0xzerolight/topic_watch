@@ -47,6 +47,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      # Run the image before anything is pushed: a tag moves `latest`, which every
+      # updater follows. The layers are reused by the multi-arch build below.
+      - name: Build the image for the smoke run
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          load: true
+          tags: topic-watch:smoke
+          platforms: linux/amd64
+          cache-from: type=gha
+      - name: Run the image
+        run: scripts/smoke_image.sh topic-watch:smoke
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -70,18 +82,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  cleanup:
-    needs: publish
-    runs-on: ubuntu-latest
-    permissions:
-      packages: write
-    steps:
-      - uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5
-        with:
-          # Derive the GHCR package name from the repo basename so a repo rename
-          # does not silently no-op the pruning (OVH-123). github.event.repository.name
-          # is the basename of github.repository (owner/<name>) used to push above.
-          package-name: ${{ github.event.repository.name }}
-          package-type: container
-          min-versions-to-keep: 5
-          delete-only-untagged-versions: true
+  # No cleanup of untagged versions. A multi-arch tag is an index, and the per-arch
+  # images it points at are themselves untagged versions: "delete untagged, keep 5"
+  # deleted them, which left every release but the newest impossible to pull. Each
+  # release adds only versions its own tag needs, so there is nothing to prune.

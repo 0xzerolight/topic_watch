@@ -33,6 +33,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH"
 
+# The installed `topic-watch` command runs from site-packages, so it cannot find
+# the volume by looking beside the package and would read an empty per-user
+# directory instead. Pinning the config file pins the state root to the volume.
+ENV TOPIC_WATCH_CONFIG_PATH=/app/data/config.yml
+
 WORKDIR /app
 
 # Copy the virtual environment from builder

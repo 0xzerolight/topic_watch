@@ -47,6 +47,25 @@ jobs:
       - name: Verify evals harness imports
         run: python -c "import evals"
 
+      # Users pipe these scripts from main straight into a shell. Their behaviour is
+      # tested in tests/test_install_scripts.py; the runner ships both tools.
+      - name: ShellCheck
+        run: shellcheck scripts/*.sh docker-entrypoint.sh
+
+      - name: Parse the PowerShell scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($script in Get-ChildItem scripts/*.ps1) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$errors)
+            foreach ($problem in $errors) {
+              Write-Host "::error file=scripts/$($script.Name),line=$($problem.Extent.StartLineNumber)::$($problem.Message)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+
   test:
     runs-on: ubuntu-latest
     needs: lint
@@ -120,6 +139,9 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t topic-watch:ci .
+
+      - name: Run the image
+        run: scripts/smoke_image.sh topic-watch:ci
 
   security:
     # Dependency vulnerability scan (OVH-062, AUG-062). Hash-locked pins protect

@@ -33,7 +33,8 @@ upsert_env() {
     elif grep -q "^${key}=" "$file"; then
         local tmp
         tmp="$(mktemp "${file}.XXXXXX")"
-        grep -v "^${key}=" "$file" > "$tmp"
+        # grep exits 1 when the key was the file's only line.
+        { grep -v "^${key}=" "$file" || true; } > "$tmp"
         echo "${key}=${value}" >> "$tmp"
         mv "$tmp" "$file"
     else
@@ -42,12 +43,71 @@ upsert_env() {
     chmod 600 "$file"
 }
 
-# Read a KEY's value out of .env, or print nothing if absent/missing.
+# Read a KEY's value out of .env, or print nothing if absent/missing. Quotes are
+# Compose syntax, not part of the value.
 read_env() {
     local key="$1"
     local file="$2"
     [ -f "$file" ] || return 0
-    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- || true
+    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | tr -d "\"'\r" || true
+}
+
+# Print the digest reference of the image the current container was created from,
+# or nothing if there is no container or its image was built locally.
+running_image() {
+    local container image
+    container="$(docker compose ps -aq topic-watch 2>/dev/null | head -n 1)" || return 0
+    [ -n "$container" ] || return 0
+    image="$(docker inspect --format '{{.Image}}' "$container" 2>/dev/null)" || return 0
+    docker image inspect --format '{{index .RepoDigests 0}}' "$image" 2>/dev/null || true
+}
+
+# Up to two minutes: the first start of a new version backs up and migrates the
+# database before it answers.
+wait_healthy() {
+    info "Waiting for health check..."
+    for _ in $(seq 1 120); do
+        if curl -sf --max-time 5 "http://localhost:${PORT}/health" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+# With boot autostart, systemd holds an attached `docker compose up` for this
+# directory. Stopping the container behind its back makes the unit exit and run
+# its `docker compose down`, which would remove whatever is started next, so the
+# rollback stops and starts the unit instead.
+unit_runs_this_install() {
+    systemctl --user is-active --quiet topic-watch 2>/dev/null \
+        && [ "$(systemctl --user show -p WorkingDirectory --value topic-watch 2>/dev/null)" = "$INSTALL_DIR" ]
+}
+
+# Put back the database as it was before this update. The app writes a backup
+# before it migrates, so a backup newer than LAST_BACKUP is this update's, and the
+# oldest of those predates every migration it ran. An older one is never used: no
+# new backup means nothing was migrated, and the database is current as it stands.
+# The replaced database is set aside, not deleted. Runs with the container stopped.
+restore_backup() {
+    local candidate backup="" db="data/topic_watch.db"
+    for candidate in data/backups/topic_watch.*.db; do
+        if [ -f "$candidate" ] && [[ "$candidate" > "$LAST_BACKUP" ]]; then
+            backup="$candidate"
+            break
+        fi
+    done
+    [ -n "$backup" ] || return 0
+    [ -f "$db" ] || return 1
+    # Copy first: if this is not permitted, nothing has been moved yet.
+    cp -p "$backup" "$db.restore" || return 1
+    rm -f "$db.failed-update" "$db.failed-update-wal" "$db.failed-update-shm"
+    mv -f "$db" "$db.failed-update" || return 1
+    if [ -f "$db-wal" ]; then mv -f "$db-wal" "$db.failed-update-wal" || return 1; fi
+    if [ -f "$db-shm" ]; then mv -f "$db-shm" "$db.failed-update-shm" || return 1; fi
+    mv -f "$db.restore" "$db" || return 1
+    info "Restored the database from ${backup}"
+    info "The database the failed update left is kept as ${db}.failed-update; delete it when you no longer need it."
 }
 
 # --- Validate install ---
@@ -67,13 +127,24 @@ PORT="${TOPIC_WATCH_PORT:-$(read_env TOPIC_WATCH_PORT "$ENV_FILE")}"
 PORT="${PORT:-8000}"
 
 # --- Show current version ---
-CURRENT=$(docker compose exec -T topic-watch python -c "from app import __version__; print(__version__)" 2>/dev/null || echo "unknown")
+# </dev/null, here and below: `docker compose exec` forwards its stdin, and under
+# `curl … | bash` stdin is the rest of this script. Without it the script was
+# swallowed at this line and the run ended, with exit code 0 and no update.
+CURRENT=$(docker compose exec -T topic-watch python -c "from app import __version__; print(__version__)" </dev/null 2>/dev/null || echo "unknown")
 info "Current version: ${CURRENT}"
 
-# TW-AUD-032: capture the digest currently pinned in .env before touching
-# anything, so a failed update can restart on this exact known-good image
-# rather than whatever "latest" now resolves to.
-PREV_IMAGE="$(read_env TOPIC_WATCH_IMAGE "$ENV_FILE")"
+# TW-AUD-032: capture the image in use before touching anything, so a failed
+# update can restart on this exact known-good image rather than whatever
+# "latest" now resolves to. The container is asked first: a compose file that
+# hardcodes its image ignores .env, so the digest there may never have run.
+PREV_IMAGE="$(running_image)"
+PREV_IMAGE="${PREV_IMAGE:-$(read_env TOPIC_WATCH_IMAGE "$ENV_FILE")}"
+
+# The newest backup before the update; restore_backup only uses later ones.
+LAST_BACKUP=""
+for backup_file in data/backups/topic_watch.*.db; do
+    if [ -f "$backup_file" ]; then LAST_BACKUP="$backup_file"; fi
+done
 
 # --- Pull new image ---
 # Pull the floating tag explicitly (shell env overrides .env for Compose
@@ -83,51 +154,80 @@ PREV_IMAGE="$(read_env TOPIC_WATCH_IMAGE "$ENV_FILE")"
 info "Pulling latest image..."
 TOPIC_WATCH_IMAGE="${IMAGE_REPO}:latest" docker compose pull
 
+# Compose files from before 1.5.0 name the image directly, which makes the digest
+# in .env (and a rollback to it) a no-op. Only that line is rewritten: the rest of
+# the file may carry the user's own edits. Done after the pull so that a failed
+# pull leaves the install exactly as it was.
+if grep -qE "^[[:space:]]*image:[[:space:]]*[\"']?${IMAGE_REPO}(:latest)?[\"']?[[:space:]]*\$" docker-compose.yml; then
+    rewritten="$(mktemp docker-compose.yml.XXXXXX)"
+    sed -E "s|^([[:space:]]*image:[[:space:]]*)[\"']?${IMAGE_REPO}(:latest)?[\"']?[[:space:]]*\$|\1\${TOPIC_WATCH_IMAGE:-${IMAGE_REPO}:latest}|" \
+        docker-compose.yml > "$rewritten"
+    # Written through, not moved, so the file keeps its owner and mode.
+    cat "$rewritten" > docker-compose.yml
+    rm -f "$rewritten"
+    info "docker-compose.yml now takes its image from .env"
+fi
+
 # Re-pin .env to the digest just pulled, so the *next* restart (reboot,
 # systemd) reruns this specific image instead of a movable "latest" tag.
 NEW_DIGEST="$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REPO}:latest" 2>/dev/null || true)"
+HEALTHY=0
 if [ -n "$NEW_DIGEST" ]; then
     upsert_env "TOPIC_WATCH_IMAGE" "$NEW_DIGEST" "$ENV_FILE"
     info "Restarting Topic Watch..."
-    docker compose up -d
+    if docker compose up -d && wait_healthy; then HEALTHY=1; fi
 else
     warn "Could not resolve a pinned digest for ${IMAGE_REPO}:latest; running unpinned this cycle."
     info "Restarting Topic Watch..."
-    TOPIC_WATCH_IMAGE="${IMAGE_REPO}:latest" docker compose up -d
+    if TOPIC_WATCH_IMAGE="${IMAGE_REPO}:latest" docker compose up -d && wait_healthy; then HEALTHY=1; fi
 fi
 
-# --- Wait for health ---
-info "Waiting for health check..."
-HEALTHY=0
-for i in $(seq 1 30); do
-    if curl -sf "http://localhost:${PORT}/health" >/dev/null 2>&1; then
-        HEALTHY=1
-        break
-    fi
-    sleep 1
-done
+if [ "$HEALTHY" = "1" ]; then
+    NEW=$(docker compose exec -T topic-watch python -c "from app import __version__; print(__version__)" </dev/null 2>/dev/null || echo "unknown")
+    info "Updated: ${CURRENT} → ${NEW}"
+    info "Database backups: ${INSTALL_DIR}/data/backups/"
+    exit 0
+fi
 
 # AUG-059: a failed post-update health check must not exit successfully —
 # and, since the recorded digest was just advanced above, it must not leave
 # the deployment pointed at the new (possibly broken) image either.
-if [ "$HEALTHY" = "1" ]; then
-    NEW=$(docker compose exec -T topic-watch python -c "from app import __version__; print(__version__)" 2>/dev/null || echo "unknown")
-    info "Updated: ${CURRENT} → ${NEW}"
-    info "Database backups: ${INSTALL_DIR}/data/backups/"
-else
-    error "Health check failed after update!"
-    if [ -n "$PREV_IMAGE" ]; then
-        warn "Rolling back to the previously running image: ${PREV_IMAGE}"
-        upsert_env "TOPIC_WATCH_IMAGE" "$PREV_IMAGE" "$ENV_FILE"
-        docker compose up -d
-    else
-        warn "No previously recorded image digest to roll back to."
-    fi
-    echo ""
-    echo "  Check logs:    docker compose logs"
-    echo "  Restore data if needed:"
-    echo "                 docker compose down"
-    echo "                 cp data/backups/<latest>.db data/topic_watch.db"
-    echo "                 docker compose up -d"
+error "Health check failed after update!"
+if [ -z "$PREV_IMAGE" ]; then
+    warn "No previously recorded image digest to roll back to."
+    echo "  Check logs: cd ${INSTALL_DIR} && docker compose logs"
     exit 1
 fi
+
+warn "Rolling back to the previously running image: ${PREV_IMAGE}"
+upsert_env "TOPIC_WATCH_IMAGE" "$PREV_IMAGE" "$ENV_FILE"
+UNIT_ACTIVE=0
+if unit_runs_this_install; then
+    UNIT_ACTIVE=1
+    systemctl --user stop topic-watch || true
+fi
+# The previous version refuses to start on a database a newer one has migrated.
+# Never touch the database unless the container is known to be stopped.
+RESTORED=0
+if docker compose stop && restore_backup; then RESTORED=1; fi
+if [ "$UNIT_ACTIVE" = "1" ]; then
+    systemctl --user start topic-watch || docker compose up -d || true
+else
+    docker compose up -d || true
+fi
+
+if wait_healthy; then
+    warn "The update failed and was undone. The previous version is running again."
+else
+    error "The previous version did not pass its health check either."
+    echo ""
+    echo "  Check logs:    cd ${INSTALL_DIR} && docker compose logs"
+    if [ "$RESTORED" != "1" ]; then
+        echo "  The database could not be restored automatically. By hand:"
+        echo "                 docker compose down"
+        echo "                 rm -f data/topic_watch.db-wal data/topic_watch.db-shm"
+        echo "                 cp data/backups/<backup>.db data/topic_watch.db"
+        echo "                 docker compose up -d"
+    fi
+fi
+exit 1

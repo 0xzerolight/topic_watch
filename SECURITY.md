@@ -85,19 +85,21 @@ The one-line installers (`scripts/install.sh`, `scripts/install.ps1`) are meant 
 To reduce that trust before running either installer:
 
 - **Read it first.** Download the script and review it, or run it from a local checkout, instead of piping straight to a shell.
-- **Pin a ref.** Set `TOPIC_WATCH_REF` to a release tag or commit SHA and fetch the installer from that same ref. This pins both the installer and the `docker-compose` file it downloads:
+- **Pin a ref.** Set `TOPIC_WATCH_REF` to a release tag or commit SHA and fetch the installer from that same ref. This pins both the installer and the `docker-compose` file it downloads. The variable goes after the pipe, because it has to reach `bash`, not `curl`:
 
   ```bash
   # Linux / macOS
-  TOPIC_WATCH_REF=v1.1.2 curl -fsSL \
-    https://raw.githubusercontent.com/0xzerolight/topic_watch/v1.1.2/scripts/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/0xzerolight/topic_watch/vX.Y.Z/scripts/install.sh \
+    | TOPIC_WATCH_REF=vX.Y.Z bash
   ```
 
   ```powershell
   # Windows (PowerShell)
-  $env:TOPIC_WATCH_REF="v1.1.2"
-  irm https://raw.githubusercontent.com/0xzerolight/topic_watch/v1.1.2/scripts/install.ps1 | iex
+  $env:TOPIC_WATCH_REF="vX.Y.Z"
+  irm https://raw.githubusercontent.com/0xzerolight/topic_watch/vX.Y.Z/scripts/install.ps1 | iex
   ```
+
+  A commit SHA does not pin the container image: the installer still pulls `latest` and records the digest it got. A release tag selects the image published for that release, but only in installers newer than v1.5.3; older ones pull `latest` whatever the ref.
 
 ### Autostart persistence
 

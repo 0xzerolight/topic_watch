@@ -45,6 +45,10 @@ services:
       # localhost, *.local and any IP address are already accepted. Set it in
       # .env when a reverse proxy forwards a hostname.
       - TOPIC_WATCH_ALLOWED_HOSTS=${TOPIC_WATCH_ALLOWED_HOSTS:-}
+      # Log verbosity and format (see .env.example). A bare name passes the value
+      # from .env through, and nothing at all when it is unset there.
+      - TOPIC_WATCH_LOG_LEVEL
+      - TOPIC_WATCH_LOG_FORMAT
       # Override config via environment variables instead of mounting config.yml.
       # These are list entries, so keep the leading "- " when uncommenting:
       # - TOPIC_WATCH_LLM__API_KEY=your-api-key-here

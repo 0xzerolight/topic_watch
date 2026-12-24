@@ -13,9 +13,11 @@
 #      the pipe — a "VAR=val curl ... | bash" prefix does not propagate
 #      across the pipe, so set it on bash's side instead:
 #        curl -fsSL \
-#          https://raw.githubusercontent.com/0xzerolight/topic_watch/v1.1.2/scripts/install.sh \
-#          | TOPIC_WATCH_REF=v1.1.2 bash
-#      TOPIC_WATCH_REF also pins the docker-compose file this script downloads.
+#          https://raw.githubusercontent.com/0xzerolight/topic_watch/vX.Y.Z/scripts/install.sh \
+#          | TOPIC_WATCH_REF=vX.Y.Z bash
+#      TOPIC_WATCH_REF also pins the docker-compose file this script downloads,
+#      and a release tag (vX.Y.Z) selects that release's image. Any other ref
+#      installs the "latest" image.
 set -euo pipefail
 
 REPO="0xzerolight/topic_watch"
@@ -23,13 +25,32 @@ IMAGE_REPO="ghcr.io/${REPO}"
 # Pin to a commit SHA or release tag for a verifiable install (OVH-146).
 # Defaults to "main" (mutable) — see the supply-chain note above.
 BRANCH="${TOPIC_WATCH_REF:-main}"
+# Image tags carry no "v": git tag v1.5.3 published image 1.5.3.
+IMAGE_TAG="latest"
+if [[ "$BRANCH" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    IMAGE_TAG="${BRANCH#v}"
+fi
 INSTALL_DIR="${TOPIC_WATCH_DIR:-$HOME/topic-watch}"
-PORT="${TOPIC_WATCH_PORT:-8000}"
+ENV_FILE="$INSTALL_DIR/.env"
+
+# Read a KEY's value out of .env, or print nothing if absent/missing (mirrors
+# scripts/update.sh). Quotes are Compose syntax, not part of the value.
+read_env() {
+    local key="$1"
+    local file="$2"
+    [ -f "$file" ] || return 0
+    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | tr -d "\"'\r" || true
+}
+
+# A re-run keeps the answers a previous run saved to .env; the environment still
+# overrides them.
+PORT="${TOPIC_WATCH_PORT:-$(read_env TOPIC_WATCH_PORT "$ENV_FILE")}"
+PORT="${PORT:-8000}"
 # Host interface the container's port is published on. Loopback by default:
 # Topic Watch has no authentication, and Docker's published ports bypass ufw /
 # firewalld, so binding every interface would expose an unauthenticated app even
 # on a host whose firewall denies incoming traffic. Asked interactively below.
-BIND_ADDR="${TOPIC_WATCH_BIND_ADDR:-}"
+BIND_ADDR="${TOPIC_WATCH_BIND_ADDR:-$(read_env TOPIC_WATCH_BIND_ADDR "$ENV_FILE")}"
 # Autostart persistence is opt-in (OVH-147). Set TOPIC_WATCH_AUTOSTART=yes|no to
 # answer non-interactively; default in a non-interactive (piped) run is "no".
 AUTOSTART="${TOPIC_WATCH_AUTOSTART:-}"
@@ -81,6 +102,11 @@ port_in_use() {
     (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
 
+# True when the listener on the given port is the Topic Watch container itself.
+port_is_ours() {
+    docker port topic-watch 8000/tcp 2>/dev/null | grep -q ":$1\$"
+}
+
 # --- Prerequisite checks ---
 check_docker() {
     if ! command -v docker &>/dev/null; then
@@ -99,12 +125,34 @@ if ! check_docker; then
     exit 1
 fi
 
+# The CLI answers without a daemon, so ask the daemon too. Otherwise a stopped
+# Docker or a missing group membership surfaces later as a failed image pull.
+if ! DOCKER_INFO="$(docker info 2>&1)"; then
+    case "$DOCKER_INFO" in
+        *"permission denied"*)
+            error "Docker is running, but your user is not allowed to use it."
+            echo ""
+            echo "  Allow it: sudo usermod -aG docker \"\$(id -un)\""
+            echo "  Then log out and back in, and re-run this installer."
+            ;;
+        *)
+            error "Docker is installed but not running."
+            echo ""
+            echo "  Start Docker Desktop, or on Linux: sudo systemctl start docker"
+            echo "  Then re-run this installer. Docker said:"
+            echo "$DOCKER_INFO" | tail -n 1
+            ;;
+    esac
+    exit 1
+fi
+
 info "Docker found: $(docker compose version 2>/dev/null | head -1)"
 
 # --- Setup questions ---
 # Asked up front so the install runs uninterrupted afterwards. Every question is
-# skipped when its environment variable is already set, which keeps automated
-# and re-run installs reproducible. With no terminal, each falls back to its
+# skipped when its environment variable is already set, and the first and last
+# when a previous run saved the answer in .env, which keeps automated and re-run
+# installs reproducible. With no terminal, each falls back to its
 # default and nothing blocks.
 
 # 1. Network exposure. Loopback unless the user opts into LAN access.
@@ -157,11 +205,13 @@ fi
 
 # 3. Port, asked only when the default is already taken — most users have no
 #    reason to think about it.
-if [ -z "${TOPIC_WATCH_PORT:-}" ] && port_in_use "$PORT"; then
+if [ -z "${TOPIC_WATCH_PORT:-}" ] && port_in_use "$PORT" && ! port_is_ours "$PORT"; then
     if [ "$TTY_OK" = "1" ]; then
+        alternative="8080"
+        if [ "$PORT" = "8080" ]; then alternative="8081"; fi
         say "\n"
         warn "Port ${PORT} is already in use on this machine."
-        chosen="$(prompt_tty "Use a different port [8080]: " "8080")"
+        chosen="$(prompt_tty "Use a different port [${alternative}]: " "$alternative")"
         case "$chosen" in
             ''|*[!0-9]*) warn "Not a port number — keeping ${PORT}; the install may fail." ;;
             *)           PORT="$chosen" ;;
@@ -201,7 +251,6 @@ fi
 # is absent it is appended; if the file doesn't exist it is created.
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
-ENV_FILE="$INSTALL_DIR/.env"
 
 upsert_env() {
     local key="$1"
@@ -215,7 +264,8 @@ upsert_env() {
         # Replace the existing line via a temp file (portable, no sed -i portability issues)
         local tmp
         tmp="$(mktemp "${file}.XXXXXX")"
-        grep -v "^${key}=" "$file" > "$tmp"
+        # grep exits 1 when the key was the file's only line.
+        { grep -v "^${key}=" "$file" || true; } > "$tmp"
         echo "${key}=${value}" >> "$tmp"
         mv "$tmp" "$file"
     else
@@ -252,13 +302,17 @@ info "Pulling Docker image..."
 # Fail fast with an actionable hint: the most common failure here is the image
 # not being publicly pullable. set -e would abort anyway, but with only Docker's
 # raw "denied"/network error and no pointer to the fix.
-if ! docker compose pull; then
-    error "Could not pull the Docker image (${IMAGE_REPO})."
+#
+# The tag is pulled explicitly (the shell environment overrides .env for Compose):
+# a previous run pinned a digest in .env, and a plain `docker compose pull` would
+# fetch that same digest again, so re-running the installer would never upgrade.
+if ! TOPIC_WATCH_IMAGE="${IMAGE_REPO}:${IMAGE_TAG}" docker compose pull; then
+    error "Could not pull the Docker image (${IMAGE_REPO}:${IMAGE_TAG})."
     echo ""
     echo "  Most likely the image is not publicly accessible, or ghcr.io is unreachable."
     echo "  - Check your network and that https://ghcr.io is reachable."
     echo "  - Maintainers: confirm the GHCR package visibility is set to Public."
-    echo "  - Pin a known release instead of latest: TOPIC_WATCH_REF=<tag> re-run this installer."
+    echo "  - Pin a known release instead of latest: set TOPIC_WATCH_REF=vX.Y.Z and re-run this installer."
     exit 1
 fi
 
@@ -267,19 +321,23 @@ fi
 # later restart (reboot, systemd, `docker compose up`) reruns this specific,
 # already-verified image instead of silently re-resolving the movable
 # "latest" tag to whatever the registry has by then. Skipped, not fatal, if
-# the digest can't be resolved — `up -d` then falls back to `:latest`.
-IMAGE_DIGEST="$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REPO}:latest" 2>/dev/null || true)"
+# the digest can't be resolved — this start then names the pulled tag itself, so
+# it cannot fall back to an older digest still recorded in .env.
+IMAGE_DIGEST="$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REPO}:${IMAGE_TAG}" 2>/dev/null || true)"
+info "Starting Topic Watch..."
 if [ -n "$IMAGE_DIGEST" ]; then
     upsert_env "TOPIC_WATCH_IMAGE" "$IMAGE_DIGEST" "${ENV_FILE}"
+    docker compose up -d
+else
+    TOPIC_WATCH_IMAGE="${IMAGE_REPO}:${IMAGE_TAG}" docker compose up -d
 fi
 
-info "Starting Topic Watch..."
-docker compose up -d
-
 # --- Wait for health check ---
+# Two minutes, like update.sh: a re-run is an upgrade, and the first start of a
+# new version backs up and migrates the database before it answers.
 info "Waiting for Topic Watch to start..."
 HEALTHY=0
-for i in $(seq 1 30); do
+for _ in $(seq 1 120); do
     if curl -sf "http://localhost:${PORT}/health" >/dev/null 2>&1; then
         HEALTHY=1
         break
@@ -320,7 +378,11 @@ DESKTOP_EOF
     # when you are not logged in. That is real persistence, so it is never
     # installed silently: want_autostart was decided by the question above, or by
     # TOPIC_WATCH_AUTOSTART, and defaults to "no" without a terminal.
-    if [ "$want_autostart" = "yes" ]; then
+    if [ "$want_autostart" = "yes" ] && ! systemctl --user show-environment &>/dev/null; then
+        # No systemd, or no user session bus (WSL, a container, a `su` shell).
+        # The app is already up, so this costs the autostart and nothing else.
+        warn "Boot autostart not installed: systemd user services are not available in this session."
+    elif [ "$want_autostart" = "yes" ]; then
         # Systemd user service. systemd requires an absolute ExecStart, and
         # docker is not at /usr/bin everywhere (Docker Desktop and several
         # distros put it under /usr/local/bin), so resolve it rather than
