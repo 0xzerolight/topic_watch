@@ -1426,11 +1426,13 @@ async def run_bounded_check(
     if topic.id is None:
         raise ValueError("Topic must have an ID")
     newest_before: int | None = None
+    baseline_read = False
     progress = _CheckProgress()
     progress_token = _check_progress.set(progress)
     try:
         with get_db(db_path) as conn:
             newest_before = max_check_result_id(conn, topic.id)
+        baseline_read = True
         return await asyncio.wait_for(
             check_topic(topic, settings, db_path=db_path, guard=guard),
             timeout=CHECK_TIMEOUT_SECONDS,
@@ -1453,7 +1455,7 @@ async def run_bounded_check(
             failure.notify_disposition = NotifyDisposition.ANALYSIS_FAILED
         try:
             with get_db(db_path) as conn:
-                newest = max_check_result_id(conn, topic.id)
+                newest = max_check_result_id(conn, topic.id) if baseline_read else None
                 committed = get_check_result(conn, newest) if newest is not None and newest != newest_before else None
             if committed is not None:
                 return committed

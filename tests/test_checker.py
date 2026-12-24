@@ -46,6 +46,7 @@ from app.crud import (
     list_knowledge_revision_headers,
     list_pending_notifications,
     llm_tokens_this_month,
+    max_check_result_id,
     release_stale_check_intent_claims,
     release_stale_notification_claims,
     update_topic,
@@ -4069,6 +4070,30 @@ class TestRunBoundedCheck:
         assert (caught.value.result.stage_error or "").startswith("pipeline_failed: check timed out")
         assert caught.value.result.notify_disposition is None
         assert db_conn.execute("SELECT analysis_attempts FROM articles").fetchone()[0] == 0
+
+    async def test_an_unreadable_baseline_does_not_pass_off_an_older_check(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        topic = _make_topic(db_conn, name="Locked")
+        older = await _commit_a_check_result(topic.id, db_path)
+        real, reads = max_check_result_id, []
+
+        def locked_once(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            reads.append(args)
+            if len(reads) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real(*args, **kwargs)
+
+        with (
+            patch("app.checker.max_check_result_id", side_effect=locked_once),
+            patch("app.checker.check_topic", new_callable=AsyncMock) as check,
+            pytest.raises(CheckRunFailed) as caught,
+        ):
+            await run_bounded_check(topic, _make_settings(), db_path=db_path)
+
+        check.assert_not_awaited()
+        assert caught.value.result.id != older.id
+        assert "database is locked" in (caught.value.result.stage_error or "")
 
     async def test_a_topic_deleted_mid_check_records_nothing(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
         """The rowid may already belong to another topic, so the row is fenced by generation."""
