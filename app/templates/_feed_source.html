@@ -4,7 +4,9 @@
 {% macro source_health(url, unchecked=("not-checked", "No health data yet — pending first check")) %}
 {%- if url in feed_health_map -%}
     {%- set fh = feed_health_map[url] -%}
-    {%- if fh.consecutive_failures == 0 -%}
+    {%- if fh.consecutive_failures == 0 and fh.last_error_at and (not fh.last_success_at or fh.last_error_at > fh.last_success_at) -%}
+        {{ feed_status("degraded", "The last fetch did not succeed; the next check tries again", "Awaiting retry") }}
+    {%- elif fh.consecutive_failures == 0 -%}
         {{ feed_status("healthy", "Healthy (%d fetches, %d failures)" % (fh.total_fetches, fh.total_failures)) }}
     {%- elif fh.consecutive_failures <= 2 -%}
         {{ feed_status("degraded", "Degraded (%d consecutive failures)" % fh.consecutive_failures) }}
