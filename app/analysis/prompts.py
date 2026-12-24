@@ -703,12 +703,17 @@ def build_knowledge_compress_messages(
     topic: Topic,
     max_tokens: int,
 ) -> list[dict]:
-    """Build chat messages for compressing an over-budget knowledge state."""
+    """Build chat messages for compressing an over-budget knowledge state.
+
+    Asks for three quarters of ``max_tokens``: a summary that fills the budget is
+    over it again at the next update, and each compression is another chance to
+    lose a fact. The caller still accepts anything up to the full budget.
+    """
     return [
         {
             "role": "system",
             "content": _KNOWLEDGE_COMPRESS_SYSTEM.format(
-                max_tokens=max_tokens,
+                max_tokens=max_tokens * 3 // 4,
                 rule_untrusted=_RULE_UNTRUSTED_DERIVED,
             ),
         },

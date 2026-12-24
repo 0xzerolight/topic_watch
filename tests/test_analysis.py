@@ -857,10 +857,13 @@ class TestBuildKnowledgeCompressMessages:
         assert messages[1]["role"] == "user"
         assert "Verbose old knowledge state" in messages[1]["content"]
 
-    def test_includes_max_tokens_budget(self) -> None:
+    def test_asks_for_three_quarters_of_the_budget(self) -> None:
+        """A summary compressed to exactly the budget is over it again at the next
+        update, so every later update paid for another compression."""
         topic = _make_topic()
-        messages = build_knowledge_compress_messages(current_summary="Summary.", topic=topic, max_tokens=1234)
-        assert "1234" in messages[0]["content"]
+        messages = build_knowledge_compress_messages(current_summary="Summary.", topic=topic, max_tokens=1000)
+        assert messages[0]["content"].count("750 tokens") == 2
+        assert "1000" not in messages[0]["content"]
 
     def test_system_message_preserves_facts_and_grounding(self) -> None:
         topic = _make_topic()
