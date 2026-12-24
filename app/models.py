@@ -404,7 +404,8 @@ class Topic(SQLiteModel):
     # ``exclude=True`` keeps it out of every ``model_dump`` (exports, API) and so
     # out of ``to_insert_dict``: only ``crud.set_topic_feed_token`` writes it, and
     # an edit carrying a stale Topic cannot revoke or resurrect a token.
-    feed_token: str | None = Field(default=None, exclude=True)
+    # ``repr=False`` keeps it out of a logged Topic.
+    feed_token: str | None = Field(default=None, exclude=True, repr=False)
 
     @field_validator("tags", mode="after")
     @classmethod

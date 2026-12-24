@@ -281,6 +281,11 @@ class TestTokenStaysPrivate:
         assert "/atom/***" in caplog.text
         assert "tok-1" not in caplog.text
 
+    def test_topic_repr(self, db_conn, topic) -> None:
+        loaded = crud.get_topic(db_conn, topic.id)
+        assert loaded is not None and loaded.feed_token == "tok-1"
+        assert "tok-1" not in repr(loaded)
+
     def test_redact_url(self) -> None:
         token = "A" * 43
         assert token not in redact_url(f"https://watch.example.com/atom/{token}.xml")
