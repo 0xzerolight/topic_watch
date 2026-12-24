@@ -228,6 +228,8 @@ fi
 # and, since the recorded digest was just advanced above, it must not leave
 # the deployment pointed at the new (possibly broken) image either.
 error "Health check failed after update!"
+# Shown now: the rollback replaces this container, and its logs go with it.
+docker compose logs --tail 50 || true
 if [ -z "$PREV_IMAGE" ]; then
     warn "No previously recorded image digest to roll back to."
     echo "  Check logs: cd ${INSTALL_DIR} && docker compose logs"

@@ -197,6 +197,8 @@ try {
     } else {
         # A failed update must not leave the install pointed at the new image.
         Write-Err "Health check failed after update!"
+        # Shown now: the rollback replaces this container, and its logs go with it.
+        & docker compose logs --tail 50 | Out-Host
         $logsHint = "  Check logs:    cd `"$InstallDir`"; docker compose logs"
         if (-not $previousImage) {
             Write-Warn "No previously recorded image digest to roll back to."

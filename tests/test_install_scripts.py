@@ -729,6 +729,15 @@ def test_rollback_does_not_write_through_a_symlink(host: Sandbox) -> None:
     assert host.database.read_text() == "user data"
 
 
+def test_failed_update_shows_the_logs_before_rolling_back(host: Sandbox) -> None:
+    """O7: the rollback replaces the container, and its logs go with it."""
+    host.seed_install()
+    result = host.sh("update.sh", FAKE_UNHEALTHY="new")
+    assert result.returncode == 1
+    assert f"logs of {_NEW}" in _output(result)
+    assert host.calls.index("docker compose logs --tail 50") < host.calls.index("docker compose stop")
+
+
 # --- install.ps1 ---
 
 
@@ -900,3 +909,11 @@ def test_ps1_update_leaves_a_hand_pinned_image_line_alone(host: Sandbox) -> None
     assert (host.install / "docker-compose.yml").read_text() == pinned
     assert "Updated:" not in _output(result)
     assert f"image: {_REPO}:1.5.0" in _output(result)
+
+
+@needs_pwsh
+def test_ps1_failed_update_shows_the_logs_before_rolling_back(host: Sandbox) -> None:
+    host.seed_install()
+    result = host.pwsh("update.ps1", FAKE_UNHEALTHY="new")
+    assert result.returncode == 1
+    assert host.calls.index("docker compose logs --tail 50") < host.calls.index("docker compose stop")
