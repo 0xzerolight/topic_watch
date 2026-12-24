@@ -22,7 +22,9 @@ from app.crud import (
     create_check_intents,
     create_check_result,
     create_knowledge_state,
+    create_notification_intents,
     create_topic,
+    create_webhook_intents,
     get_topic_by_name,
     list_article_headers_for_topic,
     max_check_result_id,
@@ -35,6 +37,8 @@ from app.models import (
     CheckResult,
     FeedMode,
     KnowledgeState,
+    PendingNotification,
+    PendingWebhook,
     Topic,
     TopicStatus,
 )
@@ -3278,6 +3282,89 @@ class TestNextCheckTime:
         for path in ("/", "/topics/search", f"/topics/{topic.id}/row?since=new"):
             html = (await client.get(path, headers={"HX-Request": "true"})).text
             assert 'data-note="Next check in 4h"' in html, path
+
+
+class TestDashboardWarnings:
+    """The dashboard says when alerts cannot reach the user, or checks are not running."""
+
+    @pytest.mark.parametrize(
+        ("notifications", "warned"),
+        [
+            (NotificationSettings(), True),
+            (NotificationSettings(urls=["json://localhost"]), False),
+            (NotificationSettings(webhook_urls=["https://hooks.example.com/x"]), False),
+        ],
+    )
+    async def test_missing_notification_target(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection, notifications: NotificationSettings, warned: bool
+    ) -> None:
+        app.dependency_overrides[get_settings] = lambda: _make_settings(notifications=notifications)
+        assert "No notification target is set up" not in (await client.get("/")).text  # nothing watched yet
+
+        topic = _make_topic(db_conn)
+        create_check_result(db_conn, CheckResult(topic_id=topic.id, has_new_info=True))
+        db_conn.commit()
+        dashboard = (await client.get("/")).text
+        assert ('href="/settings#notifications"' in dashboard) is warned
+        assert ("No target</span>" in (await client.get(f"/topics/{topic.id}")).text) is warned
+
+    async def test_settings_page_has_the_linked_section(self, client: httpx.AsyncClient) -> None:
+        assert 'id="notifications"' in (await client.get("/settings")).text
+
+    @pytest.mark.parametrize(
+        ("monitoring", "text"),
+        [
+            ("failing", "Scheduled checks are failing"),
+            ("stale", "Scheduled checks have stalled"),
+            ("stopped", "not running scheduled checks"),
+            ("starting", None),
+            ("ok", None),
+        ],
+    )
+    async def test_scheduler_state(self, client: httpx.AsyncClient, monitoring: str, text: str | None) -> None:
+        with patch("app.web.routers.dashboard.scheduler_health", return_value={"monitoring": monitoring}):
+            html = (await client.get("/")).text
+        assert ("alert-warning" in html) is (text is not None)
+        assert text is None or text in html
+
+    async def test_abandoned_deliveries_of_the_last_week_are_counted(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn)
+        now = datetime.now(UTC)
+        assert "abandoned" not in (await client.get("/")).text
+
+        for status, age in (("abandoned", 1), ("abandoned", 8), ("sent", 1)):
+            create_notification_intents(
+                db_conn,
+                [
+                    PendingNotification(
+                        topic_id=topic.id, title="t", body="b", url="json://x", created_at=now - timedelta(days=age)
+                    )
+                ],
+            )
+            db_conn.execute("UPDATE pending_notifications SET status = ? WHERE id = last_insert_rowid()", (status,))
+        assert "1 delivery abandoned in 7 days" in (await client.get("/")).text
+
+        create_webhook_intents(db_conn, [PendingWebhook(topic_id=topic.id, url="https://x.example")])
+        db_conn.execute("UPDATE pending_webhooks SET status = 'abandoned'")
+        assert "2 deliveries abandoned in 7 days" in (await client.get("/")).text
+
+    async def test_needs_attention_filter(self, client: httpx.AsyncClient, db_conn: sqlite3.Connection) -> None:
+        _make_topic(db_conn, name="Quiet One")
+        _make_topic(db_conn, name="Broken Research", status=TopicStatus.ERROR)
+        for name, check in {
+            "No Sources": {"stage_error": "sources_failed: x"},
+            "Unread News": {"has_new_info": True},
+        }.items():
+            create_check_result(db_conn, CheckResult(topic_id=_make_topic(db_conn, name=name).id, **check))
+        db_conn.commit()
+
+        html = (await client.get("/topics/search?status=attention")).text
+        assert set(re.findall(r'data-topic-name="([^"]*)"', html)) == {"Broken Research", "No Sources", "Unread News"}
+        html = (await client.get("/topics/search?status=attention&q=news")).text
+        assert re.findall(r'data-topic-name="([^"]*)"', html) == ["Unread News"]
+        assert '<option value="attention">' in (await client.get("/")).text
 
 
 class TestCheckProgress:

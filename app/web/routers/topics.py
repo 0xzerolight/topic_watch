@@ -323,6 +323,7 @@ async def topic_detail(
             "global_confidence_threshold": settings.min_confidence_threshold,
             "global_relevance_threshold": settings.min_relevance_threshold,
             "checking": topic.status is TopicStatus.READY and topic_id in await background.topic_ids_in_progress(conn),
+            "has_notification_target": bool(settings.notifications.urls or settings.notifications.webhook_urls),
             "latest_finding": latest_finding,
             "latest_novelty": stored_findings(latest_finding) if latest_finding else None,
             "next_check_at": next_check_at(topic, get_schedule_anchor(conn, topic_id), settings.check_interval_minutes),

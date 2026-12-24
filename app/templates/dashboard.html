@@ -7,6 +7,22 @@
 {% if msg %}
 <div class="alert alert-success" role="status">{{ msg }}</div>
 {% endif %}
+{% if monitoring in ("failing", "stale", "stopped") %}
+<div class="alert alert-warning">
+    {% if monitoring == "failing" %}
+    <strong>Scheduled checks are failing.</strong> <small>The last check cycle ended with an error. See the server logs.</small>
+    {% elif monitoring == "stale" %}
+    <strong>Scheduled checks have stalled.</strong> <small>No check cycle has finished recently. Restart Topic Watch if this stays.</small>
+    {% else %}
+    <strong>This process is not running scheduled checks.</strong> <small>That is normal if another Topic Watch process runs them. Otherwise restart Topic Watch.</small>
+    {% endif %}
+</div>
+{% endif %}
+{% if stats.total_topics and not has_notification_target %}
+<div class="alert alert-warning">
+    <strong>No notification target is set up.</strong> <small>New findings will only show up here. <a href="/settings#notifications">Add a target in Settings</a>.</small>
+</div>
+{% endif %}
 <div class="page-header masthead">
     <h1>Topics</h1>
     <div class="action-row">
@@ -48,7 +64,7 @@
     <div class="stat-card">
         <span class="card-kicker">Last notified</span>
         <span class="stat-value">{% if stats.last_notification_at %}{{ stats.last_notification_at | localtime(relative=true) }}{% else %}&mdash;{% endif %}</span>
-        <span class="stat-sub">most recent alert</span>
+        <span class="stat-sub">{% if abandoned_deliveries %}{{ abandoned_deliveries }} {{ "delivery" if abandoned_deliveries == 1 else "deliveries" }} abandoned in 7 days{% else %}most recent alert{% endif %}</span>
     </div>
 </div>
 {% if active_tag %}
@@ -93,6 +109,7 @@
             hx-target="#topic-list"
             hx-include="[name='q'],[name='tag']">
         <option value="all">All Statuses</option>
+        <option value="attention">Needs attention</option>
         <option value="new">New</option>
         <option value="ready">Ready</option>
         <option value="researching">Researching</option>

@@ -387,6 +387,8 @@
                     {# Rows written before the disposition column exists have nothing
                        recorded; the recompute is the only signal they carry. #}
                     <span title="Importance {{ check_importance }}/5 is below this topic's threshold of {{ topic.importance_threshold }}/5">Suppressed</span>
+                {% elif check.has_new_info and check.notification_intended and not has_notification_target %}
+                    <span title="No notification target is set up">No target</span>
                 {% else %}
                     -
                 {% endif %}

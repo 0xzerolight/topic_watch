@@ -7,6 +7,7 @@ from fastapi.responses import HTMLResponse
 
 from app.config import Settings
 from app.crud import (
+    count_abandoned_deliveries,
     get_dashboard_data,
     get_dashboard_stats,
     next_check_at,
@@ -98,6 +99,9 @@ async def dashboard(
             "all_tags": all_tags,
             "active_tag": tag,
             "stats": stats,
+            "abandoned_deliveries": count_abandoned_deliveries(conn),
+            "monitoring": scheduler_health()["monitoring"],
+            "has_notification_target": bool(settings.notifications.urls or settings.notifications.webhook_urls),
             "error": error,
             "msg": msg[:_MAX_DASHBOARD_MSG_LEN] if msg else None,
         },

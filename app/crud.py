@@ -383,6 +383,13 @@ def _search_canonical(text: str) -> str:
     return unicodedata.normalize("NFC", text).casefold()
 
 
+def _needs_attention(item: dict) -> bool:
+    last_check = item["last_check"]
+    return bool(
+        item["topic"].status is TopicStatus.ERROR or (last_check and last_check.sources_failing) or item["unseen_count"]
+    )
+
+
 def search_dashboard_data(
     conn: sqlite3.Connection,
     query: str | None = None,
@@ -394,11 +401,14 @@ def search_dashboard_data(
     description (AUG-103), NFC-normalized and casefolded on both sides so
     Unicode-equivalent and differently-cased text still matches, and trimmed
     of surrounding whitespace (AUG-337).
+
+    ``status`` is a topic status, or ``"attention"`` for the topics that want the
+    user: failed research, no working source, or findings not opened yet.
     """
     where_clauses = []
     params: list = []
 
-    if status:
+    if status and status != "attention":
         where_clauses.append("t.status = ?")
         params.append(status)
 
@@ -407,6 +417,8 @@ def search_dashboard_data(
         where_sql = " WHERE " + " AND ".join(where_clauses)
 
     rows = _query_dashboard_rows(conn, where_sql, params)
+    if status == "attention":
+        rows = [item for item in rows if _needs_attention(item)]
 
     query = query.strip() if query else None
     if query:
@@ -2011,6 +2023,17 @@ def get_all_topic_names(conn: sqlite3.Connection) -> set[str]:
 
 
 # --- Dashboard Stats ---
+
+
+def count_abandoned_deliveries(conn: sqlite3.Connection, days: int = 7) -> int:
+    """Notifications and webhooks of the last ``days`` days that ran out of retries."""
+    cutoff = to_db_utc(datetime.now(UTC) - timedelta(days=days))
+    row = conn.execute(
+        """SELECT (SELECT COUNT(*) FROM pending_notifications WHERE status = 'abandoned' AND created_at >= :cutoff)
+                + (SELECT COUNT(*) FROM pending_webhooks WHERE status = 'abandoned' AND created_at >= :cutoff)""",
+        {"cutoff": cutoff},
+    ).fetchone()
+    return int(row[0])
 
 
 def get_dashboard_stats(conn: sqlite3.Connection) -> DashboardStats:
