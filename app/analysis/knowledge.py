@@ -77,27 +77,29 @@ def topic_basis_hash(topic: Topic) -> str:
 
     Knowledge is an answer to a question the topic asks, and the question is
     editable: renaming a topic, rewriting its description, changing feed mode or
-    feed URLs, or adding a novelty instruction all change what the model is asked
-    to track. The stored summary carries no record of which question it answered,
-    so an edited topic keeps measuring novelty against a baseline assembled for
-    the old scope with nothing on screen saying so (TW-AUD-017). Recording this
-    on each revision makes the mismatch detectable.
+    feed URLs, setting a search query, or adding a novelty instruction all change
+    what the model is asked to track. The stored summary carries no record of
+    which question it answered, so an edited topic keeps measuring novelty
+    against a baseline assembled for the old scope with nothing on screen saying
+    so (TW-AUD-017). Recording this on each revision makes the mismatch
+    detectable.
 
     Deliberately excludes the numeric thresholds and the check interval: those
     change how results are filtered and when checks run, not what the knowledge
     is about. Feed URLs are sorted so reordering them is not a scope change.
     """
-    basis = json.dumps(
-        {
-            "name": topic.name,
-            "description": topic.description,
-            "feed_mode": topic.feed_mode.value,
-            "feed_urls": sorted(topic.feed_urls),
-            "novelty_instruction": topic.novelty_instruction or "",
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-    )
+    scope: dict[str, object] = {
+        "name": topic.name,
+        "description": topic.description,
+        "feed_mode": topic.feed_mode.value,
+        "feed_urls": sorted(topic.feed_urls),
+        "novelty_instruction": topic.novelty_instruction or "",
+    }
+    # Only when set: an always-present key would change the hash of every topic
+    # and flag every stored baseline as out of date.
+    if topic.search_query:
+        scope["search_query"] = topic.search_query
+    basis = json.dumps(scope, sort_keys=True, ensure_ascii=False)
     # Truncated: this is a change detector, not a security boundary. 16 hex chars
     # is 64 bits, far past any accidental collision across one install's topics.
     return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]

@@ -9,6 +9,7 @@ from app.scraping.providers import (
     NewsProvider,
     _build_search_query,
 )
+from app.scraping.routing import topic_owned_feed_urls
 
 
 class TestBuildSearchQuery:
@@ -32,6 +33,16 @@ class TestBuildSearchQuery:
         topic = Topic(name="Quantum Computing", description="   ")
         # description.split()[:6] returns [] for whitespace-only
         assert _build_search_query(topic) == "Quantum Computing"
+
+    def test_search_query_replaces_name_and_description(self) -> None:
+        topic = Topic(name="Game", description="release news", search_query='"elden ring" dlc')
+        assert _build_search_query(topic) == '"elden ring" dlc'
+
+    def test_every_provider_and_health_key_follows_the_search_query(self) -> None:
+        topic = Topic(name="Game", description="release news", search_query='"elden ring" dlc')
+        expected = [p.build_feed_url(topic) for p in (BingNewsProvider(), GoogleNewsProvider())]
+        assert all(quote_plus('"elden ring" dlc') in url and "Game" not in url for url in expected)
+        assert sorted(topic_owned_feed_urls(topic, "")) == sorted(expected)
 
 
 class TestBingNewsProvider:

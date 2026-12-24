@@ -674,6 +674,24 @@ class TestRevisionWritePath:
         topic.novelty_instruction = "Only rulings."
         assert topic_basis_hash(topic) != changed
 
+    def test_basis_hash_includes_a_search_query_only_when_set(self) -> None:
+        from app.analysis.knowledge import topic_basis_hash
+
+        topic = Topic(
+            name="AI Safety",
+            description="alignment research",
+            novelty_instruction="Only rulings.",
+            feed_urls=["https://b.example/f", "https://a.example/f"],
+        )
+        # Computed before search queries existed. Any other value would flag every
+        # stored baseline as out of date.
+        assert topic_basis_hash(topic) == "219e22fc683a92d8"
+
+        topic.search_query = "alignment"
+        first = topic_basis_hash(topic)
+        topic.search_query = "interpretability"
+        assert len({first, topic_basis_hash(topic), "219e22fc683a92d8"}) == 3
+
     async def test_stale_generation_appends_no_revision(self, db_conn: sqlite3.Connection) -> None:
         """AUG-164: topics.id is a recyclable rowid, so a revision written after a
         delete+recreate would land on the replacement topic's timeline. The
