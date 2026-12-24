@@ -21,6 +21,7 @@ from app.checker import (
 from app.config import LLMSettings, NotificationSettings, Settings
 from app.crud import (
     MAX_ANALYSIS_ATTEMPTS,
+    MAX_UNCONFIRMED_SENDS,
     apply_notification_outcome,
     claim_check_intent,
     claim_notification_intent,
@@ -2343,6 +2344,40 @@ class TestDeliveryIntentDurability:
         db_conn.commit()
         assert released == 1
         assert len(list_pending_notifications(db_conn)) == 1
+
+    @pytest.mark.parametrize("earlier_failures", [0, 4])
+    async def test_a_target_that_always_times_out_is_abandoned(
+        self, db_conn: sqlite3.Connection, earlier_failures: int
+    ) -> None:
+        """Every timed-out send may have been delivered, so the repeats are bounded.
+
+        Failures known to be failures do not use up that allowance: an alert that
+        was refused four times is not dropped at its first slow answer.
+        """
+        topic = _make_topic(db_conn)
+        create_pending_notification(
+            db_conn,
+            PendingNotification(
+                topic_id=topic.id, title="T", body="B", url="json://slow", retry_count=earlier_failures
+            ),
+        )
+        db_conn.commit()
+        sends = 0
+
+        async def timeout(title, body, url, timeout_s):  # noqa: ANN001
+            nonlocal sends
+            sends += 1
+            return NotificationDelivery(url=url, ok=False, error="timed out", timed_out=True)
+
+        with patch("app.checker.send_single_notification", side_effect=timeout):
+            for _ in range(MAX_UNCONFIRMED_SENDS + 3):
+                await retry_pending_notifications(db_conn, _make_settings())
+                db_conn.execute("UPDATE pending_notifications SET claimed_at = '2020-01-01T00:00:00+00:00'")
+                db_conn.commit()
+
+        assert sends == MAX_UNCONFIRMED_SENDS
+        assert PendingNotification(topic_id=1, title="T", body="B").max_retries > MAX_UNCONFIRMED_SENDS
+        assert db_conn.execute("SELECT status FROM pending_notifications").fetchone()["status"] == "abandoned"
 
     @pytest.mark.parametrize(
         ("error", "status"),

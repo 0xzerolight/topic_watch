@@ -809,6 +809,12 @@ class DashboardStats(BaseModel):
     last_notification_at: datetime | None = None
 
 
+# Failed attempts a delivery intent gets before it is abandoned. With the backoff
+# above, eight spans about two hours: long enough to outlive a channel's restart or
+# a short outage, where three gave up on the alert within minutes.
+DELIVERY_MAX_RETRIES = 8
+
+
 class DeliveryStatus(StrEnum):
     """Lifecycle of one delivery intent.
 
@@ -868,7 +874,7 @@ class PendingNotification(SQLiteModel):
     last_error: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     retry_count: int = 0
-    max_retries: int = 3
+    max_retries: int = DELIVERY_MAX_RETRIES
     claimed_at: str | None = None
     status: DeliveryStatus = DeliveryStatus.PENDING
     kind: NotificationKind = NotificationKind.NOVELTY
@@ -976,7 +982,7 @@ class PendingWebhook(SQLiteModel):
     payload: dict = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     retry_count: int = 0
-    max_retries: int = 3
+    max_retries: int = DELIVERY_MAX_RETRIES
     claimed_at: str | None = None
     status: DeliveryStatus = DeliveryStatus.PENDING
     claim_token: str | None = None

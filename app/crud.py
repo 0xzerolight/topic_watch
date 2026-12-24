@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 from app.models import (
+    DELIVERY_MAX_RETRIES,
     Article,
     CheckIntent,
     CheckIntentStatus,
@@ -1344,6 +1345,13 @@ def _live_claim_exclusion(live_tokens: Sequence[str]) -> tuple[str, list[str]]:
     return f" AND (claim_token IS NULL OR claim_token NOT IN ({placeholders}))", list(live_tokens)
 
 
+# How many sends with an unknown outcome one intent gets. Each of them may have
+# been delivered, so this is a bound on duplicate alerts, not on lost ones; it is
+# lower than ``PendingNotification.max_retries``, which counts sends that are known
+# to have failed and can be repeated without that risk.
+MAX_UNCONFIRMED_SENDS = 3
+
+
 def release_stale_notification_claims(
     conn: sqlite3.Connection,
     cutoff: str,
@@ -1356,6 +1364,13 @@ def release_stale_notification_claims(
     the queue self-healing; the claim token makes the original owner's late apply
     harmless if it ever comes back.
 
+    The release counts the attempt, because nothing else does: a target that takes
+    longer than the deadline but still delivers never gets an outcome applied, so
+    an uncounted re-arm repeated the same alert every ten minutes for good. The
+    first release also lowers ``max_retries`` so that ``MAX_UNCONFIRMED_SENDS`` is
+    the most this row can send without knowing the result, however many ordinary
+    failures came before; ``abandon_expired_notifications`` retires it at that cap.
+
     ``cutoff`` is wall clock because a claim from a process that no longer exists
     has to be recoverable, and no monotonic reading survives that process. A
     forward clock step therefore makes live claims look stale — so the sends this
@@ -1365,9 +1380,10 @@ def release_stale_notification_claims(
     """
     exclusion, params = _live_claim_exclusion(live_tokens)
     cursor = conn.execute(
-        "UPDATE pending_notifications SET status = 'pending', claimed_at = NULL, claim_token = NULL "
+        "UPDATE pending_notifications SET status = 'pending', claimed_at = NULL, claim_token = NULL, "
+        "max_retries = MIN(max_retries, retry_count + ?), retry_count = retry_count + 1 "
         f"WHERE status = 'sending' AND claimed_at IS NOT NULL AND claimed_at <= ?{exclusion}",  # noqa: S608 - placeholders only
-        [cutoff, *params],
+        [MAX_UNCONFIRMED_SENDS, cutoff, *params],
     )
     return cursor.rowcount
 
@@ -1445,7 +1461,7 @@ def create_pending_webhook(
     url: str,
     payload: dict,
     check_result_id: int | None = None,
-    max_retries: int = 3,
+    max_retries: int = DELIVERY_MAX_RETRIES,
 ) -> int:
     """Insert a single webhook delivery intent. Returns the new row id."""
     intent = PendingWebhook(

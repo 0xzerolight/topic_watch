@@ -18,7 +18,7 @@ from app.crud import (
     list_pending_webhooks,
     release_stale_webhook_claims,
 )
-from app.models import Topic, TopicStatus, to_db_utc
+from app.models import DELIVERY_MAX_RETRIES, Topic, TopicStatus, to_db_utc
 from app.url_validation import ResolverSaturatedError, _Destination
 from app.webhooks import (
     WebhookOutcome,
@@ -586,7 +586,7 @@ class TestWebhookRetryQueue:
         with patch("app.webhooks.send_webhook", return_value=_fail(status=500, error="HTTP 500")):
             await _deliver(db_conn, topic.id, settings)
 
-        for _ in range(4):
+        for _ in range(DELIVERY_MAX_RETRIES):
             db_conn.execute("UPDATE pending_webhooks SET next_attempt_at = NULL")
             db_conn.commit()
             with patch("app.webhooks.send_webhook", new_callable=AsyncMock, return_value=_fail(status=503)):
@@ -595,7 +595,7 @@ class TestWebhookRetryQueue:
         assert list_pending_webhooks(db_conn) == []
         row = db_conn.execute("SELECT status, retry_count FROM pending_webhooks").fetchone()
         assert row["status"] == "abandoned"
-        assert row["retry_count"] == 3
+        assert row["retry_count"] == DELIVERY_MAX_RETRIES
 
     async def test_terminal_status_abandons_without_retry(self, db_conn: sqlite3.Connection) -> None:
         """AUG-324: a 422 will still be a 422; do not burn the retry budget on it."""

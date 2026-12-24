@@ -985,7 +985,7 @@ def test_late_notification_apply_with_a_stale_token_is_a_noop(db_conn: sqlite3.C
 
     row = db_conn.execute("SELECT retry_count, claim_token FROM pending_notifications WHERE id = ?", (n.id,)).fetchone()
     assert row is not None
-    assert row["retry_count"] == 0
+    assert row["retry_count"] == 1  # the stale release's own count; neither late apply added to it
     assert row["claim_token"] == second_owner
 
 
