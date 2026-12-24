@@ -45,13 +45,16 @@ upsert_env() {
     chmod 600 "$file"
 }
 
-# Read a KEY's value out of .env, or print nothing if absent/missing. Quotes are
-# Compose syntax, not part of the value.
+# Read a KEY's value out of .env, or print nothing if absent/missing. Quotes and
+# an inline comment are Compose syntax, not part of the value.
 read_env() {
     local key="$1"
     local file="$2"
     [ -f "$file" ] || return 0
-    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | tr -d "\"'\r" || true
+    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | tr -d '\r' | sed -E \
+        -e 's/^[[:space:]]*"([^"]*)".*$/\1/' -e t \
+        -e "s/^[[:space:]]*'([^']*)'.*\$/\1/" -e t \
+        -e 's/(^|[[:space:]]+)#.*$//' -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//' || true
 }
 
 # Print the digest reference of the image the current container was created from,
@@ -69,7 +72,7 @@ running_image() {
 wait_healthy() {
     info "Waiting for health check..."
     for _ in $(seq 1 120); do
-        if curl -sf --max-time 5 "http://localhost:${PORT}/health" >/dev/null 2>&1; then
+        if curl -sf --noproxy '*' --max-time 5 "http://${PROBE_HOST}:${PORT}/health" >/dev/null 2>&1; then
             return 0
         fi
         sleep 1
@@ -127,6 +130,13 @@ cd "$INSTALL_DIR"
 # of what it actually published.
 PORT="${TOPIC_WATCH_PORT:-$(read_env TOPIC_WATCH_PORT "$ENV_FILE")}"
 PORT="${PORT:-8000}"
+BIND_ADDR="${TOPIC_WATCH_BIND_ADDR:-$(read_env TOPIC_WATCH_BIND_ADDR "$ENV_FILE")}"
+# Where /health answers from this machine: a port published on one LAN address does
+# not answer on localhost.
+case "$BIND_ADDR" in
+    ""|0.0.0.0|127.0.0.1) PROBE_HOST="localhost" ;;
+    *)                    PROBE_HOST="$BIND_ADDR" ;;
+esac
 
 # --- Show current version ---
 # </dev/null, here and below: `docker compose exec` forwards its stdin, and under

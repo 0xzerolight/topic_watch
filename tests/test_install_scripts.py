@@ -497,6 +497,29 @@ def test_install_autostart_without_a_user_systemd(host: Sandbox) -> None:
     assert "Topic Watch is running!" in result.stdout
 
 
+def test_install_waits_on_the_bind_address(host: Sandbox) -> None:
+    """O2: a port published on one LAN address does not answer on localhost."""
+    host.seed_install()
+    host.lan_only()
+    result = host.sh("install.sh")
+    assert result.returncode == 0, _output(result)
+    assert host.dotenv()["TOPIC_WATCH_BIND_ADDR"] == "192.168.1.20"
+    probes = [call for call in host.calls if call.endswith("/health")]
+    assert probes
+    assert all("--noproxy *" in call for call in probes)
+
+
+@pytest.mark.parametrize("value", ["8123 # mine", "8123\t#mine", '"8123" # mine', "'8123'", " 8123 "])
+@pytest.mark.parametrize("script", ["install.sh", "update.sh"])
+def test_env_values_are_read_as_compose_reads_them(host: Sandbox, script: str, value: str) -> None:
+    """O2: Compose drops quotes, surrounding space and an inline comment."""
+    host.seed_install()
+    host.env_file.write_text(f"TOPIC_WATCH_PORT={value}\nTOPIC_WATCH_BIND_ADDR= # default\n")
+    result = host.sh(script)
+    assert result.returncode == 0, _output(result)
+    assert any(call.endswith("http://localhost:8123/health") for call in host.calls)
+
+
 @pytest.mark.parametrize("script", ["install.sh", "update.sh"])
 def test_env_file_without_a_final_newline(host: Sandbox, script: str) -> None:
     """O3: an appended setting must not join the last line."""
@@ -638,6 +661,18 @@ def test_update_one_line_env_file(host: Sandbox) -> None:
     assert host.env_file.read_text() == f"TOPIC_WATCH_IMAGE={_NEW}\n"
 
 
+def test_update_waits_on_the_bind_address(host: Sandbox) -> None:
+    """O2: probing localhost made every update of a LAN-bound install roll back."""
+    host.seed_install()
+    host.lan_only()
+    result = host.sh("update.sh")
+    assert result.returncode == 0, _output(result)
+    assert host.running == _NEW
+    probes = [call for call in host.calls if call.endswith("/health")]
+    assert probes
+    assert all("--noproxy *" in call for call in probes)
+
+
 # --- install.ps1 ---
 
 
@@ -695,6 +730,15 @@ def test_ps1_install_failure_keeps_the_users_window_open(host: Sandbox, failure:
     assert "FAILED" in result.stdout
     assert "SESSION ALIVE" in result.stdout
     assert "running!" not in result.stdout
+
+
+@needs_pwsh
+def test_ps1_install_waits_on_the_bind_address(host: Sandbox) -> None:
+    host.seed_install()
+    host.lan_only()
+    result = host.pwsh("install.ps1")
+    assert result.returncode == 0, _output(result)
+    assert host.dotenv()["TOPIC_WATCH_BIND_ADDR"] == "192.168.1.20"
 
 
 # --- update.ps1 ---
@@ -767,3 +811,12 @@ def test_ps1_update_failed_pull_changes_nothing(host: Sandbox) -> None:
     assert result.returncode == 1
     assert host.running == _OLD
     assert host.env_file.read_text() == before
+
+
+@needs_pwsh
+def test_ps1_update_waits_on_the_bind_address(host: Sandbox) -> None:
+    host.seed_install()
+    host.lan_only()
+    result = host.pwsh("update.ps1")
+    assert result.returncode == 0, _output(result)
+    assert host.running == _NEW

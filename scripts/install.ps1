@@ -30,12 +30,15 @@ $ImageTag = if ($Branch -match '^v\d+\.\d+\.\d+$') { $Branch.Substring(1) } else
 $InstallDir = if ($env:TOPIC_WATCH_DIR) { $env:TOPIC_WATCH_DIR } else { Join-Path $env:LOCALAPPDATA "TopicWatch" }
 $EnvFile = Join-Path $InstallDir ".env"
 
-# Read a key's value out of .env, or $null if absent. Quotes are Compose syntax,
-# not part of the value.
+# Read a key's value out of .env, or $null if absent. Quotes and an inline
+# comment are Compose syntax, not part of the value.
 function Get-EnvVar($key, $file) {
     if (-not (Test-Path $file)) { return $null }
     $line = Get-Content $file | Where-Object { $_ -match "^$([regex]::Escape($key))=" } | Select-Object -First 1
-    if ($line) { return ($line -split '=', 2)[1].Trim('"', "'") }
+    if (-not $line) { return $null }
+    $value = ($line -split '=', 2)[1]
+    if ($value -match '^\s*(["''])(.*?)\1') { return $Matches[2] }
+    return ($value -replace '(^|\s+)#.*$', '').Trim()
 }
 
 # A re-run keeps the answers a previous run saved to .env; the environment still
@@ -259,10 +262,13 @@ try {
 # Two minutes, like update.ps1: a re-run is an upgrade, and the first start of a new
 # version backs up and migrates the database before it answers.
 Write-Info "Waiting for Topic Watch to start..."
+# Where /health answers from this machine: a port published on one LAN address does
+# not answer on localhost.
+$ProbeHost = if ($BindAddr -in @($null, "", "0.0.0.0", "127.0.0.1")) { "localhost" } else { $BindAddr }
 $healthy = $false
 for ($i = 0; $i -lt 120; $i++) {
     try {
-        $response = Invoke-WebRequest -Uri "http://localhost:$Port/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction SilentlyContinue
+        $response = Invoke-WebRequest -Uri "http://${ProbeHost}:$Port/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction SilentlyContinue
         if ($response.StatusCode -eq 200) {
             $healthy = $true
             break

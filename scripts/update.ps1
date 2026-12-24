@@ -18,12 +18,15 @@ function Write-Info($msg)  { Write-Host "[+] $msg" -ForegroundColor Green }
 function Write-Warn($msg)  { Write-Host "[!] $msg" -ForegroundColor Yellow }
 function Write-Err($msg)   { Write-Host "[x] $msg" -ForegroundColor Red }
 
-# Read a key's value out of .env, or $null if absent. Quotes are Compose syntax,
-# not part of the value.
+# Read a key's value out of .env, or $null if absent. Quotes and an inline
+# comment are Compose syntax, not part of the value.
 function Get-EnvVar($key, $file) {
     if (-not (Test-Path $file)) { return $null }
     $line = Get-Content $file | Where-Object { $_ -match "^$([regex]::Escape($key))=" } | Select-Object -First 1
-    if ($line) { return ($line -split '=', 2)[1].Trim('"', "'") }
+    if (-not $line) { return $null }
+    $value = ($line -split '=', 2)[1]
+    if ($value -match '^\s*(["''])(.*?)\1') { return $Matches[2] }
+    return ($value -replace '(^|\s+)#.*$', '').Trim()
 }
 
 function Set-EnvVar($key, $value, $file) {
@@ -74,7 +77,7 @@ function Wait-Healthy {
     Write-Info "Waiting for health check..."
     for ($i = 0; $i -lt 120; $i++) {
         try {
-            $response = Invoke-WebRequest -Uri "http://localhost:$Port/health" -UseBasicParsing -TimeoutSec 5
+            $response = Invoke-WebRequest -Uri "http://${ProbeHost}:$Port/health" -UseBasicParsing -TimeoutSec 5
             if ($response.StatusCode -eq 200) { return $true }
         } catch {}
         Start-Sleep -Seconds 1
@@ -118,6 +121,10 @@ if (-not (Test-Path $ComposeFile)) {
 
 $Port = if ($env:TOPIC_WATCH_PORT) { $env:TOPIC_WATCH_PORT } else { Get-EnvVar "TOPIC_WATCH_PORT" $EnvFile }
 if (-not $Port) { $Port = "8000" }
+$BindAddr = if ($env:TOPIC_WATCH_BIND_ADDR) { $env:TOPIC_WATCH_BIND_ADDR } else { Get-EnvVar "TOPIC_WATCH_BIND_ADDR" $EnvFile }
+# Where /health answers from this machine: a port published on one LAN address does
+# not answer on localhost.
+$ProbeHost = if ($BindAddr -in @($null, "", "0.0.0.0", "127.0.0.1")) { "localhost" } else { $BindAddr }
 
 Push-Location $InstallDir
 try {

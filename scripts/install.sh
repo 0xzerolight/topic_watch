@@ -34,12 +34,16 @@ INSTALL_DIR="${TOPIC_WATCH_DIR:-$HOME/topic-watch}"
 ENV_FILE="$INSTALL_DIR/.env"
 
 # Read a KEY's value out of .env, or print nothing if absent/missing (mirrors
-# scripts/update.sh). Quotes are Compose syntax, not part of the value.
+# scripts/update.sh). Quotes and an inline comment are Compose syntax, not part of
+# the value.
 read_env() {
     local key="$1"
     local file="$2"
     [ -f "$file" ] || return 0
-    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | tr -d "\"'\r" || true
+    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | tr -d '\r' | sed -E \
+        -e 's/^[[:space:]]*"([^"]*)".*$/\1/' -e t \
+        -e "s/^[[:space:]]*'([^']*)'.*\$/\1/" -e t \
+        -e 's/(^|[[:space:]]+)#.*$//' -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//' || true
 }
 
 # A re-run keeps the answers a previous run saved to .env; the environment still
@@ -338,9 +342,15 @@ fi
 # Two minutes, like update.sh: a re-run is an upgrade, and the first start of a
 # new version backs up and migrates the database before it answers.
 info "Waiting for Topic Watch to start..."
+# Where /health answers from this machine: a port published on one LAN address does
+# not answer on localhost.
+case "$BIND_ADDR" in
+    ""|0.0.0.0|127.0.0.1) PROBE_HOST="localhost" ;;
+    *)                    PROBE_HOST="$BIND_ADDR" ;;
+esac
 HEALTHY=0
 for _ in $(seq 1 120); do
-    if curl -sf "http://localhost:${PORT}/health" >/dev/null 2>&1; then
+    if curl -sf --noproxy '*' "http://${PROBE_HOST}:${PORT}/health" >/dev/null 2>&1; then
         HEALTHY=1
         break
     fi
