@@ -47,6 +47,8 @@ notifications:
     # - "discord://webhook_id/webhook_token"
     # - "tgram://bot_token/chat_id"
     # - "slack://token_a/token_b/token_c/channel"
+    # A tag in front lets a topic send only its more important findings there:
+    # - "phone=ntfy://your-topic-name"
 
   # Custom webhook URLs for JSON POST notifications
   # Each URL receives a POST with JSON body:

@@ -81,7 +81,7 @@ from app.models import (
     next_attempt_at,
     to_db_utc,
 )
-from app.notifications import format_notification, redact_url, send_single_notification
+from app.notifications import format_notification, redact_url, route_targets, send_single_notification
 from app.scraping import FetchResult, all_sources_failed, fetch_new_articles_for_topic, published_cutoff
 from app.web.state import _checking_state, live_claim, live_claim_tokens
 from app.webhooks import build_webhook_intents, deliver_webhook_intents, retry_pending_webhooks
@@ -731,7 +731,9 @@ async def _check_topic_inner(
     webhook_intents: list[PendingWebhook] = []
     if should_notify and notification is not None:
         title, body = notification
-        intents = build_notification_intents(title, body, settings, topic_id)
+        intents = build_notification_intents(
+            title, body, settings, topic_id, rules=topic.notify_rules, importance=novelty.importance
+        )
         webhook_intents = build_webhook_intents(topic.name, novelty, settings, topic_id)
 
     outcome = CheckOutcome(
@@ -1015,13 +1017,17 @@ def build_notification_intents(
     kind: NotificationKind = NotificationKind.NOVELTY,
     latch_value: str | None = None,
     check_result_id: int | None = None,
+    rules: dict[str, int] | None = None,
+    importance: int | None = None,
 ) -> list[PendingNotification]:
-    """One unsaved delivery intent per configured Apprise target. Pure.
+    """One unsaved delivery intent per Apprise target the message goes to. Pure.
 
     Pure so the intents can be built with no connection open and handed to the
     transaction that commits them alongside the state change they announce.
     ``kind`` and ``latch_value`` are what let a heartbeat transition revoke a
     superseded message instead of sending it after the event it contradicts.
+    ``rules`` and ``importance`` route a finding (``route_targets``); without them the
+    message goes to every target.
     """
     return [
         PendingNotification(
@@ -1033,7 +1039,7 @@ def build_notification_intents(
             kind=kind,
             latch_value=latch_value,
         )
-        for url in settings.notifications.urls
+        for url in route_targets(settings.notifications.urls, rules or {}, importance)
     ]
 
 

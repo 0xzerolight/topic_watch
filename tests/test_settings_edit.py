@@ -797,6 +797,32 @@ class TestDeliveryUrlMasking:
         assert app.state.settings.notifications.urls == [self._SECRET_APPRISE, "discord://id/other-token"]
         assert app.state.settings.notifications.webhook_urls == [self._SECRET_WEBHOOK]
 
+    async def test_a_tag_stays_visible_and_survives_an_untouched_save(self, client: httpx.AsyncClient) -> None:
+        app.state.settings = _make_settings(notifications=NotificationSettings(urls=[f"phone={self._SECRET_APPRISE}"]))
+        page = (await client.get("/settings")).text
+        assert "phone=ntfy://**** [1]" in page
+        assert "s3cr3t-token" not in page
+        assert "To send only important findings somewhere" in page
+
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            await client.post("/settings", data=valid_form_data(notification_urls="phone=ntfy://**** [1]"))
+        assert app.state.settings.notifications.urls == [f"phone={self._SECRET_APPRISE}"]
+
+    @pytest.mark.parametrize(
+        ("submitted", "saved"),
+        [
+            ("desk=ntfy://**** [1]", "desk=ntfy://user:s3cr3t-token@ntfy.example.com/alerts"),
+            ("ntfy://**** [1]", "ntfy://user:s3cr3t-token@ntfy.example.com/alerts"),
+        ],
+    )
+    async def test_a_tag_can_change_without_retyping_the_url(
+        self, client: httpx.AsyncClient, submitted: str, saved: str
+    ) -> None:
+        app.state.settings = _make_settings(notifications=NotificationSettings(urls=[f"phone={self._SECRET_APPRISE}"]))
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            await client.post("/settings", data=valid_form_data(notification_urls=submitted))
+        assert app.state.settings.notifications.urls == [saved]
+
     async def test_deleting_a_masked_line_removes_that_target(self, client: httpx.AsyncClient) -> None:
         self._with_targets()
         with patch("app.web.routers.settings.save_settings_to_yaml"):

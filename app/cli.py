@@ -378,6 +378,8 @@ def _render_config(settings: Settings) -> list[str]:
     key via a *denylist* (``_SECRET_CONFIG_KEYS``), so a newly-added setting is
     surfaced automatically rather than silently dropped from bug reports.
     """
+    from app.notifications import split_target
+
     lines: list[str] = []
     llm = settings.llm
     lines.append(f"  llm.model: {llm.model or '(unset)'}")
@@ -398,7 +400,7 @@ def _render_config(settings: Settings) -> list[str]:
         lines.append(f"  exa.base_url: {redact_url(exa.base_url)}")
 
     for label, urls in (
-        ("notifications.urls", settings.notifications.urls),
+        ("notifications.urls", [split_target(line)[1] for line in settings.notifications.urls]),
         ("notifications.webhook_urls", settings.notifications.webhook_urls),
     ):
         if urls:

@@ -6,6 +6,7 @@ come from the application settings (Apprise URL format).
 
 import asyncio
 import logging
+import re
 from urllib.parse import urlparse, urlunparse
 
 import apprise
@@ -19,7 +20,7 @@ from app.config import Settings
 # scheme+host form against secret leakage. Re-exported so existing
 # ``from app.notifications import redact_url`` call sites keep working.
 from app.log_redaction import redact_url as redact_url
-from app.models import NotificationDelivery
+from app.models import NOTIFY_TAG_PATTERN, NotificationDelivery
 from app.url_validation import validate_outbound_url
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,37 @@ _GENERIC_HTTP_SCHEMES: dict[str, str] = {
     "xml": "http",
     "xmls": "https",
 }
+
+
+# ``tag=url``. A real Apprise URL is never read as tagged: it has a ``:`` before any
+# ``=`` of its own, and the tag grammar has no ``:``.
+_TAGGED_TARGET = re.compile(rf"\s*({NOTIFY_TAG_PATTERN.pattern})\s*=\s*(.*)")
+
+
+def split_target(line: str) -> tuple[str | None, str]:
+    """Split a ``notifications.urls`` line into its optional tag and the bare Apprise URL.
+
+    Every reader of that list goes through here: with the tag still on it, the line
+    is not a URL.
+    """
+    match = _TAGGED_TARGET.fullmatch(line)
+    return (match[1], match[2]) if match else (None, line)
+
+
+def route_targets(lines: list[str], rules: dict[str, int], importance: int | None) -> list[str]:
+    """The bare URLs a finding of ``importance`` goes to, under a topic's ``notify_rules``.
+
+    A rule is the lowest importance its tag receives. An untagged target, and a tag
+    without a rule, receive everything. ``importance=None`` is a message without a
+    rating, such as an outage alert, and goes to every target. So does a finding the
+    rules would send nowhere: they pick a channel, they do not mute the topic.
+    """
+    targets = [split_target(line) for line in lines]
+    chosen = [
+        url for tag, url in targets if tag is None or importance is None or importance >= rules.get(tag, importance)
+    ]
+    # Two tags can name the same URL, which still gets one message.
+    return list(dict.fromkeys(chosen or [url for _, url in targets]))
 
 
 def _generic_http_target(url: str) -> str | None:
@@ -358,7 +390,7 @@ async def send_notification_per_url(
         One NotificationDelivery per attempted URL (empty if none configured).
         Never raises.
     """
-    urls = [url] if url is not None else list(settings.notifications.urls)
+    urls = [url] if url is not None else [split_target(line)[1] for line in settings.notifications.urls]
     if not urls:
         logger.debug("No notification URLs configured, skipping notification")
         return []

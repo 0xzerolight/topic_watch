@@ -120,6 +120,11 @@ class TestCmdDoctor:
         assert "(from env)" in out
         assert "SECRETVALUE" not in out
 
+    def test_a_tagged_target_is_counted_by_its_scheme(self, capsys: pytest.CaptureFixture[str]) -> None:
+        urls = ["phone=pover://USERKEY@APPTOKEN", "pover://OTHER@TOKEN"]
+        s = _make_settings(notifications=NotificationSettings(urls=urls), db_path="/nonexistent/x.db")
+        assert "notifications.urls: 2 (pover x2)" in self._run(s, capsys)
+
     def test_notification_urls_scheme_count_only_no_leak(self, capsys: pytest.CaptureFixture[str]) -> None:
         urls = ["slack://TokenA/TokenB/TokenC", "pover://USERKEY@APPTOKEN", "https://ntfy.sh/shh"]
         s = _make_settings(notifications=NotificationSettings(urls=urls), db_path="/nonexistent/x.db")

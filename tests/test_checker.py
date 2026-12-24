@@ -1583,6 +1583,47 @@ class TestImportanceThreshold:
         mock_send.assert_called_once()
 
 
+class TestNotifyRouting:
+    """``Topic.notify_rules`` decides which tagged targets a finding reaches."""
+
+    URLS = ("json://all.example.com", "phone=json://phone.example.com")
+
+    @pytest.mark.parametrize(
+        ("rules", "importance", "expected"),
+        [
+            ({"phone": 4}, 3, ["json://all.example.com"]),
+            ({"phone": 4}, 4, ["json://all.example.com", "json://phone.example.com"]),
+            ({}, 1, ["json://all.example.com", "json://phone.example.com"]),
+        ],
+    )
+    async def test_a_finding_reaches_the_targets_its_importance_allows(
+        self, db_conn: sqlite3.Connection, rules: dict[str, int], importance: int, expected: list[str]
+    ) -> None:
+        topic = _make_topic(db_conn, notify_rules=rules)
+        settings = _make_settings(notifications=NotificationSettings(urls=list(self.URLS)))
+        novelty = NoveltyResult(has_new_info=True, summary="x", confidence=0.9, relevance=0.9, importance=importance)
+
+        result, *_ = await TestImportanceThreshold()._run(db_conn, topic, novelty, settings)
+
+        # The row holds the bare URL: the drain that sends it knows nothing of tags.
+        assert [row["url"] for row in _intent_rows(db_conn, topic.id)] == expected
+        assert result.notification_sent is True
+
+    async def test_an_outage_and_its_recovery_ignore_the_rules(self, db_conn: sqlite3.Connection) -> None:
+        topic = _make_topic(db_conn, notify_rules={"phone": 5})
+        settings = _make_settings(silence_heartbeat_checks=3, notifications=NotificationSettings(urls=list(self.URLS)))
+        send = _heartbeat_sender()
+        for _ in range(3):
+            await TestSilenceHeartbeatPipeline()._failing_check(db_conn, topic, send, settings=settings)
+        await TestSilenceHeartbeatPipeline()._healthy_empty_check(db_conn, topic, send, settings=settings)
+
+        urls = ["json://all.example.com", "json://phone.example.com"]
+        assert [(row["kind"], row["url"]) for row in _intent_rows(db_conn, topic.id)] == [
+            *(("heartbeat_alert", url) for url in urls),
+            *(("heartbeat_recovery", url) for url in urls),
+        ]
+
+
 class TestCheckResultTokens:
     """check_results record the summed analysis + knowledge tokens."""
 

@@ -140,6 +140,7 @@
             <textarea id="notification_urls" name="notification_urls" rows="4"{{ lock('notification_urls') }}
                       placeholder="ntfy://my-topic&#10;discord://webhook-id/token">{{ form.notification_urls if form else (masked_notification_urls | join('\n')) }}</textarea>
             <small class="help">Saved URLs are masked because they carry tokens. Leave a masked line alone to keep it, delete it to remove that target, or type a full URL over it to replace it.</small>
+            <small class="help">To send only important findings somewhere, put a tag in front of its URL, like <code>phone=ntfy://my-topic</code>, and give that tag a minimum importance in a topic's settings. Tags use lowercase letters, digits, <code>-</code> and <code>_</code>.</small>
         </div>
 
         <div class="field-group">
