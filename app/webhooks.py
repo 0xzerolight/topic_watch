@@ -1,8 +1,9 @@
 """Custom webhook delivery for Topic Watch.
 
 Sends structured JSON payloads to arbitrary HTTP endpoints when new information
-is found, or when a topic's sources or analysis stop or resume working, complementing
-the Apprise notifications. ``event`` in the payload tells the two apart.
+is found, when a topic's sources or analysis stop or resume working, or when the
+monthly LLM token limit is reached, complementing the Apprise notifications.
+``event`` in the payload tells them apart.
 
 Delivery is intent-based: a per-target row is committed inside the check's
 durable transaction before any POST is attempted, and the send is a separate
@@ -294,6 +295,26 @@ def build_heartbeat_webhook_intents(
             kind=kind,
             latch_value=latch_value,
         )
+        for url in settings.notifications.webhook_urls
+    ]
+
+
+def build_llm_budget_webhook_intents(message: str, settings: Settings, topic_id: int) -> list[PendingWebhook]:
+    """One unsaved delivery intent per webhook target for the monthly token limit. Pure.
+
+    ``topic_id`` only files the row, which has to belong to a topic. The payload names
+    none, because the limit is not about one.
+    """
+    payload = {
+        "event": NotificationKind.LLM_BUDGET.value,
+        "topic_id": None,
+        "check_result_id": None,
+        "topic": None,
+        "summary": message,
+        "timestamp": datetime.now(UTC).isoformat(),
+    }
+    return [
+        PendingWebhook(topic_id=topic_id, url=url, payload=payload, kind=NotificationKind.LLM_BUDGET)
         for url in settings.notifications.webhook_urls
     ]
 

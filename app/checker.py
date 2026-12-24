@@ -99,6 +99,7 @@ from app.scraping import FetchResult, all_sources_failed, fetch_new_articles_for
 from app.web.state import _checking_state, live_claim, live_claim_tokens
 from app.webhooks import (
     build_heartbeat_webhook_intents,
+    build_llm_budget_webhook_intents,
     build_webhook_intents,
     deliver_webhook_intents,
     retry_pending_webhooks,
@@ -1655,11 +1656,11 @@ def llm_budget_reached(conn: sqlite3.Connection, settings: Settings) -> bool:
 
 
 def _queue_llm_budget_alert(conn: sqlite3.Connection, settings: Settings) -> None:
-    """Record the month's one "limit reached" message for every notification target.
+    """Record the month's one "limit reached" message for every notification and webhook target.
 
     Latch and delivery intents are one commit, and the retry drain does the sending.
-    As with the Silence Heartbeat, no configured target means the latch stays open
-    for one added later in the month (AUG-130).
+    With no target configured the latch is taken all the same: the dashboard banner
+    says it for as long as it is true, and the scheduler stops asking every minute.
 
     A delivery row must belong to a topic, so this one borrows the first. Deleting
     that topic before the message left would take the message with it.
@@ -1681,8 +1682,9 @@ def _queue_llm_budget_alert(conn: sqlite3.Connection, settings: Settings) -> Non
         topic.id,
         kind=NotificationKind.LLM_BUDGET,
     )
-    if intents and claim_llm_budget_alert(conn, datetime.now(UTC)):
+    if claim_llm_budget_alert(conn, datetime.now(UTC)):
         create_notification_intents(conn, intents)
+        create_webhook_intents(conn, build_llm_budget_webhook_intents(body, settings, topic.id))
         logger.warning("Monthly LLM token limit reached; scheduled checks are paused until next month")
     conn.commit()
 

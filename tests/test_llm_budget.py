@@ -32,6 +32,7 @@ from app.models import Article, CheckResult, NotificationDelivery, Topic, TopicS
 from app.scheduler import _init_new_topics, _scheduled_check
 from app.scraping import FetchResult
 from app.web.dependencies import get_db_conn, get_settings
+from app.webhooks import WebhookOutcome
 
 _ARTICLE = Article(id=1, topic_id=1, title="T", url="https://example.com/a", content_hash="h", source_feed="f")
 
@@ -356,13 +357,42 @@ class TestScheduledGate:
         await self._tick(_make_settings(), db_path, send)
         assert send.await_count == 2
 
-    async def test_without_a_target_the_alert_waits_for_one(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+    async def test_webhooks_get_the_alert_too(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        _make_topic(db_conn)
+        _spend(db_conn, 1234)
+        settings = _make_settings(
+            notifications=NotificationSettings(webhook_urls=["https://h.example/hook"]),
+            public_url="https://watch.example",
+        )
+        with patch(
+            "app.webhooks.send_webhook", new_callable=AsyncMock, return_value=WebhookOutcome(ok=True, status=200)
+        ) as post:
+            for _ in range(3):
+                await self._tick(settings, db_path)
+        post.assert_awaited_once()
+        url, payload = post.await_args.args
+        assert url == "https://h.example/hook"
+        # The row borrows a topic, but the message is about none.
+        assert {key: payload[key] for key in ("event", "topic_id", "check_result_id", "topic")} == {
+            "event": "llm_budget",
+            "topic_id": None,
+            "check_result_id": None,
+            "topic": None,
+        }
+        assert "topic_url" not in payload
+        assert "1,234" in payload["summary"]
+        assert tuple(db_conn.execute("SELECT kind, status FROM pending_webhooks").fetchone()) == ("llm_budget", "sent")
+
+    async def test_without_a_target_the_banner_is_the_only_signal(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
         _make_topic(db_conn)
         _spend(db_conn, 1000)
         await self._tick(_make_settings(notifications=NotificationSettings(urls=[])), db_path)
+        assert db_conn.execute("SELECT cap_alerted_at FROM llm_usage").fetchone()[0] is not None
         send = _sender()
         await self._tick(_make_settings(), db_path, send)
-        assert send.await_count == 2
+        send.assert_not_awaited()
 
     async def test_no_topics_no_alert(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
         _spend(db_conn, 1000)
