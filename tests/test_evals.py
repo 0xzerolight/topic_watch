@@ -981,9 +981,9 @@ async def test_run_live_rejects_knowledge_update_kind(tmp_path, monkeypatch) -> 
 
 async def test_run_live_uses_scratch_topic_and_reads_prod_readonly(tmp_path, monkeypatch) -> None:
     import evals.runner as runner
-    from app.crud import create_topic
+    from app.crud import create_check_result, create_topic
     from app.database import get_connection, init_db
-    from app.models import Article, Topic, TopicStatus
+    from app.models import Article, CheckResult, Topic, TopicStatus
     from app.scraping import FetchResult
 
     # Prod DB: a filler topic (id=1) then the target (id=2) so prod id != scratch id.
@@ -994,6 +994,16 @@ async def test_run_live_uses_scratch_topic_and_reads_prod_readonly(tmp_path, mon
     target = create_topic(
         conn,
         Topic(name="Acme", description="track acme", feed_urls=["http://feed"], status=TopicStatus.READY),
+    )
+    create_check_result(
+        conn,
+        CheckResult(
+            topic_id=target.id,
+            checked_at=datetime(2026, 3, 1, tzinfo=UTC),
+            has_new_info=True,
+            notify_disposition="sent",
+            llm_response='{"has_new_info": true, "summary": "Acme opened.", "confidence": 0.9}',
+        ),
     )
     conn.commit()
     conn.close()
@@ -1025,6 +1035,9 @@ async def test_run_live_uses_scratch_topic_and_reads_prod_readonly(tmp_path, mon
     assert captured["topic_id"] != prod_target_id
     assert len(art.calls) == 1
     assert art.scenario.articles[0].title == "fetched"
+    # What production adds from the clock and the database is in the scenario too.
+    assert art.scenario.today == datetime.now(UTC).date()
+    assert art.scenario.recent_alerts == ["2026-03-01: Acme opened."]
 
 
 async def test_run_live_passes_exa_settings_to_fetch(tmp_path, monkeypatch) -> None:

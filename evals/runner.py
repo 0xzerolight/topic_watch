@@ -39,7 +39,7 @@ from app.analysis.prompts import (
     build_novelty_messages,
 )
 from app.config import Settings
-from app.crud import create_topic, get_knowledge_state, get_topic_by_name
+from app.crud import create_topic, get_knowledge_state, get_topic_by_name, list_recent_alert_summaries
 from app.database import get_connection, init_db
 from app.models import Article, Topic
 from app.scraping import fetch_new_articles_for_topic
@@ -316,7 +316,9 @@ def _open_readonly(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
-def _scenario_from_live(topic: Topic, summary: str, articles: list[Article], kind: str) -> Scenario:
+def _scenario_from_live(
+    topic: Topic, summary: str, articles: list[Article], kind: str, recent_alerts: list[str]
+) -> Scenario:
     """Build a reproducible Scenario from a live fetch (basis for --freeze)."""
     return Scenario(
         kind=kind,  # type: ignore[arg-type]
@@ -338,6 +340,10 @@ def _scenario_from_live(topic: Topic, summary: str, articles: list[Article], kin
             )
             for a in articles
         ],
+        # What production reads from the clock and the database, so the prompt
+        # under test is the one a real check would send.
+        today=datetime.now(UTC).date(),
+        recent_alerts=recent_alerts,
         name=_slug(topic.name),
     )
 
@@ -387,6 +393,7 @@ async def run_live(
             raise LiveError(f"Topic not found: {topic_name!r}")
         knowledge = get_knowledge_state(ro, topic.id)
         summary = knowledge.summary_text if knowledge else ""
+        recent_alerts = list_recent_alert_summaries(ro, topic.id)
     finally:
         ro.close()
 
@@ -411,7 +418,7 @@ async def run_live(
         finally:
             scratch.close()
 
-    scenario = _scenario_from_live(scratch_topic, summary, articles, kind)
+    scenario = _scenario_from_live(scratch_topic, summary, articles, kind, recent_alerts)
     if freeze_path is not None:
         dump_scenario(scenario, Path(freeze_path))
     return await run_scenario(scenario, settings, inner=inner, created_at=created_at)
