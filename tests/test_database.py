@@ -860,6 +860,20 @@ class TestMigrations:
         assert entry is not None, "migration 30 is not registered"
         assert "check_intents" in entry[1]
 
+    def test_migration_031_indexes_check_results_by_time(self, db_conn: sqlite3.Connection) -> None:
+        """m031 serves the 24-hour dashboard counts; re-running it is a no-op."""
+        from app.migrations import MIGRATIONS
+        from app.migrations.m031_check_results_index import up as m031_up
+
+        assert next(m for m in MIGRATIONS if m[0] == 31)[2] is m031_up
+        m031_up(db_conn)
+
+        plan = db_conn.execute(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM check_results WHERE has_new_info = 1 AND checked_at >= ?",
+            ("2026-01-01T00:00:00+00:00",),
+        ).fetchall()
+        assert "SEARCH check_results USING COVERING INDEX idx_check_results_checked_at" in plan[0]["detail"]
+
     def test_topic_novelty_instruction_column_exists(self, db_conn: sqlite3.Connection) -> None:
         """Migration m022 adds the nullable novelty_instruction column."""
         columns = {row[1] for row in db_conn.execute("PRAGMA table_info(topics)").fetchall()}
@@ -2134,6 +2148,67 @@ class TestGetAllTopicNames:
         assert get_all_topic_names(db_conn) == set()
 
 
+class TestHistoryRetention:
+    """D-I7 / F-I6: old bulk is dropped, the history itself is not."""
+
+    def test_only_old_quiet_model_answers_are_cleared(self, db_conn: sqlite3.Connection) -> None:
+        from app.crud import clear_old_quiet_llm_responses
+
+        topic = create_topic(db_conn, Topic(name="T", description="d"))
+        now = datetime.now(UTC)
+
+        def check(age_days: int, *, new_info: bool) -> int:
+            result = create_check_result(
+                db_conn,
+                CheckResult(
+                    topic_id=topic.id,
+                    checked_at=now - timedelta(days=age_days),
+                    has_new_info=new_info,
+                    llm_response='{"confidence": 0.9}',
+                    prompt_tokens=7,
+                ),
+            )
+            assert result.id is not None
+            return result.id
+
+        old_quiet, old_finding, recent_quiet = (
+            check(91, new_info=False),
+            check(91, new_info=True),
+            check(89, new_info=False),
+        )
+
+        assert clear_old_quiet_llm_responses(db_conn, 90) == 1
+        assert clear_old_quiet_llm_responses(db_conn, 90) == 0
+
+        rows = {r["id"]: r for r in db_conn.execute("SELECT * FROM check_results")}
+        assert rows[old_quiet]["llm_response"] is None
+        assert rows[old_quiet]["prompt_tokens"] == 7
+        assert rows[old_finding]["llm_response"] is not None
+        assert rows[recent_quiet]["llm_response"] is not None
+
+    def test_only_idle_unowned_feed_health_is_removed(self, db_conn: sqlite3.Connection) -> None:
+        from app.crud import delete_orphaned_feed_health, list_all_feed_health
+        from app.models import to_db_utc
+
+        old = to_db_utc(datetime.now(UTC) - timedelta(days=31))
+        recent = to_db_utc(datetime.now(UTC) - timedelta(days=29))
+        db_conn.executemany(
+            "INSERT INTO feed_health (feed_url, last_success_at, last_error_at) VALUES (?, ?, ?)",
+            [
+                ("https://owned.example/feed", old, None),
+                ("https://gone.example/feed", old, old),
+                ("https://gone-failing.example/feed", None, old),
+                ("https://removed-recently.example/feed", old, recent),
+            ],
+        )
+
+        assert delete_orphaned_feed_health(db_conn, {"https://owned.example/feed"}, 30) == 2
+        assert {f.feed_url for f in list_all_feed_health(db_conn)} == {
+            "https://owned.example/feed",
+            "https://removed-recently.example/feed",
+        }
+
+
 class TestGetDashboardStats:
     """Tests for get_dashboard_stats."""
 
@@ -2200,8 +2275,8 @@ class TestGetDashboardStats:
 
         ``checked_at`` is stored as timezone-aware ISO (``T``/``+00:00``); a raw
         string compare against SQLite's space-separated ``datetime('now', ...)``
-        over-counts rows beyond the intended window. Wrapping the column in
-        ``datetime()`` makes the boundary correct.
+        over-counts rows beyond the intended window. The bound has to be spelled
+        the way the column is.
         """
         from app.crud import get_dashboard_stats
 

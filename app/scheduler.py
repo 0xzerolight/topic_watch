@@ -22,14 +22,19 @@ from app.config import Settings
 from app.crud import (
     DELIVERY_INTENT_RETENTION_DAYS,
     claim_new_topic_for_init,
+    clear_old_quiet_llm_responses,
     delete_old_articles,
     delete_old_delivery_intents,
+    delete_orphaned_feed_health,
     get_new_topics,
+    list_topics,
     recover_stuck_researching,
     update_topic_init_status,
 )
 from app.database import create_weekly_backup, get_db
 from app.models import TopicStatus
+from app.scraping.exa import exa_search_endpoint
+from app.scraping.routing import topic_owned_feed_urls
 from app.web.state import _checking_state
 
 if TYPE_CHECKING:
@@ -47,6 +52,9 @@ _MAINTENANCE_MISFIRE_GRACE_SECONDS = 6 * 60 * 60
 # own bound (``app.web.routers.background._INIT_TIMEOUT_SECONDS``). Without it a
 # scheduler init could outlive the 15-minute stuck-recovery window (AUG-139).
 _INIT_TIMEOUT_SECONDS = 600
+
+# How long an unowned feed's health row survives its last fetch.
+_ORPHANED_FEED_HEALTH_DAYS = 30
 
 # How long a completed check cycle stays "fresh" for the health surface. The job
 # ticks every minute, so five is several missed ticks — long enough not to flap
@@ -221,6 +229,25 @@ async def _cleanup_delivery_intents(db_path: Path | None = None) -> None:
                 logger.info("Delivery ledger cleanup: removed %d finished intent(s)", removed)
     except Exception as exc:
         logger.warning("Delivery ledger cleanup failed", exc_info=True)
+        _health.job(CLEANUP_JOB_ID).record_failure(_summarize(exc))
+
+
+async def _cleanup_history(settings: Settings, db_path: Path | None = None) -> None:
+    """Shrink check history and drop health rows of feeds nothing uses any more."""
+    try:
+        with get_db(db_path) as conn:
+            cleared = clear_old_quiet_llm_responses(conn, settings.article_retention_days)
+            endpoint = exa_search_endpoint(settings.exa)
+            owned = {url for topic in list_topics(conn) for url in topic_owned_feed_urls(topic, endpoint)}
+            pruned = delete_orphaned_feed_health(conn, owned, _ORPHANED_FEED_HEALTH_DAYS)
+            if cleared or pruned:
+                logger.info(
+                    "History cleanup: cleared %d old quiet model answer(s), removed %d orphaned feed health row(s)",
+                    cleared,
+                    pruned,
+                )
+    except Exception as exc:
+        logger.warning("History cleanup failed", exc_info=True)
         _health.job(CLEANUP_JOB_ID).record_failure(_summarize(exc))
 
 
@@ -453,9 +480,11 @@ async def _tick_vacuum(db_path: Path | None, app: "FastAPI | None") -> None:
 
 async def _tick_cleanup(settings: Settings, db_path: Path | None, app: "FastAPI | None") -> None:
     """Cleanup job: read live settings (retention) and db_path from app.state at tick time."""
+    live_settings = _resolve_settings(app, settings)
     live_db_path = _resolve_db_path(app, db_path)
-    await _cleanup_old_articles(_resolve_settings(app, settings), live_db_path)
+    await _cleanup_old_articles(live_settings, live_db_path)
     await _cleanup_delivery_intents(live_db_path)
+    await _cleanup_history(live_settings, live_db_path)
 
 
 def _record_missed_run(event) -> None:

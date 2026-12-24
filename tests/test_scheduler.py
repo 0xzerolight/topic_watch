@@ -749,6 +749,29 @@ class TestDeliveryLedgerRetention:
         mock_prune.assert_called_once()
         assert mock_prune.call_args.args[1] == 30
 
+    async def test_cleanup_tick_keeps_health_of_feeds_a_paused_auto_topic_owns(self, tmp_path: Path) -> None:
+        """F-I6: ownership comes from topic state, so AUTO and paused topics count."""
+        from app.crud import create_topic, list_all_feed_health
+        from app.database import get_db, init_db
+        from app.models import Topic
+        from app.scheduler import _tick_cleanup
+        from app.scraping.routing import topic_owned_feed_urls
+
+        db_path = tmp_path / "live.db"
+        init_db(db_path)
+        with get_db(db_path) as conn:
+            topic = create_topic(conn, Topic(name="Paused", description="d", is_active=False))
+            owned = topic_owned_feed_urls(topic, "")
+            conn.executemany(
+                "INSERT INTO feed_health (feed_url, last_success_at) VALUES (?, '2020-01-01T00:00:00+00:00')",
+                [(url,) for url in (*owned, "https://gone.example/feed")],
+            )
+
+        await _tick_cleanup(settings=_make_settings(), db_path=db_path, app=None)
+
+        with get_db(db_path) as conn:
+            assert {f.feed_url for f in list_all_feed_health(conn)} == set(owned)
+
     def test_only_finished_intents_older_than_the_window_are_removed(self, tmp_path: Path) -> None:
         from datetime import UTC, datetime, timedelta
 
