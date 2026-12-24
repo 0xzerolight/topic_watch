@@ -39,6 +39,7 @@ class TestKnowledgeRevisionSchema:
             "created_at",
             "model",
             "basis_hash",
+            "thin_baseline",
         }
 
     def test_index_exists(self, db_conn: sqlite3.Connection) -> None:
@@ -314,7 +315,7 @@ class TestM029Provenance:
 
         versions = [m[0] for m in MIGRATIONS]
         assert versions == sorted(versions)
-        assert versions[-2:] == [29, 30]
+        assert 29 in versions
 
     def test_columns_exist_and_default_null(self, db_conn: sqlite3.Connection) -> None:
         topic = _seed_topic(db_conn, "Provenance Schema Topic")

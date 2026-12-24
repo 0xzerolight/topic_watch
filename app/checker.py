@@ -38,6 +38,7 @@ from app.crud import (
     create_check_result,
     create_notification_intents,
     create_webhook_intents,
+    flag_thin_baseline,
     get_check_result,
     get_heartbeat_latch_raw,
     get_knowledge_state,
@@ -1669,6 +1670,8 @@ def _commit_init_transition(
         raise CheckTransitionAborted(
             f"knowledge for topic_id={topic_id} moved past version {snapshot.knowledge_version}"
         )
+    if not plan.sufficient_data:
+        flag_thin_baseline(conn, topic_id)
 
     mark_articles_processed(conn, article_ids)
     if not update_topic_init_status(

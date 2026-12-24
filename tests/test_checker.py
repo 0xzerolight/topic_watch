@@ -36,11 +36,13 @@ from app.crud import (
     create_knowledge_state,
     create_pending_notification,
     create_topic,
+    get_knowledge_revision,
     get_topic,
     get_topics_due_for_check,
     list_articles_for_topic,
     list_check_results,
     list_due_notification_intents,
+    list_knowledge_revision_headers,
     list_pending_notifications,
     release_stale_check_intent_claims,
     release_stale_notification_claims,
@@ -1696,6 +1698,22 @@ class TestMultiRoundInitialization:
         assert updated.status == TopicStatus.READY
         assert updated.init_attempts == 0
         assert updated.status_changed_at is not None
+
+    @pytest.mark.parametrize("sufficient", [True, False])
+    async def test_the_init_revision_remembers_a_thin_baseline(
+        self, db_conn: sqlite3.Connection, sufficient: bool
+    ) -> None:
+        """READY looks the same either way, so the revision has to carry the difference."""
+        topic = _make_topic(db_conn, status=TopicStatus.NEW, status_changed_at=None)
+
+        await self._init(db_conn, topic, _make_settings(), sufficient=sufficient)
+
+        (header,) = list_knowledge_revision_headers(db_conn, topic.id, limit=5)
+        assert header.source == "init"
+        assert header.thin_baseline is (not sufficient)
+        assert header.id is not None
+        revision = get_knowledge_revision(db_conn, header.id)
+        assert revision is not None and revision.thin_baseline is (not sufficient)
 
     async def test_insufficient_goes_ready_and_mark_articles_processed_called(
         self,

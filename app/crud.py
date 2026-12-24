@@ -825,6 +825,18 @@ def create_knowledge_revision(conn: sqlite3.Connection, revision: KnowledgeRevis
     return revision
 
 
+def flag_thin_baseline(conn: sqlite3.Connection, topic_id: int) -> None:
+    """Mark the topic's newest revision as a baseline built on too little. NO commit.
+
+    Called by the init transaction right after it appended that revision.
+    """
+    conn.execute(
+        """UPDATE knowledge_revisions SET thin_baseline = 1
+            WHERE id = (SELECT MAX(id) FROM knowledge_revisions WHERE topic_id = ?)""",
+        (topic_id,),
+    )
+
+
 def list_knowledge_revision_headers(
     conn: sqlite3.Connection,
     topic_id: int,
@@ -850,7 +862,7 @@ def list_knowledge_revision_headers(
     """
     rows = conn.execute(
         """SELECT id, topic_id, '' AS summary_text, token_count, source,
-                  change_note, created_at, model, basis_hash
+                  change_note, created_at, model, basis_hash, thin_baseline
            FROM knowledge_revisions
            WHERE topic_id = ?
            ORDER BY id DESC

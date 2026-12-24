@@ -826,6 +826,16 @@ class TestMigrations:
         assert columns["alerted_at"][3] == 0  # nullable
         m033_up(db_conn)
 
+    def test_m034_adds_thin_baseline_and_heartbeat_kind_and_is_rerunnable(self, db_conn: sqlite3.Connection) -> None:
+        from app.migrations import MIGRATIONS
+        from app.migrations.m034_revision_thin_baseline import up as m034_up
+
+        assert (34, m034_up) in [(version, up) for version, _, up in MIGRATIONS]
+        for table, column in (("knowledge_revisions", "thin_baseline"), ("topics", "heartbeat_kind")):
+            columns = {row[1]: row for row in db_conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            assert columns[column][3] == 0  # nullable
+        m034_up(db_conn)
+
     def test_topic_novelty_instruction_column_exists(self, db_conn: sqlite3.Connection) -> None:
         """Migration m022 adds the nullable novelty_instruction column."""
         columns = {row[1] for row in db_conn.execute("PRAGMA table_info(topics)").fetchall()}

@@ -514,6 +514,7 @@ class KnowledgeRevision(SQLiteModel):
     updates where the LLM returned no summary).
     """
 
+    _bool_fields = ("thin_baseline",)
     _required_dt_fields = ("created_at",)
 
     id: int | None = None
@@ -532,6 +533,9 @@ class KnowledgeRevision(SQLiteModel):
     # detectable rather than silently baked in (TW-AUD-017).
     model: str | None = None
     basis_hash: str | None = None
+    # True on an init revision the model called insufficient. Written only by
+    # ``crud.flag_thin_baseline``; NULL, so False, on every other row.
+    thin_baseline: bool = False
 
     @field_validator("source", mode="before")
     @classmethod
