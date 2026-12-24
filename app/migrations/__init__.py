@@ -46,6 +46,7 @@ from app.migrations.m031_check_results_index import up as m031_up
 from app.migrations.m033_article_alerted_at import up as m033_up
 from app.migrations.m034_revision_thin_baseline import up as m034_up
 from app.migrations.m036_topic_feature_columns import up as m036_up
+from app.migrations.m037_digest_findings import up as m037_up
 
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "baseline schema version", m001_up),
@@ -82,4 +83,5 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (33, "add alerted_at column to articles", m033_up),
     (34, "add thin_baseline to knowledge_revisions and heartbeat_kind to topics", m034_up),
     (36, "add topics mute_terms, search_query, notify_frequency, notify_rules, feed_token", m036_up),
+    (37, "add digest_findings and the digest queue index", m037_up),
 ]
