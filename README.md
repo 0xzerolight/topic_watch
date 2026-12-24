@@ -93,18 +93,24 @@ authenticating reverse proxy (no login screen).
 <details>
 <summary><strong>Updating</strong></summary>
 
-**If you used the install script or the prebuilt image:**
+**If you used the install script,** run the updater:
 
 ```bash
-cd ~/topic-watch  # or your install directory
-docker compose pull
-docker compose up -d
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/0xzerolight/topic_watch/main/scripts/update.sh | bash
 ```
 
-Or run the updater, which reports the version change and points at your backups:
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/0xzerolight/topic_watch/main/scripts/update.ps1 | iex
+```
+
+**If you set up the prebuilt image yourself:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/0xzerolight/topic_watch/main/scripts/update.sh | bash
+cd topic-watch  # your compose file's directory
+docker compose pull
+docker compose up -d
 ```
 
 **If you built from source,** there is no image to pull - rebuild instead:
@@ -232,7 +238,7 @@ To reach it from other devices, set `TOPIC_WATCH_BIND_ADDR=0.0.0.0` in `.env` (t
 | **Topic stuck in "Researching"** | Auto-recovers after 15 minutes (set to Error). Retry from the topic page. Usually an LLM connectivity issue. |
 | **Docker container exits** | `docker compose logs` for details. Check that `data/` is writable. The installer sets `PUID`/`PGID` automatically; see [SECURITY.md](SECURITY.md). |
 | **Can't reach it from another device** | The port is published on `127.0.0.1` by default. Set `TOPIC_WATCH_BIND_ADDR=0.0.0.0` in `.env` and run `docker compose up -d`. Add a reverse proxy with auth first - there is no login screen. |
-| **"Invalid host header" (HTTP 400)** | You are reaching it by hostname. Set `TOPIC_WATCH_ALLOWED_HOSTS` to that hostname in `.env` (comma-separated for several) and restart. `localhost` and IP addresses need no setting. |
+| **"Invalid host header" (HTTP 400)** | You are reaching it by hostname. Set `TOPIC_WATCH_ALLOWED_HOSTS` to that hostname in `.env` (comma-separated for several) and run `docker compose up -d`. `localhost` and IP addresses need no setting. |
 | **High memory** | Lower `max_articles_per_check` or `content_fetch_concurrency`. Increase check intervals. |
 
 ## Contributing
