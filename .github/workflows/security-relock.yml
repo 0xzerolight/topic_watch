@@ -1,7 +1,7 @@
 name: Security Relock
 
-# Dependabot's security updater cannot rewrite the hash-locked requirements files (its runs end in
-# "No files have changed!"), so a CVE in a pinned dependency stays open until someone relocks. This
+# Dependabot's security updater rewrites single pins in the hash-locked requirements files without
+# resolving them together, so its PR can fail to install and the CVE stays until someone relocks. This
 # audits the locks once a day and, when a pin is vulnerable, relocks just those packages and opens an
 # auto-merging PR. The merge still waits for main's required checks.
 #
@@ -80,7 +80,7 @@ jobs:
           done < "$RUNNER_TEMP/specs.txt"
           pip-compile "${upgrade_args[@]}" --strip-extras --generate-hashes --output-file=requirements.txt pyproject.toml
           pip-compile "${upgrade_args[@]}" --strip-extras --generate-hashes --extra=dev --output-file=requirements-dev.txt pyproject.toml
-          pip-compile "${upgrade_args[@]}" --strip-extras --generate-hashes --output-file=requirements-build.txt requirements-build.in
+          pip-compile "${upgrade_args[@]}" --strip-extras --generate-hashes --only-build-deps --build-deps-for=wheel --output-file=requirements-build.txt pyproject.toml
           git diff --stat
           mkdir "$RUNNER_TEMP/relock"
           cp requirements.txt requirements-dev.txt requirements-build.txt "$RUNNER_TEMP/advisories.txt" "$RUNNER_TEMP/relock/"

@@ -240,7 +240,8 @@ def test_dockerfile_build_inputs_are_pinned() -> None:
     build_lock = (_ROOT / "requirements-build.txt").read_text()
     assert "hatchling==" in build_lock
     assert "--hash=sha256:" in build_lock
-    assert (_ROOT / "requirements-build.in").read_text().strip() == "hatchling"
+    # Any .in file makes Dependabot's pip job fail for every other package.
+    assert not list(_ROOT.glob("*.in"))
 
     makefile = (_ROOT / "Makefile").read_text()
     lock_target = makefile.split("\nlock:", 1)[1].split("\n\n", 1)[0]

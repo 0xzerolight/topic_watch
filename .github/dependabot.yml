@@ -1,5 +1,8 @@
 version: 2
 updates:
+  # Keep `.in` files out of the repo. With one present, Dependabot takes every
+  # pip-compile lock for its output, recompiles only the `.in` file, and fails
+  # all other updates with "No files have changed!".
   - package-ecosystem: pip
     directory: "/"
     schedule:
