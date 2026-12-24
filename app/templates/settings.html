@@ -303,6 +303,14 @@
                            value="{{ form.llm_temperature if form else settings.llm_temperature }}">
                     <small class="help">Lower is more factual (0.0-2.0)</small>
                 </div>
+
+                <div class="field-group">
+                    <label for="llm_monthly_token_limit">Monthly LLM Token Limit{{ envnote('llm_monthly_token_limit') }}</label>
+                    <input type="number" id="llm_monthly_token_limit" name="llm_monthly_token_limit"{{ lock('llm_monthly_token_limit') }}
+                           min="0"
+                           value="{{ form.llm_monthly_token_limit if form else settings.llm_monthly_token_limit }}">
+                    <small class="help">Prompt and completion tokens together, per calendar month (UTC). At the limit, scheduled checks pause until the next month and you get one alert. Check Now still works. 0 means no limit.</small>
+                </div>
             </div>
 
             <hr>

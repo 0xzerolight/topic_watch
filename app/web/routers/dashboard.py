@@ -10,6 +10,7 @@ from app.crud import (
     count_abandoned_deliveries,
     get_dashboard_data,
     get_dashboard_stats,
+    llm_tokens_this_month,
     next_check_at,
     search_dashboard_data,
 )
@@ -55,10 +56,10 @@ async def health_check(conn: sqlite3.Connection = Depends(get_db_conn, scope="fu
 async def dashboard(
     request: Request,
     conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
+    settings: Settings = Depends(get_settings),
     tag: str | None = None,
     error: str | None = None,
     msg: str | None = None,
-    settings: Settings = Depends(get_settings),
 ):
     """Dashboard showing all topics with status and last check time."""
     topic_data = get_dashboard_data(conn)
@@ -102,6 +103,8 @@ async def dashboard(
             "abandoned_deliveries": count_abandoned_deliveries(conn),
             "monitoring": scheduler_health()["monitoring"],
             "has_notification_target": bool(settings.notifications.urls or settings.notifications.webhook_urls),
+            "llm_tokens_used": llm_tokens_this_month(conn),
+            "llm_token_limit": settings.llm_monthly_token_limit,
             "error": error,
             "msg": msg[:_MAX_DASHBOARD_MSG_LEN] if msg else None,
         },

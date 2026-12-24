@@ -434,6 +434,11 @@ class Settings(BaseSettings):
         le=50,
         description="Consecutive checks with no usable source before a Silence Heartbeat alert (0 disables)",
     )
+    llm_monthly_token_limit: int = Field(
+        default=0,
+        ge=0,
+        description="LLM tokens per UTC month after which scheduled checks pause until the next month (0 = no limit)",
+    )
     secure_cookies: bool = Field(
         default=False,
         description="Set Secure flag on cookies (enable when TLS is terminated at reverse proxy)",

@@ -21,17 +21,25 @@ from app.analysis.knowledge import (
     prepare_knowledge_update,
     reported_article_ids,
 )
-from app.analysis.llm import NoveltyResult, analyze_articles, is_provider_failure
+from app.analysis.llm import (
+    NoveltyResult,
+    TokenUsage,
+    _failed_call_usage,
+    analyze_articles,
+    is_provider_failure,
+)
 from app.check_context import check_id_var, cycle_id_var, generate_check_id
 from app.config import Settings
 from app.crud import (
     HEARTBEAT_INTENT_KINDS,
     MAX_ANALYSIS_ATTEMPTS,
     abandon_expired_notifications,
+    add_llm_usage,
     apply_check_intent_outcome,
     apply_notification_outcome,
     claim_check_intent,
     claim_heartbeat_alert,
+    claim_llm_budget_alert,
     claim_notification_intent,
     claim_topic_for_init,
     clear_heartbeat_alert,
@@ -49,6 +57,8 @@ from app.crud import (
     list_due_check_intents,
     list_due_notification_intents,
     list_sent_heartbeat_alert_targets,
+    list_topics,
+    llm_tokens_this_month,
     mark_articles_alerted,
     mark_articles_processed,
     max_check_result_id,
@@ -383,6 +393,21 @@ def _commit_check_transition(
     return created
 
 
+def _record_lost_usage(db_path: Path | None, usage: TokenUsage) -> None:
+    """Count tokens whose check or initialization will never be recorded. Never raises.
+
+    The provider billed them all the same, and a topic that keeps failing after its
+    LLM calls spends them again on every attempt: exactly what the monthly limit is
+    there to stop. Called while a failure is being handled, so a database that
+    refuses this write too must not replace that failure.
+    """
+    try:
+        with get_db(db_path) as conn:
+            add_llm_usage(conn, usage.prompt_tokens, usage.completion_tokens)
+    except sqlite3.Error:
+        logger.warning("Could not count %s spent by a failed run", usage, exc_info=True)
+
+
 async def check_topic(
     topic: Topic,
     settings: Settings,
@@ -672,7 +697,15 @@ async def _check_topic_inner(
                         "Topic '%s': knowledge merge refused as insufficient; baseline unchanged",
                         topic.name,
                     )
+            except asyncio.CancelledError:
+                # The check ran out of time. ``run_bounded_check`` files the failure
+                # without ever seeing this result, so its tokens are counted here.
+                _record_lost_usage(db_path, TokenUsage(result.prompt_tokens, result.completion_tokens))
+                raise
             except Exception as exc:
+                failed_usage = _failed_call_usage(exc)
+                result.prompt_tokens += failed_usage.prompt_tokens
+                result.completion_tokens += failed_usage.completion_tokens
                 logger.warning(
                     "Knowledge update failed for topic '%s'",
                     topic.name,
@@ -760,7 +793,10 @@ async def _check_topic_inner(
     try:
         with get_db(db_path) as conn:
             result = _commit_check_transition(conn, snapshot, outcome, settings=settings)
-    except CheckTransitionAborted as exc:
+    except Exception as exc:
+        _record_lost_usage(db_path, TokenUsage(result.prompt_tokens, result.completion_tokens))
+        if not isinstance(exc, CheckTransitionAborted):
+            raise
         logger.warning("Check for topic '%s' aborted at the durable transition: %s", topic.name, exc)
         result.stage_error = f"transition_aborted: {exc}"
         return result
@@ -1524,6 +1560,7 @@ async def check_all_topics(
     db_path: Path | None = None,
     *,
     guard: bool = True,
+    scheduled: bool = False,
 ) -> list[CheckResult]:
     """Check all active, ready topics for new information.
 
@@ -1555,19 +1592,21 @@ async def check_all_topics(
         db_path: Optional database path override for testing.
         guard: When True (default), acquire/release the whole-cycle gate. Pass
             False when the caller already holds it.
+        scheduled: True for the scheduler's own tick, the only caller the monthly
+            LLM token limit holds back. A cycle somebody asked for runs anyway.
 
     Returns:
         List of CheckResults, one per topic checked.
     """
     if not guard:
-        return await _check_all_topics_inner(settings, db_path)
+        return await _check_all_topics_inner(settings, db_path, scheduled=scheduled)
 
     owner = _checking_state.start_check_all()
     if owner is None:
         logger.info("Check-all already in flight; skipping overlapping cycle")
         return []
     try:
-        return await _check_all_topics_inner(settings, db_path)
+        return await _check_all_topics_inner(settings, db_path, scheduled=scheduled)
     finally:
         _checking_state.finish_check_all(owner)
 
@@ -1575,6 +1614,8 @@ async def check_all_topics(
 async def _check_all_topics_inner(
     settings: Settings,
     db_path: Path | None,
+    *,
+    scheduled: bool = False,
 ) -> list[CheckResult]:
     """Run one whole check cycle (caller owns the whole-cycle gate)."""
     # One id for the whole cycle, left set for its full duration: the retry
@@ -1584,14 +1625,55 @@ async def _check_all_topics_inner(
     # and a noisy or failed cycle can be reconstructed as one unit (AUG-275).
     cycle_token = cycle_id_var.set(generate_check_id())
     try:
-        return await _run_check_cycle(settings, db_path)
+        return await _run_check_cycle(settings, db_path, scheduled=scheduled)
     finally:
         cycle_id_var.reset(cycle_token)
+
+
+def llm_budget_reached(conn: sqlite3.Connection, settings: Settings) -> bool:
+    """Whether this month's LLM tokens have reached ``llm_monthly_token_limit`` (0 = no limit)."""
+    limit = settings.llm_monthly_token_limit
+    return limit > 0 and llm_tokens_this_month(conn) >= limit
+
+
+def _queue_llm_budget_alert(conn: sqlite3.Connection, settings: Settings) -> None:
+    """Record the month's one "limit reached" message for every notification target.
+
+    Latch and delivery intents are one commit, and the retry drain does the sending.
+    As with the Silence Heartbeat, no configured target means the latch stays open
+    for one added later in the month (AUG-130).
+
+    A delivery row must belong to a topic, so this one borrows the first. Deleting
+    that topic before the message left would take the message with it.
+    """
+    topic = next(iter(list_topics(conn)), None)
+    if topic is None or topic.id is None:
+        return
+    body = (
+        f"This month's LLM usage is {llm_tokens_this_month(conn):,} tokens, "
+        f"and your limit is {settings.llm_monthly_token_limit:,}. "
+        "Scheduled checks and research of new topics are paused until next month (UTC). "
+        "Check Now still works.\n\n"
+        "To resume sooner, raise the monthly LLM token limit on the Settings page."
+    )
+    intents = build_notification_intents(
+        "Topic Watch: scheduled checks paused (LLM token limit)",
+        body,
+        settings,
+        topic.id,
+        kind=NotificationKind.LLM_BUDGET,
+    )
+    if intents and claim_llm_budget_alert(conn, datetime.now(UTC)):
+        create_notification_intents(conn, intents)
+        logger.warning("Monthly LLM token limit reached; scheduled checks are paused until next month")
+    conn.commit()
 
 
 async def _run_check_cycle(
     settings: Settings,
     db_path: Path | None,
+    *,
+    scheduled: bool = False,
 ) -> list[CheckResult]:
     """The check-all cycle body (caller has set cycle_id_var)."""
     # Bound per-topic checks so a slow topic does not head-of-line-block the rest
@@ -1623,8 +1705,12 @@ async def _run_check_cycle(
 
     # Snapshot the due topics, then release the connection before the long
     # per-topic HTTP/LLM work begins.
+    due_topics: list[Topic] = []
     with get_db(db_path) as conn:
-        due_topics = get_topics_due_for_check(conn, settings.check_interval_minutes)
+        if scheduled and llm_budget_reached(conn, settings):
+            _queue_llm_budget_alert(conn, settings)
+        else:
+            due_topics = get_topics_due_for_check(conn, settings.check_interval_minutes)
 
     if not due_topics:
         await _drain_retries()
@@ -1761,6 +1847,7 @@ def _commit_init_transition(
         # last-writer-wins between recovery and abandoned work (AUG-139). Abort the
         # whole transition instead — nothing is written and the next attempt is clean.
         raise CheckTransitionAborted(f"topic_id={topic_id} left RESEARCHING during initialization")
+    add_llm_usage(conn, plan.usage.prompt_tokens, plan.usage.completion_tokens)
     conn.commit()
 
 
@@ -1881,6 +1968,7 @@ async def initialize_new_topic(
 
     logger.info("Initializing knowledge for topic '%s' (id=%d) [check_id=%s]", topic.name, topic_id, cid)
 
+    plan: KnowledgeUpdatePlan | None = None
     try:
         fetch_result = await fetch_new_articles_for_topic(
             topic,
@@ -1967,6 +2055,8 @@ async def initialize_new_topic(
     except Exception as exc:
         logger.error("Knowledge init failed for topic '%s'", topic.name, exc_info=True)
         _set_init_status(TopicStatus.ERROR, error_message=str(exc), init_attempts=topic.init_attempts)
+        # Billed either way: a plan that could not be stored, or the failed call itself.
+        _record_lost_usage(db_path, plan.usage if plan else _failed_call_usage(exc))
     finally:
         # Restore the caller's prior correlation id (OVH-103 token idiom).
         check_id_var.reset(token)

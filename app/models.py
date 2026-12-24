@@ -915,6 +915,7 @@ class NotificationKind(StrEnum):
     HEARTBEAT_RECOVERY = "heartbeat_recovery"
     DIGEST = "digest"
     """Covers several checks, so ``check_result_id`` is NULL: ``digest_findings`` names them."""
+    LLM_BUDGET = "llm_budget"
 
 
 class PendingNotification(SQLiteModel):
