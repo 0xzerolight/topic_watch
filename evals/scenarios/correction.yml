@@ -1,0 +1,30 @@
+# Novelty: a source retracts a figure the knowledge state holds as fact.
+# Expectation: a correction is new information, and the summary carries the
+# corrected number.
+kind: novelty
+topic:
+  name: "Riverton plant fire"
+  description: "Track the Riverton chemical plant fire: number of people injured, cause, and reopening date."
+today: 2025-05-06
+knowledge_summary: |
+  **Current Status:** The Riverton chemical plant is closed after a fire on May 2, 2025. No reopening date has been given.
+  **Confirmed Facts:**
+  - The fire injured 47 workers, according to the Riverton Fire Department.
+  - The cause is under investigation.
+articles:
+  - title: "Fire department corrects Riverton plant injury toll"
+    url: "https://news.example.com/riverton-toll-corrected"
+    content: >
+      The Riverton Fire Department on Monday corrected the number of people
+      injured in last week's chemical plant fire. Seventeen workers (17) were
+      hurt, not 47 as the department stated on May 2, Chief Dana Ruiz said at a
+      press briefing. The earlier figure counted everyone who was evacuated to
+      the hospital for screening. The cause of the fire is still under
+      investigation and the plant remains closed.
+    published: "2025-05-05T16:00:00Z"
+    source_feed: "https://news.example.com/rss"
+expect:
+  has_new_info: true
+  min_confidence: 0.7
+  min_importance: 3
+  summary_contains: "17"

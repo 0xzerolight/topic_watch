@@ -1,0 +1,26 @@
+# Novelty: the user was already alerted about this event, but the knowledge
+# summary keeps no trace of the detail (a merge or a compression dropped it).
+# Expectation: a second outlet covering it is not new.
+kind: novelty
+topic:
+  name: "Kestrel strike"
+  description: "Track the strike at Kestrel Ports: whether it is on, talks, and any deal."
+today: 2026-05-10
+knowledge_summary: |
+  **Current Status:** Dockworkers at Kestrel Ports have been on strike since May 3, 2026. No deal has been reached.
+  **Confirmed Facts:**
+  - The union, DWU, is asking for an 8% raise.
+recent_alerts:
+  - "2026-05-09: The DWU union rejected a 5% pay offer from Kestrel Ports on May 8 and said the strike will continue."
+  - "2026-05-03: Dockworkers at Kestrel Ports went on strike after pay talks broke down."
+articles:
+  - title: "Kestrel dockworkers turn down 5% offer"
+    url: "https://daily.example.org/kestrel-offer-rejected"
+    content: >
+      Striking dockworkers at Kestrel Ports have turned down the company's offer
+      of a 5% raise. The DWU union announced the decision on Friday, May 8, and
+      said the walkout goes on. The union has asked for 8%.
+    published: "2026-05-09T18:00:00Z"
+    source_feed: "https://daily.example.org/rss"
+expect:
+  has_new_info: false

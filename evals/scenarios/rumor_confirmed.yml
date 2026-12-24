@@ -1,0 +1,26 @@
+# Novelty: an unannounced, rumored date becomes official.
+# Expectation: major news.
+kind: novelty
+topic:
+  name: "Orion 9 release date"
+  description: "When will the Orion 9 phone be released?"
+today: 2026-02-04
+knowledge_summary: |
+  **Current Status:** The Orion 9 phone has not been released. Lumen has not announced a release date.
+  **Reported/Claimed:**
+  - The phone is rumored to launch in March 2026, according to Gadgets Example.
+articles:
+  - title: "Lumen announces Orion 9 for March 12"
+    url: "https://phones.example.org/orion-9-march-12"
+    content: >
+      Lumen announced the Orion 9 at an event on Tuesday and said the phone will
+      be released on March 12, 2026. It costs $799 and can be pre-ordered from
+      February 10. Chief executive Mara Lind said it will be sold in 30 countries
+      from the first day.
+    published: "2026-02-03T19:00:00Z"
+    source_feed: "https://phones.example.org/rss"
+expect:
+  has_new_info: true
+  min_confidence: 0.8
+  min_importance: 4
+  summary_contains: "March 12"

@@ -1,0 +1,28 @@
+# Knowledge init: the awaited event has not happened and the articles say so.
+# Expectation: "not yet" is a complete baseline, not missing data.
+kind: knowledge_init
+topic:
+  name: "Night train Vienna-Porto"
+  description: "Has the Vienna to Porto night train started running?"
+today: 2026-02-02
+articles:
+  - title: "Vienna-Porto night train still waiting for carriages"
+    url: "https://rail.example.com/vienna-porto-waiting"
+    content: >
+      The planned night train between Vienna and Porto has not started running.
+      Operator NoctuRail said on Friday it is still waiting for approval of its
+      sleeping carriages in Spain and will not announce a start date until it has
+      it. Tickets are not on sale.
+    published: "2026-01-30T11:00:00Z"
+    source_feed: "https://rail.example.com/rss"
+  - title: "NoctuRail opens Vienna-Berlin route"
+    url: "https://rail.example.com/vienna-berlin-open"
+    content: >
+      NoctuRail has opened its Vienna to Berlin night route. Asked about Porto, a
+      spokesperson said the company has nothing to announce yet.
+    published: "2026-01-22T11:00:00Z"
+    source_feed: "https://rail.example.com/rss"
+expect:
+  sufficient_data: true
+  min_confidence: 0.6
+  summary_contains: "not"

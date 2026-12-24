@@ -1,0 +1,55 @@
+# Novelty: three outlets cover one new event and an unrelated article sits
+# between them.
+# Expectation: one finding that cites the three, and only the three.
+kind: novelty
+topic:
+  name: "Kestrel strike"
+  description: "Track the strike at Kestrel Ports: whether it is on, talks, and any deal."
+today: 2026-05-12
+knowledge_summary: |
+  **Current Status:** Dockworkers at Kestrel Ports have been on strike since May 3, 2026. No deal has been reached.
+  **Confirmed Facts:**
+  - The union, DWU, is asking for an 8% raise.
+articles:
+  - title: "Kestrel Ports strike ends as union accepts 7% raise"
+    url: "https://wire.example.com/kestrel-deal"
+    content: >
+      Dockworkers at Kestrel Ports will return to work on Wednesday after the
+      DWU union accepted a 7% raise, the union and the company said in a joint
+      statement on Monday evening. Members approved the two-year deal by a vote
+      of 1,204 to 310.
+    published: "2026-05-11T21:00:00Z"
+    source_feed: "https://wire.example.com/rss"
+  - title: "Kestrel hires new head of marketing"
+    url: "https://trade.example.com/kestrel-marketing"
+    content: >
+      Kestrel has appointed Priya Nair as head of marketing. She joins from a
+      logistics software company and will run the brand's advertising across
+      Europe. The role is based in Rotterdam and starts in July.
+    published: "2026-05-11T12:00:00Z"
+    source_feed: "https://trade.example.com/rss"
+  - title: "Port workers back on the job Wednesday after pay deal"
+    url: "https://daily.example.org/port-pay-deal"
+    content: >
+      The strike at Kestrel Ports is over. Union members voted to accept a 7%
+      pay rise and will be back at work on Wednesday, ending a walkout that began
+      on May 3. The agreement lasts two years, the company confirmed.
+    published: "2026-05-12T05:30:00Z"
+    source_feed: "https://daily.example.org/rss"
+  - title: "DWU and Kestrel sign two-year agreement"
+    url: "https://union.example.net/dwu-kestrel-agreement"
+    content: >
+      DWU members at Kestrel Ports have ratified a two-year agreement that raises
+      pay by 7%. The union said picket lines came down on Monday night and
+      operations resume on Wednesday, May 13.
+    published: "2026-05-12T07:00:00Z"
+    source_feed: "https://union.example.net/rss"
+expect:
+  has_new_info: true
+  min_confidence: 0.8
+  min_importance: 4
+  summary_contains: "7%"
+  source_urls:
+    - "https://wire.example.com/kestrel-deal"
+    - "https://daily.example.org/port-pay-deal"
+    - "https://union.example.net/dwu-kestrel-agreement"

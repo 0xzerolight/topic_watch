@@ -1,0 +1,22 @@
+# Novelty: speculation from unnamed sources with no verifiable fact.
+# Expectation: not new.
+kind: novelty
+topic:
+  name: "Orion 9 release date"
+  description: "When will the Orion 9 phone be released?"
+today: 2026-01-15
+knowledge_summary: |
+  **Current Status:** The Orion 9 phone has not been released. Its maker, Lumen, has not announced a release date.
+articles:
+  - title: "Orion 9 could arrive sooner than you think"
+    url: "https://gadgets.example.com/orion-9-sooner"
+    content: >
+      Lumen's Orion 9 might be closer than expected. Analysts predict the phone
+      could launch some time in the spring, and people said to be familiar with
+      the company's plans suggest March is possible. Lumen has not commented and
+      no date has been set, but if past launches are any guide an announcement
+      may come in the next few months.
+    published: "2026-01-14T08:00:00Z"
+    source_feed: "https://gadgets.example.com/rss"
+expect:
+  has_new_info: false
