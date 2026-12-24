@@ -332,6 +332,25 @@ class KnowledgeRevisionSource(StrEnum):
 # (``parse_novelty_instruction``) and rendered as the textarea ``maxlength``.
 NOVELTY_INSTRUCTION_MAX_CHARS = 500
 
+# Caps for the per-topic mute list and search query, enforced at the form
+# boundary (``parse_mute_terms`` / ``parse_search_query``).
+MUTE_TERMS_MAX = 20
+MUTE_TERM_MAX_CHARS = 50
+SEARCH_QUERY_MAX_CHARS = 200
+
+# A notification tag: the optional ``tag=`` prefix of a notification target line
+# and the keys of ``Topic.notify_rules``. One grammar for both, so a rule can
+# never name a tag that no target line is able to carry.
+NOTIFY_TAG_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+
+
+class NotifyFrequency(StrEnum):
+    """When a topic's findings are sent: at once, or collected into a digest."""
+
+    INSTANT = "instant"
+    DAILY = "daily"
+    WEEKLY = "weekly"
+
 
 class Topic(SQLiteModel):
     """A monitored topic with associated feed URLs."""
@@ -339,7 +358,7 @@ class Topic(SQLiteModel):
     _bool_fields = ("is_active",)
     _required_dt_fields = ("created_at",)
     _optional_dt_fields = ("status_changed_at", "heartbeat_alerted_at")
-    _json_fields = {"feed_urls": [], "tags": []}  # noqa: RUF012 - declarative
+    _json_fields = {"feed_urls": [], "tags": [], "mute_terms": [], "notify_rules": {}}  # noqa: RUF012 - declarative
 
     id: int | None = None
     name: str
@@ -368,6 +387,19 @@ class Topic(SQLiteModel):
     # ``crud.create_topic`` and deliberately absent from ``update_topic``'s column
     # list, so an edit carrying a stale Topic can never rotate or blank it.
     generation: str = Field(default_factory=new_generation)
+    # Title keywords: an entry whose title contains one is dropped before analysis.
+    mute_terms: list[str] = Field(default_factory=list)
+    # Replaces the news-search query built from the topic name. None = built query.
+    search_query: str | None = None
+    notify_frequency: NotifyFrequency = NotifyFrequency.INSTANT
+    # Notification tag -> minimum importance a finding needs to reach that tag's
+    # targets. A tag with no rule, and every untagged target, always receives.
+    notify_rules: dict[str, int] = Field(default_factory=dict)
+    # Secret path segment of the topic's Atom feed. None = the feed is off.
+    # ``exclude=True`` keeps it out of every ``model_dump`` (exports, API) and so
+    # out of ``to_insert_dict``: only ``crud.set_topic_feed_token`` writes it, and
+    # an edit carrying a stale Topic cannot revoke or resurrect a token.
+    feed_token: str | None = Field(default=None, exclude=True)
 
     @field_validator("tags", mode="after")
     @classmethod

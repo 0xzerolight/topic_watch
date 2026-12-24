@@ -42,6 +42,7 @@ from app.migrations.m027_normalize_topic_tags import up as m027_up
 from app.migrations.m028_repair_knowledge_token_counts import up as m028_up
 from app.migrations.m029_revision_provenance import up as m029_up
 from app.migrations.m030_check_intents import up as m030_up
+from app.migrations.m036_topic_feature_columns import up as m036_up
 
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "baseline schema version", m001_up),
@@ -74,4 +75,5 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (28, "repair impossible knowledge_states token counts", m028_up),
     (29, "add model/basis_hash provenance to knowledge_revisions", m029_up),
     (30, "add check_intents: durable admission for accepted background checks", m030_up),
+    (36, "add topics mute_terms, search_query, notify_frequency, notify_rules, feed_token", m036_up),
 ]

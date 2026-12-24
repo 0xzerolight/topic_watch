@@ -4,7 +4,15 @@ import asyncio
 
 from pydantic import ValidationError
 
-from app.models import NOVELTY_INSTRUCTION_MAX_CHARS, FeedMode
+from app.models import (
+    MUTE_TERM_MAX_CHARS,
+    MUTE_TERMS_MAX,
+    NOTIFY_TAG_PATTERN,
+    NOVELTY_INSTRUCTION_MAX_CHARS,
+    SEARCH_QUERY_MAX_CHARS,
+    FeedMode,
+    NotifyFrequency,
+)
 from app.url_validation import validate_feed_urls
 
 
@@ -150,3 +158,82 @@ def parse_novelty_instruction(value: str, errors: list[str]) -> str | None:
         errors.append(f"Novelty instruction must be at most {NOVELTY_INSTRUCTION_MAX_CHARS} characters")
         return None
     return text
+
+
+def parse_mute_terms(value: str, errors: list[str]) -> list[str]:
+    """Parse the optional per-topic mute list: one title keyword per line.
+
+    Whitespace is collapsed and repeats are dropped case-insensitively, keeping
+    the first spelling. More than ``MUTE_TERMS_MAX`` terms, or a term longer than
+    ``MUTE_TERM_MAX_CHARS``, appends a message to ``errors`` and returns ``[]``.
+    """
+    terms: list[str] = []
+    seen: set[str] = set()
+    for line in value.splitlines():
+        term = " ".join(line.split())
+        if not term or term.casefold() in seen:
+            continue
+        seen.add(term.casefold())
+        terms.append(term)
+    if len(terms) > MUTE_TERMS_MAX:
+        errors.append(f"Mute list can hold at most {MUTE_TERMS_MAX} terms")
+        return []
+    if any(len(term) > MUTE_TERM_MAX_CHARS for term in terms):
+        errors.append(f"Each mute term must be at most {MUTE_TERM_MAX_CHARS} characters")
+        return []
+    return terms
+
+
+def parse_search_query(value: str, errors: list[str]) -> str | None:
+    """Parse the optional per-topic search query.
+
+    Blank input returns ``None`` (search with the query built from the topic
+    name). Input longer than ``SEARCH_QUERY_MAX_CHARS`` appends a message to
+    ``errors`` and returns ``None``.
+    """
+    text = " ".join(value.split())
+    if not text:
+        return None
+    if len(text) > SEARCH_QUERY_MAX_CHARS:
+        errors.append(f"Search query must be at most {SEARCH_QUERY_MAX_CHARS} characters")
+        return None
+    return text
+
+
+def parse_notify_frequency(value: str, errors: list[str]) -> NotifyFrequency:
+    """Parse the per-topic notify frequency. Blank input means instant."""
+    text = value.strip()
+    if not text:
+        return NotifyFrequency.INSTANT
+    try:
+        return NotifyFrequency(text)
+    except ValueError:
+        errors.append(f"Invalid notify frequency: {text!r}")
+        return NotifyFrequency.INSTANT
+
+
+def parse_notify_rules(value: str, errors: list[str]) -> dict[str, int]:
+    """Parse the optional per-topic routing rules: one ``tag=N`` per line.
+
+    ``N`` is the minimum importance (1-5) a finding needs to reach the targets
+    carrying that tag. A malformed line, an invalid tag, an out-of-range value or
+    a repeated tag appends a message to ``errors`` and returns ``{}``.
+    """
+    rules: dict[str, int] = {}
+    for line in value.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        tag, sep, raw = text.partition("=")
+        tag, raw = tag.strip(), raw.strip()
+        if not sep or not NOTIFY_TAG_PATTERN.fullmatch(tag):
+            errors.append(f"Routing rule {text!r} must look like tag=3 (tag: lowercase letters, digits, - and _)")
+            return {}
+        if not raw.isascii() or not raw.isdigit() or not 1 <= int(raw) <= 5:
+            errors.append(f"Routing rule {text!r} needs a whole-number importance between 1 and 5")
+            return {}
+        if tag in rules:
+            errors.append(f"Routing rule for tag {tag!r} is given twice")
+            return {}
+        rules[tag] = int(raw)
+    return rules
