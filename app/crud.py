@@ -1010,6 +1010,39 @@ def count_unseen_findings(conn: sqlite3.Connection, topic_id: int) -> int:
     return int(row[0])
 
 
+def list_findings(
+    conn: sqlite3.Connection,
+    *,
+    topic_id: int | None = None,
+    after_id: int | None = None,
+    limit: int = 50,
+) -> list[tuple[CheckResult, str]]:
+    """Findings (see :data:`_FINDING_SQL`) with their topic's name, oldest first.
+
+    With ``after_id`` the page starts right after that check id, so a caller that
+    passes the last id it saw walks every finding exactly once however many landed
+    in between. Without it, the page is the newest ``limit``. Ordered by ``id``,
+    the commit order: ``checked_at`` is allocated before the pipeline's awaits, so
+    a slow check can land behind a cursor that sorted on it (AUG-279).
+    """
+    where = [_FINDING_SQL]
+    params: list = [*_FINDING_PARAMS]
+    if topic_id is not None:
+        where.append("cr.topic_id = ?")
+        params.append(topic_id)
+    if after_id is not None:
+        where.append("cr.id > ?")
+        params.append(after_id)
+    direction = "DESC" if after_id is None else "ASC"
+    rows = conn.execute(
+        f"""SELECT cr.*, t.name AS topic_name FROM check_results cr JOIN topics t ON t.id = cr.topic_id
+            WHERE {" AND ".join(where)} ORDER BY cr.id {direction} LIMIT ?""",  # noqa: S608 - constant fragments
+        [*params, limit],
+    ).fetchall()
+    findings = [(CheckResult.from_row(row), str(row["topic_name"])) for row in rows]
+    return findings if after_id is not None else findings[::-1]
+
+
 def get_check_result(conn: sqlite3.Connection, check_id: int) -> CheckResult | None:
     """Get a check result by ID, or None if not found."""
     row = conn.execute("SELECT * FROM check_results WHERE id = ?", (check_id,)).fetchone()
@@ -1055,14 +1088,17 @@ def count_check_results(conn: sqlite3.Connection, topic_id: int, cutoff_id: int 
     return int(row[0])
 
 
-def max_check_result_id(conn: sqlite3.Connection, topic_id: int) -> int | None:
-    """Highest ``check_results.id`` for a topic, or None if it has none.
+def max_check_result_id(conn: sqlite3.Connection, topic_id: int | None = None) -> int | None:
+    """Highest ``check_results.id`` for a topic (or for all of them), or None if there is none.
 
     Mints a stable pagination cutoff: the first page of a traversal captures
     this value and later pages pass it back, so a check committing mid-browse
     cannot shift rows underneath an OFFSET-based page 2+ (AUG-314).
     """
-    row = conn.execute("SELECT MAX(id) FROM check_results WHERE topic_id = ?", (topic_id,)).fetchone()
+    if topic_id is None:
+        row = conn.execute("SELECT MAX(id) FROM check_results").fetchone()
+    else:
+        row = conn.execute("SELECT MAX(id) FROM check_results WHERE topic_id = ?", (topic_id,)).fetchone()
     return int(row[0]) if row[0] is not None else None
 
 

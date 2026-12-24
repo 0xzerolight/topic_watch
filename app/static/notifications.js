@@ -2,6 +2,11 @@
     "use strict";
 
     var STORAGE_KEY = "topic-watch-browser-notifications";
+    // The newest finding already announced in this browser, shared by every tab.
+    var CURSOR_KEY = "topic-watch-last-finding-id";
+    var FINDINGS_POLL_MS = 60000;
+    // More than this many at once (a laptop waking up) become one notification.
+    var FINDINGS_BURST = 3;
 
     function isSupported() {
         return "Notification" in window;
@@ -18,7 +23,12 @@
     function setEnabled(val) {
         try {
             localStorage.setItem(STORAGE_KEY, val ? "true" : "false");
+            // Switching off forgets the cursor, so switching back on later starts
+            // from that moment instead of announcing everything missed in between.
+            if (!val) localStorage.removeItem(CURSOR_KEY);
         } catch (e) {}
+        if (val) pollFindings();
+        else tabCursor = null;
     }
 
     function requestPermissionIfNeeded() {
@@ -75,6 +85,91 @@
         // Auto-close after 10 seconds
         setTimeout(function () { n.close(); }, 10000);
         return true;
+    }
+
+    // --- New findings (scheduled checks have no page event to hook into) ---
+
+    // The newest finding this tab has handled. Separate from the shared cursor:
+    // a tab that lost the race to announce still has to refresh its own rows.
+    var tabCursor = null;
+
+    function announcedCursor() {
+        try {
+            var id = parseInt(localStorage.getItem(CURSOR_KEY), 10);
+            return isNaN(id) ? null : id;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function setAnnouncedCursor(id) {
+        try {
+            localStorage.setItem(CURSOR_KEY, String(id));
+        } catch (e) {}
+    }
+
+    function refreshTopicRow(topicId) {
+        var row = document.getElementById("topic-" + topicId);
+        if (row && window.htmx) {
+            window.htmx.ajax("GET", "/topics/" + topicId + "/row", { target: row, swap: "outerHTML" });
+        }
+    }
+
+    function handleFindings(asked, data) {
+        var announced = announcedCursor();
+        tabCursor = data.last_id;
+        // A first poll only learns where "new" starts. A cursor above every check on
+        // record is left over from a deleted topic or a restored backup: start again.
+        if (announced === null || asked === null || data.last_id < asked) {
+            if (announced === null || data.last_id < asked) setAnnouncedCursor(data.last_id);
+            return;
+        }
+
+        // Claimed before showing, so another tab's poll finds nothing left to announce.
+        if (data.last_id > announced) setAnnouncedCursor(data.last_id);
+
+        var refreshed = {};
+        data.findings.forEach(function (finding) {
+            if (refreshed[finding.topic_id]) return;
+            refreshed[finding.topic_id] = true;
+            refreshTopicRow(finding.topic_id);
+        });
+
+        var fresh = data.findings.filter(function (finding) { return finding.id > announced; });
+        if (fresh.length > FINDINGS_BURST) {
+            show("Topic Watch", fresh.length + " new findings", { url: "/", tag: "findings-" + data.last_id });
+            return;
+        }
+        fresh.forEach(function (finding) {
+            show(
+                "New Info: " + finding.topic_name,
+                finding.summary || "Topic Watch found new information for \"" + finding.topic_name + "\".",
+                // One tag per finding: two tabs racing past the cursor still show one.
+                { url: "/topics/" + finding.topic_id, tag: "finding-" + finding.id }
+            );
+        });
+    }
+
+    /**
+     * Ask the server for findings newer than the last one announced, and announce
+     * them. The single path for every browser alert, manual check or scheduled.
+     */
+    function pollFindings() {
+        if (!isSupported() || !isEnabled() || Notification.permission !== "granted") return Promise.resolve();
+        var asked = tabCursor === null ? announcedCursor() : tabCursor;
+        var query = asked === null ? "limit=1" : "limit=100&after_id=" + asked;
+        return fetch("/api/v1/findings?" + query)
+            .then(function (response) {
+                if (!response.ok) throw new Error("HTTP " + response.status);
+                return response.json();
+            })
+            .then(function (data) { handleFindings(asked, data); })
+            .catch(function () { /* server restarting or offline: the next poll asks again */ });
+    }
+
+    function startFindingsPoll() {
+        pollFindings();
+        setInterval(pollFindings, FINDINGS_POLL_MS);
     }
 
     // --- Non-blocking on-page toast (always visible, no permission needed) ---
@@ -175,14 +270,17 @@
         window.location.reload();
     }
 
-    function surfaceHtmxError(evt, message) {
+    function surfaceHtmxError(evt, message, refused) {
         if (isSafeVerb(requestVerb(evt))) {
             toast(message + " Please try again.", function () {
                 htmxRetry(evt);
             });
             return;
         }
-        toast(message + " The change may or may not have been applied — reload to check.", function () {
+        var outcome = refused
+            ? " The change was not applied."
+            : " The change may or may not have been applied — reload to check.";
+        toast(message + outcome, function () {
             window.location.reload();
         }, "Reload");
     }
@@ -192,7 +290,8 @@
         // document, so one document-level listener covers every partial action.
         document.addEventListener("htmx:responseError", function (evt) {
             var status = evt.detail && evt.detail.xhr ? evt.detail.xhr.status : "?";
-            surfaceHtmxError(evt, "Request failed (HTTP " + status + ").");
+            // A 4xx is the server turning the request down before acting on it.
+            surfaceHtmxError(evt, "Request failed (HTTP " + status + ").", status >= 400 && status < 500);
         });
 
         document.addEventListener("htmx:sendError", function (evt) {
@@ -200,12 +299,17 @@
         });
     }
 
+    function start() {
+        wireHtmxErrorListeners();
+        startFindingsPoll();
+    }
+
     // This script loads in <head> without defer, so document.body is not yet
     // available; wait for the DOM before wiring listeners.
     if (document.readyState === "loading") {
-        document.addEventListener("DOMContentLoaded", wireHtmxErrorListeners);
+        document.addEventListener("DOMContentLoaded", start);
     } else {
-        wireHtmxErrorListeners();
+        start();
     }
 
     // Expose globally
@@ -215,6 +319,7 @@
         setEnabled: setEnabled,
         requestPermission: requestPermissionIfNeeded,
         show: show,
+        pollFindings: pollFindings,
         toast: toast
     };
 })();

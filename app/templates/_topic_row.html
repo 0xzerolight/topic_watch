@@ -4,7 +4,8 @@
     {%- if topic.status.value == "error" %}{% set _ = row_classes.append("row-problem") %}{% endif -%}
     {% if row_classes %} class="{{ row_classes | join(' ') }}"{% endif %}
     data-topic-name="{{ topic.name }}"
-    {#- The browser-notification gate (dashboard.html reads data-new-info). It
+    {#- What makes a fresh check announce itself at once (dashboard.html reads
+        data-new-info) instead of at the next findings poll. It
         requires the check to have intended a send, so a finding the importance
         gate muted never pops a desktop alert announcing it (AUG-129). -#}
     {% if last_check and last_check.has_new_info and last_check.notification_intended and not last_check.seen_at %}data-new-info="true"{% endif %}

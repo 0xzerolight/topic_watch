@@ -107,6 +107,7 @@ class FakeDocument extends FakeEventTarget {
  * @param {boolean} [opts.constructorThrows] - simulate the Android "Illegal
  *   constructor" case (AUG-128)
  * @param {boolean} [opts.ajaxThrows] - make window.htmx.ajax() throw
+ * @param {object} [opts.storage] - initial localStorage contents
  * @param {boolean} [opts.brokenStorage] - make localStorage throw (private mode)
  */
 function createHarness(opts) {
@@ -128,6 +129,7 @@ function createHarness(opts) {
         };
     }
     const localStorage = fakeStorage();
+    Object.entries(opts.storage || {}).forEach(([key, val]) => localStorage.setItem(key, val));
     const sessionStorage = fakeStorage();
     if (opts.brokenStorage) {
         localStorage.getItem = () => {
@@ -153,6 +155,22 @@ function createHarness(opts) {
             t.fired = true;
             t.fn();
         });
+    }
+
+    const intervals = [];
+    function fakeSetInterval(fn, delay) {
+        intervals.push({ fn, delay });
+        return intervals.length;
+    }
+
+    // Queue bodies with respondWith(); an unanswered fetch fails like a dead server.
+    const fetchCalls = [];
+    const fetchBodies = [];
+    function fakeFetch(url) {
+        fetchCalls.push(url);
+        if (!fetchBodies.length) return Promise.reject(new TypeError("Failed to fetch"));
+        const body = fetchBodies.shift();
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
     }
 
     const ajaxCalls = [];
@@ -225,6 +243,8 @@ function createHarness(opts) {
         Notification,
         setTimeout: fakeSetTimeout,
         clearTimeout: fakeClearTimeout,
+        setInterval: fakeSetInterval,
+        fetch: fakeFetch,
         console,
     });
 
@@ -242,6 +262,9 @@ function createHarness(opts) {
             return locationState.href;
         },
         constructedNotifications,
+        fetchCalls,
+        respondWith: (body) => fetchBodies.push(body),
+        intervals,
         flushTimers,
         getPermission: () => permission,
         setPermission: (v) => {

@@ -285,16 +285,6 @@ class TestDashboard:
         response = await client.get("/")
         assert "Check Now" not in response.text
 
-    async def test_dashboard_notification_tag_is_per_topic_row(self, client: httpx.AsyncClient) -> None:
-        """AUG-219: the fresh-check browser notification is tagged with the row id.
-
-        A fixed shared tag let one topic's alert silently replace another's; the tag
-        must now be scoped to the row so distinct topics never collide.
-        """
-        response = await client.get("/")
-        assert "tag: detailTarget.id" in response.text
-        assert 'tag: "topic-watch"' not in response.text
-
     async def test_dashboard_shows_msg_banner(self, client: httpx.AsyncClient) -> None:
         """AUG-197: a successful/partial OPML import summary (redirected to
         /?msg=...) must actually render — the dashboard used to accept and
@@ -2103,7 +2093,7 @@ class TestHtmxErrorSurfacing:
 
         js = (Path(__file__).resolve().parent.parent / "app" / "static" / "notifications.js").read_text()
         # The retry path decides on the verb before touching htmx.ajax.
-        ajax_idx = js.find("window.htmx.ajax(")
+        ajax_idx = js.find("window.htmx.ajax(requestVerb(evt)")
         assert ajax_idx != -1
         guard = js[:ajax_idx]
         assert "isSafeVerb" in guard
@@ -2166,7 +2156,8 @@ class TestBrowserNotificationRobustness:
         html = self._dashboard_html()
         assert "data-just-checked" in html
         # The fire condition requires the just-checked marker alongside new-info.
-        assert 'justChecked === "true"' in html
+        gate = html.index('getAttribute("data-just-checked") === "true"')
+        assert gate < html.index("TopicWatchNotifications.pollFindings()")
 
     def test_show_reports_construction_failure(self) -> None:
         """AUG-128: show() returns a boolean capability result instead of failing

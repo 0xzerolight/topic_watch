@@ -5,8 +5,9 @@ to trigger topic checks. Reuses existing CRUD functions and Pydantic models.
 """
 
 import sqlite3
+from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.checker import check_topic
@@ -16,6 +17,7 @@ from app.crud import (
     get_knowledge_state,
     get_topic,
     list_check_results,
+    list_findings,
     list_topics,
     max_check_result_id,
 )
@@ -23,9 +25,13 @@ from app.database import get_db
 from app.models import KnowledgeState, Topic, TopicStatus, normalize_tag
 from app.web.csrf import verify_csrf
 from app.web.dependencies import get_db_conn, get_settings
+from app.web.findings import stored_findings
 from app.web.state import _checking_state
 
 router = APIRouter(prefix="/api/v1", tags=["api"])
+
+# SQLite binds signed 64-bit integers; anything larger raises at bind time.
+_SQLITE_MAX_INT = 2**63 - 1
 
 
 class CheckTriggerResponse(BaseModel):
@@ -48,6 +54,68 @@ class CheckTriggerResponse(BaseModel):
     notification_sent: bool
     notification_error: str | None
     notify_disposition: str | None
+
+
+class Finding(BaseModel):
+    """One check that found new information. ``reasoning`` is deliberately absent."""
+
+    id: int
+    topic_id: int
+    topic_name: str
+    checked_at: datetime
+    summary: str | None
+    key_facts: list[str]
+    source_urls: list[str]
+    confidence: float | None
+    relevance: float | None
+    importance: int | None
+
+
+class FindingsResponse(BaseModel):
+    """A page of findings, oldest first, plus the cursor for the next one."""
+
+    findings: list[Finding]
+    last_id: int
+
+
+@router.get("/findings")
+async def api_list_findings(
+    after_id: int | None = Query(default=None, ge=0, le=_SQLITE_MAX_INT),
+    limit: int = 50,
+    conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
+) -> FindingsResponse:
+    """New information across every topic, for polling.
+
+    Only findings whose notification was intended are listed, the same gate as the
+    dashboard's unseen badge: one that a threshold muted is not news here either.
+
+    Without ``after_id`` the newest ``limit`` findings come back. Pass ``last_id``
+    as the next request's ``after_id`` to receive every later finding once. It is
+    never higher than the newest check on record, because deleting a topic or
+    restoring a backup lets check ids be handed out again: a cursor left above them
+    would hide every finding until the ids caught up.
+    """
+    limit = max(1, min(limit, 100))
+    findings = []
+    for check, topic_name in list_findings(conn, after_id=after_id, limit=limit):
+        assert check.id is not None
+        novelty = stored_findings(check)
+        findings.append(
+            Finding(
+                id=check.id,
+                topic_id=check.topic_id,
+                topic_name=topic_name,
+                checked_at=check.checked_at,
+                summary=novelty.summary if novelty else None,
+                key_facts=novelty.key_facts if novelty else [],
+                source_urls=novelty.source_urls if novelty else [],
+                confidence=novelty.confidence if novelty else None,
+                relevance=novelty.relevance if novelty else None,
+                importance=novelty.importance if novelty else None,
+            )
+        )
+    last_id = findings[-1].id if findings else min(after_id or 0, max_check_result_id(conn) or 0)
+    return FindingsResponse(findings=findings, last_id=last_id)
 
 
 @router.get("/topics")
