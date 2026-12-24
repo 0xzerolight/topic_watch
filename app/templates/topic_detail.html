@@ -56,6 +56,16 @@
    <small class="quiet">This topic is currently disabled and will not be checked automatically.</small></p>
 {% endif %}
 
+{# The reason for opening this page: what is new, before the settings and the
+   history that lead there. SIBLING of #status-area — never inside it. #}
+{% if latest_novelty %}
+<section class="card" aria-labelledby="latest-finding-kicker">
+    <span class="card-kicker" id="latest-finding-kicker">Latest finding</span>
+    <small class="quiet">{{ latest_finding.checked_at | localtime(relative=true) }}</small>
+    {% with novelty = latest_novelty %}{% include "_check_detail.html" %}{% endwith %}
+</section>
+{% endif %}
+
 {# At-a-glance metadata. SIBLING of #status-area — never inside it. #}
 <dl class="meta-grid">
     <div>
@@ -65,6 +75,20 @@
                 Every {{ formatted_interval }} <small class="quiet">(custom)</small>
             {% else %}
                 Every {{ default_interval }} <small class="quiet">(global default)</small>
+            {% endif %}
+        </dd>
+    </div>
+    <div>
+        <dt>Next check</dt>
+        <dd>
+            {% if not topic.is_active %}
+                Paused
+            {% elif topic.status.value != "ready" %}
+                -
+            {% elif next_check_at %}
+                {{ next_check_at | localtime(relative=true) }}
+            {% else %}
+                due now
             {% endif %}
         </dd>
     </div>

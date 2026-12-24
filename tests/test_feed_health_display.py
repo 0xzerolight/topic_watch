@@ -1,5 +1,6 @@
 """Tests for feed health display in the UI."""
 
+import re
 import sqlite3
 from collections.abc import AsyncGenerator
 
@@ -7,9 +8,9 @@ import httpx
 import pytest
 
 from app.config import LLMSettings, NotificationSettings, Settings
-from app.crud import create_topic, upsert_feed_health_failure, upsert_feed_health_success
+from app.crud import create_check_result, create_topic, upsert_feed_health_failure, upsert_feed_health_success
 from app.main import app
-from app.models import FeedMode, Topic, TopicStatus
+from app.models import CheckResult, FeedMode, Topic, TopicStatus
 from app.web.dependencies import get_db_conn, get_settings
 
 CSRF_TEST_TOKEN = "test-csrf-token-for-tests"
@@ -498,6 +499,55 @@ class TestFeedSourceFragment:
         assert response.status_code == 200
         assert "status-error" in response.text
         assert "Unhealthy" in response.text
+
+    async def test_failing_feed_shows_reason_and_retry_time(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        """F-I5: the reason is page text, not only a tooltip; a recovered feed shows neither."""
+        broken, recovered = "https://broken.example.com/feed.xml", "https://ok.example.com/feed.xml"
+        topic = _make_topic(db_conn, feed_urls=[broken, recovered])
+        for _ in range(3):
+            upsert_feed_health_failure(db_conn, broken, "HTTP 503 <gone>")
+        upsert_feed_health_failure(db_conn, recovered, "old problem")
+        upsert_feed_health_success(db_conn, recovered)
+        db_conn.commit()
+
+        html = (await client.get(f"/topics/{topic.id}/feed-source")).text
+        assert "<p>HTTP 503 &lt;gone&gt;</p>" in html
+        assert re.search(r"Backing off \(next retry ~\d+m\)", html)
+        assert "old problem" not in html
+
+    @pytest.mark.parametrize("mode", [FeedMode.AUTO, FeedMode.EXA])
+    async def test_only_manual_feeds_claim_a_backoff(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection, mode: FeedMode
+    ) -> None:
+        """AUG-213: AUTO and Exa sources are retried on their own rules."""
+        from app.config import ExaSettings
+        from app.scraping.exa import exa_search_endpoint
+        from app.scraping.routing import router as provider_router
+
+        topic = _make_topic(db_conn, feed_mode=mode, feed_urls=[])
+        url = (
+            exa_search_endpoint(ExaSettings())
+            if mode is FeedMode.EXA
+            else provider_router.get_provider().build_feed_url(topic)
+        )
+        for _ in range(3):
+            upsert_feed_health_failure(db_conn, url, "HTTP 401")
+        db_conn.commit()
+
+        html = (await client.get(f"/topics/{topic.id}/feed-source")).text
+        assert "Unhealthy" in html
+        assert "<p>HTTP 401</p>" in html
+        assert "Backing off" not in html
+
+    async def test_failing_check_reason_is_in_the_callout(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn)
+        create_check_result(db_conn, CheckResult(topic_id=topic.id, stage_error="sources_failed: all feeds timed out"))
+        db_conn.commit()
+        assert "all feeds timed out" in (await client.get(f"/topics/{topic.id}/feed-source")).text
 
     async def test_fragment_manual_not_checked(self, client: httpx.AsyncClient, db_conn: sqlite3.Connection) -> None:
         """Manual mode: a feed with no health row reads 'Not yet checked', not 'Unknown'."""

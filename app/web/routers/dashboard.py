@@ -5,14 +5,16 @@ import sqlite3
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse
 
+from app.config import Settings
 from app.crud import (
     get_dashboard_data,
     get_dashboard_stats,
+    next_check_at,
     search_dashboard_data,
 )
 from app.models import normalize_tag
 from app.scheduler import scheduler_health
-from app.web.dependencies import get_db_conn
+from app.web.dependencies import get_db_conn, get_settings
 from app.web.routers import background
 from app.web.routers.templates import templates
 
@@ -21,6 +23,15 @@ router = APIRouter()
 # OPML import banners (AUG-197) are bounded so a pathological message can't
 # visually flood the dashboard.
 _MAX_DASHBOARD_MSG_LEN = 300
+
+
+def _with_next_check(topic_data: list[dict], settings: Settings) -> list[dict]:
+    """Add when each listed topic is due next; the interval default lives in settings, not the database."""
+    default_interval = settings.check_interval_minutes
+    return [
+        {**item, "next_check_at": next_check_at(item["topic"], item["schedule_anchor"], default_interval)}
+        for item in topic_data
+    ]
 
 
 @router.get("/health")
@@ -46,6 +57,7 @@ async def dashboard(
     tag: str | None = None,
     error: str | None = None,
     msg: str | None = None,
+    settings: Settings = Depends(get_settings),
 ):
     """Dashboard showing all topics with status and last check time."""
     topic_data = get_dashboard_data(conn)
@@ -80,7 +92,7 @@ async def dashboard(
         request,
         "dashboard.html",
         {
-            "topic_data": topic_data,
+            "topic_data": _with_next_check(topic_data, settings),
             "topics_in_progress": await background.topic_ids_in_progress(conn),
             "status_counts": status_counts,
             "all_tags": all_tags,
@@ -99,6 +111,7 @@ async def search_topics(
     q: str = "",
     status: str = "all",
     tag: str = "",
+    settings: Settings = Depends(get_settings),
 ):
     """HTMX partial: filtered topic list for search/filter.
 
@@ -117,5 +130,8 @@ async def search_topics(
     return templates.TemplateResponse(
         request,
         "_topic_list.html",
-        {"topic_data": topic_data, "topics_in_progress": await background.topic_ids_in_progress(conn)},
+        {
+            "topic_data": _with_next_check(topic_data, settings),
+            "topics_in_progress": await background.topic_ids_in_progress(conn),
+        },
     )

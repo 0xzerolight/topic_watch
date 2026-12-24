@@ -3185,6 +3185,101 @@ class TestCheckAll:
         assert db_conn.execute("SELECT COUNT(*) FROM check_intents").fetchone()[0] == 1
 
 
+class TestLatestFinding:
+    """W-I3: the topic page opens with what is new, not with its settings."""
+
+    def _check(self, conn: sqlite3.Connection, topic: Topic, summary: str | None, **overrides) -> None:
+        novelty = NoveltyResult(has_new_info=True, confidence=0.9, summary=summary) if summary else None
+        create_check_result(
+            conn,
+            CheckResult(
+                topic_id=topic.id,
+                has_new_info=novelty is not None,
+                llm_response=novelty.model_dump_json() if novelty else None,
+                **overrides,
+            ),
+        )
+        conn.commit()
+
+    async def test_shows_the_newest_finding_above_the_metadata(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn)
+        self._check(db_conn, topic, "Older news")
+        self._check(db_conn, topic, "Newest <news>")
+        self._check(db_conn, topic, "Muted news", notify_disposition="suppressed_importance")
+        self._check(db_conn, topic, None)
+
+        html = (await client.get(f"/topics/{topic.id}")).text
+        card = html[html.index("Latest finding") : html.index("Check interval")]
+        assert "Newest &lt;news&gt;" in card
+        assert "Older news" not in html and "Muted news" not in html
+
+    async def test_absent_without_a_readable_finding(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn)
+        create_check_result(db_conn, CheckResult(topic_id=topic.id, has_new_info=True, llm_response="not json"))
+        db_conn.commit()
+        assert "Latest finding" not in (await client.get(f"/topics/{topic.id}")).text
+
+
+class TestNextCheckTime:
+    """W-I7: the page says when the scheduler will look again (default interval 6h)."""
+
+    async def _shown(self, client: httpx.AsyncClient, topic: Topic) -> str:
+        html = (await client.get(f"/topics/{topic.id}")).text
+        cell = re.search(r"<dt>Next check</dt>\s*<dd>(.*?)</dd>", html, re.DOTALL)
+        assert cell is not None
+        return re.sub(r"<[^>]*>", "", cell.group(1)).strip()
+
+    def _checked(self, conn: sqlite3.Connection, topic: Topic, at: datetime) -> None:
+        create_check_result(conn, CheckResult(topic_id=topic.id, checked_at=at))
+        conn.commit()
+
+    @pytest.mark.parametrize(
+        ("overrides", "checked_ago", "expected"),
+        [
+            ({}, timedelta(hours=1), "in 4h"),
+            ({"check_interval_minutes": 90}, timedelta(minutes=30), "in 59m"),
+            ({}, timedelta(hours=7), "due now"),
+            ({}, None, "due now"),
+            ({"is_active": False}, timedelta(hours=1), "Paused"),
+            ({"status": TopicStatus.ERROR}, timedelta(hours=1), "-"),
+        ],
+    )
+    async def test_detail_page(
+        self,
+        client: httpx.AsyncClient,
+        db_conn: sqlite3.Connection,
+        overrides: dict,
+        checked_ago: timedelta | None,
+        expected: str,
+    ) -> None:
+        topic = _make_topic(db_conn, **overrides)
+        if checked_ago is not None:
+            self._checked(db_conn, topic, datetime.now(UTC) - checked_ago)
+        assert await self._shown(client, topic) == expected
+
+    async def test_counts_from_the_check_the_scheduler_counts_from(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        """A check stamped in the future does not anchor the schedule (AUG-278)."""
+        topic = _make_topic(db_conn)
+        self._checked(db_conn, topic, datetime.now(UTC) - timedelta(hours=1))
+        self._checked(db_conn, topic, datetime.now(UTC) + timedelta(days=3))
+        assert await self._shown(client, topic) == "in 4h"
+
+    async def test_dashboard_tooltip_agrees_on_every_path(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn)
+        self._checked(db_conn, topic, datetime.now(UTC) - timedelta(hours=1))
+        for path in ("/", "/topics/search", f"/topics/{topic.id}/row?since=new"):
+            html = (await client.get(path, headers={"HX-Request": "true"})).text
+            assert 'data-note="Next check in 4h"' in html, path
+
+
 class TestCheckProgress:
     """W-I2: an accepted check is visible wherever the user lands after asking for it."""
 

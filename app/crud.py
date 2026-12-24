@@ -25,6 +25,7 @@ from app.models import (
     PendingWebhook,
     Topic,
     TopicStatus,
+    _coerce_dt,
     to_db_utc,
     to_utc,
 )
@@ -299,6 +300,12 @@ _FINDING_SQL = (
 # idx_check_results_unseen (migration 035), or SQLite will not use that index.
 _UNSEEN_COUNT_SQL = f"SELECT COUNT(*) FROM check_results WHERE {_FINDING_SQL} AND seen_at IS NULL AND topic_id = "
 
+# The check a topic's next one is counted from; see _DUE_TOPICS_SQL, which decides
+# with the same rule. Binds one value, the schedule horizon.
+_SCHEDULE_ANCHOR_SQL = """SELECT checked_at FROM check_results
+             WHERE topic_id = t.id AND checked_at <= ?
+             ORDER BY checked_at DESC LIMIT 1"""
+
 _DASHBOARD_SELECT = f"""
     SELECT t.*,
            cr.id AS cr_id,
@@ -313,7 +320,8 @@ _DASHBOARD_SELECT = f"""
            cr.seen_at AS cr_seen_at,
            cr.notify_disposition AS cr_notify_disposition,
            (SELECT COUNT(*) FROM articles WHERE articles.topic_id = t.id) AS article_count,
-           ({_UNSEEN_COUNT_SQL} t.id) AS unseen_count
+           ({_UNSEEN_COUNT_SQL} t.id) AS unseen_count,
+           ({_SCHEDULE_ANCHOR_SQL}) AS schedule_anchor
     FROM topics t
     LEFT JOIN check_results cr ON cr.id = (
         SELECT id FROM check_results
@@ -335,7 +343,7 @@ def _query_dashboard_rows(
     """
     rows = conn.execute(
         f"{_DASHBOARD_SELECT}{where_sql} ORDER BY t.name",
-        [*_FINDING_PARAMS, *params],
+        [*_FINDING_PARAMS, _schedule_horizon(), *params],
     ).fetchall()
 
     result = []
@@ -354,6 +362,7 @@ def _query_dashboard_rows(
                 "last_check": last_check,
                 "article_count": row["article_count"],
                 "unseen_count": row["unseen_count"],
+                "schedule_anchor": _coerce_dt(row["schedule_anchor"], "checked_at"),
             }
         )
     return result
@@ -469,6 +478,32 @@ _DUE_TOPICS_SQL = """
 """
 
 
+def _schedule_horizon() -> str:
+    """The newest timestamp a check may carry and still anchor its topic's schedule."""
+    return to_db_utc(datetime.now(UTC) + timedelta(minutes=FUTURE_ANCHOR_SKEW_MINUTES))
+
+
+def get_schedule_anchor(conn: sqlite3.Connection, topic_id: int) -> datetime | None:
+    """The check time one topic's next check is counted from, or None if it has none."""
+    row = conn.execute(
+        f"SELECT ({_SCHEDULE_ANCHOR_SQL}) AS anchor FROM topics t WHERE t.id = ?",  # noqa: S608 - constant fragment
+        (_schedule_horizon(), topic_id),
+    ).fetchone()
+    return _coerce_dt(row["anchor"], "checked_at") if row else None
+
+
+def next_check_at(topic: Topic, anchor: datetime | None, default_interval_minutes: int) -> datetime | None:
+    """When the scheduler will next pick this active READY topic up, or None if it is due now.
+
+    Due includes the coming minute: the scheduler ticks once a minute, so a time
+    closer than that says nothing.
+    """
+    if anchor is None:
+        return None
+    due = anchor + timedelta(minutes=topic.check_interval_minutes or default_interval_minutes)
+    return due if due - datetime.now(UTC) >= timedelta(minutes=1) else None
+
+
 def get_topics_due_for_check(conn: sqlite3.Connection, default_interval_minutes: int) -> list[Topic]:
     """Get active READY topics whose check interval has elapsed.
 
@@ -478,10 +513,9 @@ def get_topics_due_for_check(conn: sqlite3.Connection, default_interval_minutes:
     :data:`_DUE_TOPICS_SQL`). NULLIF guards against a stored 0 falling through
     COALESCE as non-NULL.
     """
-    horizon = to_db_utc(datetime.now(UTC) + timedelta(minutes=FUTURE_ANCHOR_SKEW_MINUTES))
     rows = conn.execute(
         _DUE_TOPICS_SQL,
-        {"horizon": horizon, "default_interval": default_interval_minutes},
+        {"horizon": _schedule_horizon(), "default_interval": default_interval_minutes},
     ).fetchall()
     topics = []
     for row in rows:

@@ -65,7 +65,11 @@
     </td>
     <td class="cell-stack" data-label="Last Check">
         {% if last_check %}
-            <span class="num">{{ last_check.checked_at | localtime(relative=true) }}</span>
+            {% set next_check = "" %}
+            {% if topic.is_active and topic.status.value == "ready" %}
+                {% set next_check = "Next check " ~ (next_check_at | timeago if next_check_at else "due now") %}
+            {% endif %}
+            <span class="num">{{ last_check.checked_at | localtime(relative=true, note=next_check) }}</span>
             {{ last_check.confidence | confidence_value }}
         {% else %}
             Never

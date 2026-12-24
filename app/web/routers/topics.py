@@ -35,20 +35,24 @@ from app.crud import (
     get_knowledge_revision,
     get_knowledge_state,
     get_previous_knowledge_revision,
+    get_schedule_anchor,
     get_topic,
     get_topic_by_name,
     list_article_headers_for_topic,
     list_check_results,
+    list_findings,
     list_knowledge_revision_headers,
     list_topics,
     mark_check_seen,
     max_check_result_id,
+    next_check_at,
     sum_check_tokens,
     update_topic,
     update_topic_config,
     update_topic_init_status,
 )
 from app.database import short_conn
+from app.feed_backoff import feed_backoff_until
 from app.models import (
     NOVELTY_INSTRUCTION_MAX_CHARS,
     CheckIntent,
@@ -60,6 +64,7 @@ from app.models import (
     normalize_tags,
 )
 from app.notifications import format_notification
+from app.scraping.exa import exa_search_endpoint
 from app.scraping.routing import router as provider_router
 from app.web.csrf import verify_csrf
 from app.web.dependencies import get_db_conn, get_settings
@@ -72,6 +77,7 @@ from app.web.routers._validation import (
     parse_topic_name,
     validate_topic_form,
 )
+from app.web.routers.feed_health import _format_backoff_label
 from app.web.routers.templates import templates
 from app.web.state import _checking_state
 from app.webhooks import build_webhook_intents, deliver_webhook_intents
@@ -194,7 +200,7 @@ async def create_topic_handler(
     return RedirectResponse(url=f"/topics/{created.id}", status_code=303)
 
 
-def _feed_source_context(conn: sqlite3.Connection, topic: Topic, topic_id: int) -> dict:
+def _feed_source_context(conn: sqlite3.Connection, topic: Topic, topic_id: int, settings: Settings) -> dict:
     """Feed Source section context, shared by the detail page and its poll endpoint.
 
     Single source for auto_feed_url / auto_feed_urls / feed_health_map so the full-page
@@ -210,27 +216,41 @@ def _feed_source_context(conn: sqlite3.Connection, topic: Topic, topic_id: int) 
     """
     auto_feed_url = None
     auto_feed_urls: list[str] = []
-    feed_health_map = {}
+    exa_endpoint = None
     if topic.feed_mode == FeedMode.AUTO:
         auto_feed_url = provider_router.get_provider().build_feed_url(topic)
-        auto_feed_urls = [p.build_feed_url(topic) for p in provider_router.providers]
         # Show health for all provider URLs, not just the active one.
-        for url in auto_feed_urls:
-            health = get_feed_health(conn, url)
-            if health:
-                feed_health_map[url] = health
+        source_urls = auto_feed_urls = [p.build_feed_url(topic) for p in provider_router.providers]
+    elif topic.feed_mode == FeedMode.EXA:
+        exa_endpoint = exa_search_endpoint(settings.exa)
+        source_urls = [exa_endpoint]
     else:
-        for url in topic.feed_urls:
-            health = get_feed_health(conn, url)
-            if health:
-                feed_health_map[url] = health
+        source_urls = topic.feed_urls
+    feed_health_map = {url: health for url in source_urls if (health := get_feed_health(conn, url))}
+
+    # Only manual feeds are skipped by this backoff; saying it of the others would
+    # promise a retry time the runtime never honors (AUG-213).
+    backoff_map: dict[str, str] = {}
+    if topic.feed_mode == FeedMode.MANUAL:
+        now = datetime.now(UTC)
+        for url, health in feed_health_map.items():
+            until = feed_backoff_until(
+                health,
+                now=now,
+                base_minutes=settings.feed_backoff_base_minutes,
+                cap_hours=settings.feed_backoff_cap_hours,
+            )
+            if until is not None and until > now:
+                backoff_map[url] = _format_backoff_label(until, now)
 
     latest_checks = list_check_results(conn, topic_id, limit=1)
 
     return {
         "auto_feed_url": auto_feed_url,
         "auto_feed_urls": auto_feed_urls,
+        "exa_endpoint": exa_endpoint,
         "feed_health_map": feed_health_map,
+        "backoff_map": backoff_map,
         "latest_check": latest_checks[0] if latest_checks else None,
     }
 
@@ -278,6 +298,8 @@ async def topic_detail(
     # path stops hydrating it (list_articles_for_topic stays for exports/analysis).
     articles = list_article_headers_for_topic(conn, topic_id, limit=per_page)
     article_count = count_articles_for_topic(conn, topic_id)
+    findings = list_findings(conn, topic_id=topic_id, limit=1)
+    latest_finding = findings[0][0] if findings else None
 
     formatted = format_interval(topic.check_interval_minutes) if topic.check_interval_minutes else ""
     return templates.TemplateResponse(
@@ -301,7 +323,10 @@ async def topic_detail(
             "global_confidence_threshold": settings.min_confidence_threshold,
             "global_relevance_threshold": settings.min_relevance_threshold,
             "checking": topic.status is TopicStatus.READY and topic_id in await background.topic_ids_in_progress(conn),
-            **_feed_source_context(conn, topic, topic_id),
+            "latest_finding": latest_finding,
+            "latest_novelty": stored_findings(latest_finding) if latest_finding else None,
+            "next_check_at": next_check_at(topic, get_schedule_anchor(conn, topic_id), settings.check_interval_minutes),
+            **_feed_source_context(conn, topic, topic_id, settings),
         },
     )
 
@@ -561,6 +586,7 @@ async def topic_feed_source(
     request: Request,
     topic_id: int,
     conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
+    settings: Settings = Depends(get_settings),
 ):
     """HTMX partial: feed-source health fragment, polled every 30s from the detail page.
 
@@ -577,15 +603,15 @@ async def topic_feed_source(
     return templates.TemplateResponse(
         request,
         "_feed_source.html",
-        {"topic": topic, **_feed_source_context(conn, topic, topic_id)},
+        {"topic": topic, **_feed_source_context(conn, topic, topic_id, settings)},
     )
 
 
-async def _topic_row_context(conn: sqlite3.Connection, topic: Topic, topic_id: int) -> dict:
+async def _topic_row_context(conn: sqlite3.Connection, settings: Settings, topic: Topic, topic_id: int) -> dict:
     """Build the shared ``_topic_row.html`` context (OVH-154).
 
     Single source for the topic-row partial's data: the topic, its most recent
-    check, a COUNT-based article total, and whether a check is in progress. Used
+    check and when the next is due, a COUNT-based article total, and whether a check is in progress. Used
     by both the check/redirect path and toggle-active so the article-count source
     can no longer drift between them. ``just_checked`` is intentionally NOT
     included here — callers add it only where a fresh check just ran (see
@@ -596,6 +622,7 @@ async def _topic_row_context(conn: sqlite3.Connection, topic: Topic, topic_id: i
     return {
         "topic": topic,
         "last_check": checks[0] if checks else None,
+        "next_check_at": next_check_at(topic, get_schedule_anchor(conn, topic_id), settings.check_interval_minutes),
         "article_count": count_articles_for_topic(conn, topic_id),
         "unseen_count": count_unseen_findings(conn, topic_id),
         "checking": topic_id in await background.topic_ids_in_progress(conn),
@@ -605,6 +632,7 @@ async def _topic_row_context(conn: sqlite3.Connection, topic: Topic, topic_id: i
 async def _topic_row_response(
     request: Request,
     conn: sqlite3.Connection,
+    settings: Settings,
     topic: Topic,
     topic_id: int,
     *,
@@ -621,7 +649,7 @@ async def _topic_row_response(
     if not request.headers.get("HX-Request"):
         return RedirectResponse(url=f"/topics/{topic_id}", status_code=303)
 
-    context = await _topic_row_context(conn, topic, topic_id)
+    context = await _topic_row_context(conn, settings, topic, topic_id)
     if just_checked:
         context["checking"] = False
     return templates.TemplateResponse(request, "_topic_row.html", {**context, "just_checked": just_checked})
@@ -634,6 +662,7 @@ async def topic_row(
     since: str | None = None,
     since_check_id: int | None = None,
     conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
+    settings: Settings = Depends(get_settings),
 ):
     """HTMX partial: single dashboard row, polled while a topic is new/researching
     or while a check of it is accepted or running.
@@ -662,17 +691,17 @@ async def topic_row(
     if since_check_id is not None:
         latest = list_check_results(conn, topic_id, limit=1)
         if latest and latest[0].id != since_check_id:
-            return await _topic_row_response(request, conn, topic, topic_id, just_checked=True)
+            return await _topic_row_response(request, conn, settings, topic, topic_id, just_checked=True)
         if topic_id in await background.topic_ids_in_progress(conn):
             return Response(status_code=204)
-        return await _topic_row_response(request, conn, topic, topic_id)
+        return await _topic_row_response(request, conn, settings, topic, topic_id)
 
     if since is not None and topic.status.value == since:
         return Response(status_code=204)
 
     # just_checked stays False: a status-poll re-render must not re-fire the
     # dashboard's browser notification (OVH-119).
-    return await _topic_row_response(request, conn, topic, topic_id)
+    return await _topic_row_response(request, conn, settings, topic, topic_id)
 
 
 @router.post("/topics/{topic_id}/check", response_class=HTMLResponse, dependencies=[Depends(verify_csrf)])
@@ -707,7 +736,7 @@ async def check_topic_handler(
     # still polling toward the in-flight check's completion. Not ready: check_topic
     # would only answer 'skipped: topic not ready', so there is nothing to admit.
     if await _checking_state.is_checking(topic_id) or topic.status is not TopicStatus.READY:
-        return await _topic_row_response(request, conn, topic, topic_id)
+        return await _topic_row_response(request, conn, settings, topic, topic_id)
 
     # Record the accepted command BEFORE answering (AUG-286): a crash after the
     # response used to lose it with nothing on disk to say it was ever asked for.
@@ -730,7 +759,7 @@ async def check_topic_handler(
     db_path = getattr(request.app.state, "db_path", None)
     background_tasks.add_task(background._run_single_check, intent, settings, db_path)
 
-    return await _topic_row_response(request, conn, topic, topic_id)
+    return await _topic_row_response(request, conn, settings, topic, topic_id)
 
 
 @router.post("/topics/{topic_id}/toggle-active", dependencies=[Depends(verify_csrf)])
@@ -738,6 +767,7 @@ async def set_topic_active(
     request: Request,
     topic_id: int,
     conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
+    settings: Settings = Depends(get_settings),
     active: bool = Form(...),
 ):
     """Set a topic's monitoring state to the submitted value.
@@ -765,7 +795,7 @@ async def set_topic_active(
         return templates.TemplateResponse(
             request,
             "_topic_row.html",
-            await _topic_row_context(conn, topic, topic_id),
+            await _topic_row_context(conn, settings, topic, topic_id),
         )
 
     return RedirectResponse(url=f"/topics/{topic_id}", status_code=303)

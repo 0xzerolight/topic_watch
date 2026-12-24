@@ -1,5 +1,30 @@
 {% from "_feed_status.html" import feed_status %}
 {# file-scoped import: needed when this fragment renders standalone via /feed-source #}
+{# Health badge of one source. `unchecked` is what to show while it has no health row. #}
+{% macro source_health(url, unchecked=("not-checked", "No health data yet — pending first check")) %}
+{%- if url in feed_health_map -%}
+    {%- set fh = feed_health_map[url] -%}
+    {%- if fh.consecutive_failures == 0 -%}
+        {{ feed_status("healthy", "Healthy (%d fetches, %d failures)" % (fh.total_fetches, fh.total_failures)) }}
+    {%- elif fh.consecutive_failures <= 2 -%}
+        {{ feed_status("degraded", "Degraded (%d consecutive failures)" % fh.consecutive_failures) }}
+    {%- else -%}
+        {{ feed_status("unhealthy", "Unhealthy (%d consecutive failures)" % fh.consecutive_failures) }}
+    {%- endif -%}
+{%- else -%}
+    {{ feed_status(*unchecked) }}
+{%- endif -%}
+{% endmacro %}
+{# What is wrong with a failing source, in words rather than only as a tooltip. #}
+{% macro source_error(url) %}
+{% set fh = feed_health_map.get(url) %}
+{% if fh and fh.consecutive_failures %}
+<div class="source-error">
+    {{ fh.last_error_message | sanitize_error }}
+    {% if url in backoff_map %}<p>Backing off ({{ backoff_map[url] }}).</p>{% endif %}
+</div>
+{% endif %}
+{% endmacro %}
 {% if topic is none %}
 <h2>Feed Source</h2>
 <p>This topic no longer exists — it may have been deleted in another tab.</p>
@@ -21,6 +46,7 @@
     <div class="source-warning">
         <span class="badge badge--bad"><span class="badge-dot"></span>Sources failing</span>
         <p>The most recent check found no usable source — this topic's silence may not mean "nothing new". <a href="/feeds">Feed Health</a></p>
+        <p><small>{{ latest_check.stage_error }}</small></p>
     </div>
     {% endif %}
     <h2>Feed Source</h2>
@@ -29,47 +55,31 @@
     <ul>
         {% for url in auto_feed_urls %}
         <li>
-            {%- if url in feed_health_map -%}
-                {%- set fh = feed_health_map[url] -%}
-                {%- if fh.consecutive_failures == 0 -%}
-                    {{ feed_status("healthy", "Healthy (%d fetches, %d failures)" % (fh.total_fetches, fh.total_failures)) }}
-                {%- elif fh.consecutive_failures <= 2 -%}
-                    {{ feed_status("degraded", "Degraded (%d consecutive failures)" % fh.consecutive_failures) }}
-                {%- else -%}
-                    {{ feed_status("unhealthy", "Unhealthy (%d consecutive failures): %s" % (fh.consecutive_failures, fh.last_error_message)) }}
-                {%- endif -%}
-            {%- elif auto_feed_url and url != auto_feed_url -%}
-                {{ feed_status("standby", "Standby provider — only fetched if the primary fails") }}
-            {%- else -%}
-                {{ feed_status("not-checked", "No health data yet — pending first check") }}
-            {%- endif -%}
+            {% if auto_feed_url and url != auto_feed_url %}
+            {{ source_health(url, ("standby", "Standby provider — only fetched if the primary fails")) }}
+            {% else %}
+            {{ source_health(url) }}
+            {% endif %}
             <strong>{{ url|feed_source_name }}</strong>
             <a href="{{ url|safe_href }}" target="_blank">{{ url|truncate(80) }}</a>
+            {{ source_error(url) }}
         </li>
         {% endfor %}
     </ul>
     {% endif %}
     {% elif topic.feed_mode.value == "exa" %}
     <p>Uses Exa AI semantic search — no fixed RSS feeds. Matching articles are found via the Exa search API on each check.</p>
+    <p>{{ source_health(exa_endpoint) }}</p>
+    {{ source_error(exa_endpoint) }}
     {% else %}
     {% if topic.feed_urls %}
     <ul>
         {% for url in topic.feed_urls %}
         <li>
-            {%- if url in feed_health_map -%}
-                {%- set fh = feed_health_map[url] -%}
-                {%- if fh.consecutive_failures == 0 -%}
-                    {{ feed_status("healthy", "Healthy (%d fetches, %d failures)" % (fh.total_fetches, fh.total_failures)) }}
-                {%- elif fh.consecutive_failures <= 2 -%}
-                    {{ feed_status("degraded", "Degraded (%d consecutive failures)" % fh.consecutive_failures) }}
-                {%- else -%}
-                    {{ feed_status("unhealthy", "Unhealthy (%d consecutive failures): %s" % (fh.consecutive_failures, fh.last_error_message)) }}
-                {%- endif -%}
-            {%- else -%}
-                {{ feed_status("not-checked", "No health data yet — pending first check") }}
-            {%- endif -%}
+            {{ source_health(url) }}
             <strong>{{ url|feed_source_name }}</strong>
             <a href="{{ url|safe_href }}" target="_blank">{{ url }}</a>
+            {{ source_error(url) }}
         </li>
         {% endfor %}
     </ul>
