@@ -67,6 +67,7 @@ def valid_form_data(**overrides) -> dict:
         "min_confidence_threshold": "0.7",
         "min_relevance_threshold": "0.5",
         "silence_heartbeat_checks": "3",
+        "llm_monthly_token_limit": "0",
         "secure_cookies": "true",
         "feed_max_retries": "2",
         "content_fetch_concurrency": "3",
@@ -611,6 +612,18 @@ class TestSettingsPost:
                 follow_redirects=False,
             )
         assert app.state.settings.silence_heartbeat_checks == 7
+
+    async def test_llm_monthly_token_limit_persisted(self, client: httpx.AsyncClient) -> None:
+        """llm_monthly_token_limit from the form is saved, and the page offers the field."""
+        with patch("app.web.routers.settings.save_settings_to_yaml"):
+            await client.post(
+                "/settings",
+                data={**self._valid_form_data(), "llm_monthly_token_limit": "1500000"},
+                follow_redirects=False,
+            )
+        assert app.state.settings.llm_monthly_token_limit == 1_500_000
+        page = await client.get("/settings")
+        assert 'name="llm_monthly_token_limit"' in page.text
 
     async def test_secure_cookies_persisted(self, client: httpx.AsyncClient) -> None:
         """secure_cookies checkbox from the form is saved, not silently reset to False."""

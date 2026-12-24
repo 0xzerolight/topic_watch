@@ -60,6 +60,7 @@ _SCALAR_FORM_FIELDS: tuple[str, ...] = (
     "min_confidence_threshold",
     "min_relevance_threshold",
     "silence_heartbeat_checks",
+    "llm_monthly_token_limit",
     "feed_max_retries",
     "content_fetch_concurrency",
     "scheduler_misfire_grace_time",

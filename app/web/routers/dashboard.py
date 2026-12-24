@@ -5,14 +5,16 @@ import sqlite3
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse
 
+from app.config import Settings
 from app.crud import (
     get_dashboard_data,
     get_dashboard_stats,
+    llm_tokens_this_month,
     search_dashboard_data,
 )
 from app.models import normalize_tag
 from app.scheduler import scheduler_health
-from app.web.dependencies import get_db_conn
+from app.web.dependencies import get_db_conn, get_settings
 from app.web.routers.templates import templates
 
 router = APIRouter()
@@ -42,6 +44,7 @@ async def health_check(conn: sqlite3.Connection = Depends(get_db_conn, scope="fu
 async def dashboard(
     request: Request,
     conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
+    settings: Settings = Depends(get_settings),
     tag: str | None = None,
     error: str | None = None,
     msg: str | None = None,
@@ -84,6 +87,8 @@ async def dashboard(
             "all_tags": all_tags,
             "active_tag": tag,
             "stats": stats,
+            "llm_tokens_used": llm_tokens_this_month(conn),
+            "llm_token_limit": settings.llm_monthly_token_limit,
             "error": error,
             "msg": msg[:_MAX_DASHBOARD_MSG_LEN] if msg else None,
         },

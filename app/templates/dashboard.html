@@ -28,6 +28,14 @@
     </div>
 </div>
 
+{% if llm_token_limit %}
+{% if llm_tokens_used >= llm_token_limit %}
+<div class="alert alert-warning">
+    <strong>Scheduled checks are paused: the monthly LLM token limit is reached.</strong> <small>They resume next month (UTC), or when you raise the limit in <a href="/settings">Settings</a>. Check Now still works.</small>
+</div>
+{% endif %}
+<p><small>{{ "{:,}".format(llm_tokens_used) }} of {{ "{:,}".format(llm_token_limit) }} LLM tokens used this month ({{ llm_tokens_used * 100 // llm_token_limit }}%)</small></p>
+{% endif %}
 {% if stats and stats.total_topics > 0 %}
 <div class="stat-grid">
     <div class="stat-card">

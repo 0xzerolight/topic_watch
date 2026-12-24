@@ -94,6 +94,10 @@ article_retention_days: 90
 # Consecutive checks with no usable source before a "sources failing" alert.
 # Counted in checks, not hours. Set to 0 to turn the heartbeat off.
 # silence_heartbeat_checks: 3
+# LLM tokens (prompt + completion) per UTC month. At the limit, scheduled checks
+# and research of new topics pause until the next month; Check Now still works.
+# 0 = no limit.
+# llm_monthly_token_limit: 0
 # web_page_size: 20
 # feed_max_retries: 2
 # content_fetch_concurrency: 3

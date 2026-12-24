@@ -909,6 +909,7 @@ class NotificationKind(StrEnum):
     NOVELTY = "novelty"
     HEARTBEAT_ALERT = "heartbeat_alert"
     HEARTBEAT_RECOVERY = "heartbeat_recovery"
+    LLM_BUDGET = "llm_budget"
 
 
 class PendingNotification(SQLiteModel):

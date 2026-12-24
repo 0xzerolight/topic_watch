@@ -17,7 +17,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from app import clock
 from app.check_context import check_id_var, request_id_var
-from app.checker import initialize_new_topic
+from app.checker import initialize_new_topic, llm_budget_reached
 from app.config import Settings
 from app.crud import (
     DELIVERY_INTENT_RETENTION_DAYS,
@@ -302,6 +302,8 @@ async def _init_new_topics(settings: Settings, db_path: Path | None = None) -> N
     """
     try:
         with get_db(db_path) as conn:
+            if llm_budget_reached(conn, settings):
+                return
             new_topics = get_new_topics(conn, limit=1)
         if not new_topics:
             return
@@ -387,7 +389,7 @@ async def _run_check_cycle(settings: Settings, db_path: Path | None = None) -> N
     """
     from app.checker import check_all_topics
 
-    await check_all_topics(settings, db_path)
+    await check_all_topics(settings, db_path, scheduled=True)
 
 
 async def _scheduled_check(settings: Settings, db_path: Path | None = None) -> None:

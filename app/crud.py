@@ -991,7 +991,10 @@ def prune_all_knowledge_revisions(conn: sqlite3.Connection, keep: int) -> int:
 
 
 def create_check_result(conn: sqlite3.Connection, result: CheckResult) -> CheckResult:
-    """Record a check result for a topic."""
+    """Record a check result for a topic, and its tokens in the monthly total.
+
+    Counted here so that no path can record a check without counting what it spent.
+    """
     data = result.to_insert_dict()
     # ``seen_at`` is intentionally omitted from this column list: new rows are born
     # NULL/unseen so a freshly-detected "new info" badge shows until the topic is
@@ -1009,6 +1012,7 @@ def create_check_result(conn: sqlite3.Connection, result: CheckResult) -> CheckR
         data,
     )
     result.id = cursor.lastrowid
+    add_llm_usage(conn, result.prompt_tokens, result.completion_tokens, result.checked_at)
     return result
 
 
@@ -1208,6 +1212,46 @@ def sum_check_tokens(conn: sqlite3.Connection, topic_id: int) -> tuple[int, int]
         (topic_id,),
     ).fetchone()
     return int(row[0]), int(row[1])
+
+
+# --- Monthly LLM usage ---
+
+
+def _usage_month(at: datetime | None) -> str:
+    """The ``llm_usage`` key a moment falls in: its UTC ``YYYY-MM``. ``None`` is now."""
+    return to_db_utc(at or datetime.now(UTC))[:7]
+
+
+def add_llm_usage(
+    conn: sqlite3.Connection, prompt_tokens: int, completion_tokens: int, at: datetime | None = None
+) -> None:
+    """Add spent tokens to a month's total. NO commit: it belongs to the caller's transaction."""
+    if not prompt_tokens and not completion_tokens:
+        return
+    conn.execute(
+        """INSERT INTO llm_usage (month, prompt_tokens, completion_tokens) VALUES (?, ?, ?)
+           ON CONFLICT(month) DO UPDATE SET
+               prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+               completion_tokens = completion_tokens + excluded.completion_tokens""",
+        (_usage_month(at), prompt_tokens, completion_tokens),
+    )
+
+
+def llm_tokens_this_month(conn: sqlite3.Connection, now: datetime | None = None) -> int:
+    """Prompt plus completion tokens spent in the current UTC month."""
+    row = conn.execute(
+        "SELECT prompt_tokens + completion_tokens FROM llm_usage WHERE month = ?", (_usage_month(now),)
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def claim_llm_budget_alert(conn: sqlite3.Connection, now: datetime) -> bool:
+    """Take the month's one "limit reached" alert. True only for the winner. NO commit."""
+    cursor = conn.execute(
+        "UPDATE llm_usage SET cap_alerted_at = ? WHERE month = ? AND cap_alerted_at IS NULL",
+        (to_db_utc(now), _usage_month(now)),
+    )
+    return cursor.rowcount == 1
 
 
 # --- Delivery intents ---
