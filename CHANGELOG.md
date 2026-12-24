@@ -14,7 +14,7 @@ reliable signal of change scope; historical tags are not renumbered.
 
 - Digest Mode. A topic can collect its findings and send them as one message, daily or weekly (Mondays), at 08:00 in the server's time zone (UTC in Docker unless `TZ` is set). Webhooks stay instant, and Notify on a queued finding sends it at once
 - Conditional notify routing. A notification URL can carry a tag (`phone=ntfy://...`) and a topic can set a minimum importance per tag, so only its more important findings reach those targets. Untagged targets, outage alerts and the budget alert go everywhere
-- Monthly LLM token limit (`llm_monthly_token_limit`, default 0 = no limit). When a UTC calendar month reaches it, scheduled checks and research of new topics pause until the next month, with one alert and a dashboard banner. Check Now, the API and the CLI still run
+- Monthly LLM token limit (`llm_monthly_token_limit`, default 0 = no limit). When a UTC calendar month reaches it, scheduled checks and research of imported topics still in the queue pause until the next month, with one alert (notifications and webhooks, `event: llm_budget`) and a dashboard banner. Check Now, topics you add yourself, the API and the CLI still run
 - "Automatic + my feeds" mode, which checks the news search and a topic's own feeds together. OPML exports keep the mode
 - Paste a site address as a feed URL and Validate URLs finds its feed. It also knows the feeds of GitHub repositories, YouTube channels, arXiv categories and Hacker News
 - Mute Filter. Per-topic title keywords; a matching feed entry is dropped before it is stored or analyzed
@@ -38,7 +38,7 @@ reliable signal of change scope; historical tags are not renumbered.
 - Notification titles read `<topic>: <headline>`, and the scores share one footer line
 - The analysis is told today's date and the last five alerts, so it repeats itself less and reports when a scheduled event has happened. Sources are cited by article number, so long links are no longer lost
 - Knowledge is compressed to three quarters of its budget, so it is compressed less often
-- Webhooks now also receive outage alerts and recoveries, as `event: heartbeat_alert` and `heartbeat_recovery`. Check `event` if a receiver assumes every POST is a finding
+- Webhooks now also receive outage alerts and recoveries, as `event: heartbeat_alert` and `heartbeat_recovery`, and the monthly limit alert as `event: llm_budget`. Check `event` if a receiver assumes every POST is a finding
 - Failed notifications and webhooks are retried 8 times, over hours, before they are given up
 - `POST /api/v1/topics/{id}/check` returns 504 when the check times out. API validation errors carry only `type`, `loc` and `msg`
 - `check`, `check-all` and `init` refuse to run while a server is using the same database; `--force` overrides (Linux and macOS)
@@ -66,9 +66,9 @@ reliable signal of change scope; historical tags are not renumbered.
 - A provider outage, including an exhausted Anthropic spend limit, no longer uses up an article's analysis attempts, and a finding is announced once while its knowledge update is retried
 - Models that reject `temperature` work, and models with a small context window keep room for the prompt
 - A key fact that differs from a known one in a single value is no longer dropped as already known
-- Checks that time out or crash appear in the check history instead of re-running every minute unseen
-- Notifications are sent as plain text: markup in article text is no longer live, and email keeps its line breaks. A send with an unknown outcome is no longer repeated without limit
-- A check's delivery status follows later retries and webhooks, and a recovery notice still goes out after an outage longer than 30 days
+- Checks that time out or crash appear in the check history instead of re-running every minute unseen. One that runs out of time during its LLM call counts as a failed analysis: its articles are given up on after three attempts and the outage alert fires
+- Notifications are sent as plain text: markup in article text is no longer live, and email keeps its line breaks. A notification or webhook send with an unknown outcome is given up on after 3 sends
+- A check's delivery status follows later retries, webhooks and a resend to a corrected URL, and a recovery notice still goes out after an outage longer than 30 days
 - The "new info" badge stays until the findings are opened; a later quiet check no longer clears it
 - Check All checks every active topic, not only those that are due, and shows progress
 - The settings and topic forms accept every value the config accepts, and a refused manual notify or rate-limited feed validation says why
