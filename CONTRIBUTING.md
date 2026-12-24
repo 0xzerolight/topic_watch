@@ -51,6 +51,7 @@ the LLM stages and no changes to `app/`.
 ```bash
 python -m evals scenario evals/scenarios/dup_event.yml --dry-run   # print prompt, no call
 python -m evals scenario evals/scenarios/dup_event.yml             # run vs real model
+python -m evals scenario evals/scenarios --repeat 3                # whole corpus, pass/fail + token table
 python -m evals live "My Topic" --freeze /tmp/frozen.yml           # live fetch → scenario file
 python -m evals replay data/eval/runs/<name>-<stamp>.json          # re-run + diff
 ```

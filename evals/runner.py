@@ -114,17 +114,30 @@ class _KindAdapter:
 
 KIND_DISPATCH: dict[str, _KindAdapter] = {
     "novelty": _KindAdapter(
-        run=lambda sc, s: analyze_articles(_articles(sc), sc.knowledge_summary, _topic(sc), s),
-        build=lambda sc, s: build_novelty_messages(_articles(sc), sc.knowledge_summary, _topic(sc)),
+        run=lambda sc, s: analyze_articles(
+            _articles(sc), sc.knowledge_summary, _topic(sc), s, today=sc.today, recent_alerts=sc.recent_alerts
+        ),
+        build=lambda sc, s: build_novelty_messages(
+            _articles(sc), sc.knowledge_summary, _topic(sc), today=sc.today, recent_alerts=sc.recent_alerts
+        ),
     ),
     "knowledge_init": _KindAdapter(
-        run=lambda sc, s: generate_initial_knowledge(_articles(sc), _topic(sc), s),
-        build=lambda sc, s: build_knowledge_init_messages(_articles(sc), _topic(sc), s.knowledge_state_max_tokens),
+        run=lambda sc, s: generate_initial_knowledge(_articles(sc), _topic(sc), s, today=sc.today),
+        build=lambda sc, s: build_knowledge_init_messages(
+            _articles(sc), _topic(sc), s.knowledge_state_max_tokens, today=sc.today
+        ),
     ),
     "knowledge_update": _KindAdapter(
-        run=lambda sc, s: generate_knowledge_update(sc.knowledge_summary, _update_novelty(sc), _topic(sc), s),
+        run=lambda sc, s: generate_knowledge_update(
+            sc.knowledge_summary, _update_novelty(sc), _topic(sc), s, today=sc.today
+        ),
         build=lambda sc, s: build_knowledge_update_messages(
-            sc.knowledge_summary, sc.novelty_summary or "", sc.key_facts, _topic(sc), s.knowledge_state_max_tokens
+            sc.knowledge_summary,
+            sc.novelty_summary or "",
+            sc.key_facts,
+            _topic(sc),
+            s.knowledge_state_max_tokens,
+            today=sc.today,
         ),
     ),
     "compress": _KindAdapter(
@@ -188,6 +201,15 @@ def _evaluate_expect(expect: Expectation, result: BaseModel | None, error: str |
     if expect.sufficient_data is not None:
         actual = getattr(result, "sufficient_data", None)
         add("sufficient_data", actual == expect.sufficient_data, f"expected {expect.sufficient_data}, got {actual}")
+    if expect.min_key_facts is not None:
+        facts = len(getattr(result, "key_facts", None) or [])
+        add("min_key_facts", facts >= expect.min_key_facts, f"{facts} >= {expect.min_key_facts}")
+    if expect.corrects is not None:
+        old = getattr(result, "corrects", None)
+        add("corrects", bool(old) == expect.corrects, f"expected {expect.corrects}, got {old!r}")
+    if expect.source_urls is not None:
+        urls = getattr(result, "source_urls", None) or []
+        add("source_urls", set(urls) == set(expect.source_urls), f"expected {expect.source_urls}, got {urls}")
     return checks
 
 

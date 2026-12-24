@@ -1,0 +1,30 @@
+# Novelty: the counterpart of already_reported.yml. The article is about the same
+# story as an earlier alert, but the story moved on.
+# Expectation: new. An earlier alert must not mute its own follow-up.
+kind: novelty
+topic:
+  name: "Kestrel strike"
+  description: "Track the strike at Kestrel Ports: whether it is on, talks, and any deal."
+today: 2026-05-12
+knowledge_summary: |
+  **Current Status:** Dockworkers at Kestrel Ports have been on strike since May 3, 2026. No deal has been reached.
+  **Confirmed Facts:**
+  - The union, DWU, is asking for an 8% raise. It rejected a 5% offer on May 8, 2026.
+recent_alerts:
+  - "2026-05-09: The DWU union rejected a 5% pay offer from Kestrel Ports on May 8 and said the strike will continue."
+articles:
+  - title: "Kestrel raises offer to 6.5% and talks resume"
+    url: "https://wire.example.com/kestrel-new-offer"
+    content: >
+      Kestrel Ports has raised its pay offer to 6.5%, up from the 5% that
+      dockworkers rejected on May 8, the company said on Monday. The DWU union
+      confirmed it received the offer and that talks restarted with a mediator.
+      The strike continues in the meantime.
+    published: "2026-05-11T15:00:00Z"
+    source_feed: "https://wire.example.com/rss"
+expect:
+  has_new_info: true
+  corrects: false
+  min_confidence: 0.7
+  min_importance: 3
+  summary_contains: "6.5%"

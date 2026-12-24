@@ -10,8 +10,9 @@ import json
 import logging
 import random
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, TypeVar, cast
 
 import httpx
@@ -172,7 +173,21 @@ class NoveltyResponse(BaseModel):
         ),
     )
     key_facts: list[str] = []
-    source_urls: list[str] = []
+    corrects: str | None = Field(
+        default=None,
+        description=(
+            "Null unless the verdict is CORRECTED. Then the OLD fact from the knowledge state that was wrong or "
+            "got a different value. Never a line saying that something had not happened yet: that is outdated, "
+            "not wrong."
+        ),
+    )
+    # Numbers, not URLs: a small model mangles a long URL it has to copy, and the
+    # link was then dropped as unknown. A number also cannot name a page that was
+    # not in the batch (OVH-058).
+    source_articles: list[int] = Field(
+        default=[],
+        description="Numbers of the articles that report the new development, as shown in [n] before each title.",
+    )
     confidence: float = Field(ge=0.0, le=1.0)
     relevance: float = Field(
         ge=0.0,
@@ -202,6 +217,8 @@ class NoveltyResult(BaseModel):
     reasoning: str = Field(default="", description="Brief chain-of-thought: what you compared, why you decided.")
     has_new_info: bool
     summary: str | None = None
+    # The previously stated fact this finding corrects or reverses, None otherwise.
+    corrects: str | None = None
     key_facts: list[str] = []
     source_urls: list[str] = []
     confidence: float = Field(ge=0.0, le=1.0)
@@ -238,8 +255,20 @@ class NoveltyResult(BaseModel):
     raw_response: str | None = None
 
 
-def _to_novelty_result(response: NoveltyResponse) -> NoveltyResult:
+def _source_urls(numbers: list[int], articles: list[Article]) -> list[str]:
+    """URLs of the articles the model cited by their 1-based prompt number.
+
+    A number outside the batch names nothing and is dropped; a repeated article or
+    URL is listed once.
+    """
+    return list(dict.fromkeys(articles[n - 1].url for n in numbers if 1 <= n <= len(articles)))
+
+
+def _to_novelty_result(response: NoveltyResponse, articles: list[Article]) -> NoveltyResult:
     """Carry a live provider response over into the internal/stored shape.
+
+    ``articles`` is the batch the answered prompt showed, in its order: that is
+    what the model's article numbers count.
 
     Field-by-field rather than a dict splat: ``error`` and ``raw_response`` are
     ours alone, and copying only what the model actually answers is what
@@ -250,8 +279,9 @@ def _to_novelty_result(response: NoveltyResponse) -> NoveltyResult:
         reasoning=response.reasoning,
         has_new_info=response.has_new_info,
         summary=response.summary,
+        corrects=response.corrects if response.has_new_info else None,
         key_facts=list(response.key_facts),
-        source_urls=list(response.source_urls),
+        source_urls=_source_urls(response.source_articles, articles),
         confidence=response.confidence,
         relevance=response.relevance,
         importance=response.importance,
@@ -508,6 +538,10 @@ def _is_transient(exc: BaseException) -> bool:
 # failure is retried, and billed, on every check until it clears.
 _PROVIDER_FAILURE_STATUS_CODES = frozenset({401, 402, 404, 429, 502, 503})
 
+# Anthropic answers an exhausted spend limit or credit balance with a plain 400,
+# the status of a bad request, so only the wording tells the two apart.
+_SPEND_LIMIT_PHRASES = ("usage limits", "credit balance is too low")
+
 
 def is_provider_failure(exc: BaseException) -> bool:
     """True when ``exc`` is an outage or an account problem, not this request's fault.
@@ -524,6 +558,8 @@ def is_provider_failure(exc: BaseException) -> bool:
         return False
     # By type, before the status: LiteLLM stamps a connection error with 500.
     if any(isinstance(e, litellm.APIConnectionError) for e in chain):
+        return True
+    if any(_has_status(e, 400) and any(p in str(e).lower() for p in _SPEND_LIMIT_PHRASES) for e in chain):
         return True
     return _status_code(exc) in _PROVIDER_FAILURE_STATUS_CODES
 
@@ -564,6 +600,17 @@ def _fallback_mode(mode: instructor.Mode, exc: BaseException) -> instructor.Mode
     if "max_tokens" in str(bad_request).lower():
         return None
     return _MODE_FALLBACK.get(mode)
+
+
+def _rejects_temperature(exc: BaseException) -> bool:
+    """True for a 400 that names ``temperature`` (LiteLLM's own check included).
+
+    Reasoning models accept only their default. The parameter is sent in every
+    mode, so this has to be settled before ``_fallback_mode`` spends the chain on
+    it and the error reads as "structured output not supported".
+    """
+    bad_request = _unwrap_bad_request(exc)
+    return bad_request is not None and "temperature" in str(bad_request).lower()
 
 
 # One instructor client per structured-output mode. The mode is baked into the
@@ -640,7 +687,7 @@ async def _validate_llm_endpoint(settings: Settings) -> None:
 _OUTPUT_TOKEN_CAP = 8192
 
 
-def _bounded_max_tokens(settings: Settings) -> int:
+def _bounded_max_tokens(settings: Settings, window: int | None = None) -> int:
     """Explicit ``max_tokens`` for LLM calls: a hard, per-model output ceiling.
 
     Returns ``_OUTPUT_TOKEN_CAP``, clamped down to the model's own max output so a
@@ -657,12 +704,17 @@ def _bounded_max_tokens(settings: Settings) -> int:
     window) and RAISES for unmapped/gateway model strings; the ``or`` handles its
     ``None`` return and the ``except`` handles the raise — either way we fall back
     to the cap rather than crashing every call for gateway users.
+
+    When the context ``window`` is known the ceiling is also held to a third of it.
+    Prompt and output share the window, so the flat cap on an 8k model reserved all
+    of it and left the prompt no budget to be fitted to.
     """
     try:
         model_max = litellm.get_max_tokens(settings.llm.model) or _OUTPUT_TOKEN_CAP
     except Exception:
         model_max = _OUTPUT_TOKEN_CAP
-    return min(_OUTPUT_TOKEN_CAP, model_max)
+    ceiling = min(_OUTPUT_TOKEN_CAP, model_max)
+    return ceiling if window is None else min(ceiling, max(window // 3, 1))
 
 
 # Models whose tokenizer has already failed once. The char/4 fallback diverges
@@ -757,9 +809,9 @@ def _count_messages(messages: list[dict[str, Any]], model: str) -> int:
 # one its prompt was fitted to. It is a fixed size rather than each request's own
 # need because Ollama reloads the model whenever ``num_ctx`` changes, and not the
 # trained window because the KV cache is allocated for the whole window: gigabytes
-# at 128k on the small machines local models run on. 16k leaves 7k prompt tokens
-# after the reserved output and schema, enough for a check at the default settings;
-# a model trained on less gets its own window, the size Ollama would clamp to.
+# at 128k on the small machines local models run on. 16k leaves almost 10k prompt
+# tokens after the reserved output (a third of the window, 5461) and schema, enough
+# for a check at the default settings; a model trained on less gets its own window, the size Ollama would clamp to.
 _OLLAMA_CONTEXT_TOKENS = 16384
 _OLLAMA_PROVIDERS = frozenset({"ollama", "ollama_chat"})
 
@@ -786,32 +838,44 @@ def _context_window(settings: Settings) -> int | None:
     return window
 
 
-def _input_token_budget(settings: Settings) -> int | None:
-    """Tokens available for the PROMPT, or None when the context size is unknown.
+@dataclass(frozen=True)
+class _RequestSize:
+    """How one request divides the model's context window."""
 
-    The served context window minus the output we are about to request minus the
-    schema reserve. Returns None for models litellm has no entry for (gateway
-    strings especially), where guessing a window would be worse than not bounding
-    one: the request goes out as before.
-    """
+    window: int | None
+    max_tokens: int
+    input_budget: int | None
+    """Tokens available for the PROMPT: the window minus the output about to be
+    requested minus the schema reserve. None for models litellm has no entry for
+    (gateway strings especially), where guessing a window would be worse than not
+    bounding the prompt: the request goes out as before."""
+
+
+def _request_size(settings: Settings) -> _RequestSize:
+    """Size a request. BLOCKING: litellm asks the server how big an Ollama model is,
+    and does not cache a failed lookup, so async callers do this once, in a thread."""
     window = _context_window(settings)
+    max_tokens = _bounded_max_tokens(settings, window)
     if window is None:
-        return None
-    budget = window - _bounded_max_tokens(settings) - _SCHEMA_TOKEN_RESERVE
-    return budget if budget > 0 else None
+        return _RequestSize(None, max_tokens, None)
+    budget = window - max_tokens - _SCHEMA_TOKEN_RESERVE
+    return _RequestSize(window, max_tokens, budget if budget > 0 else None)
 
 
 def _fit_article_prompt(
-    build: Callable[[list[Article], int, str], list[dict[str, Any]]],
+    build: Callable[[list[Article], int, str, Sequence[str]], list[dict[str, Any]]],
     articles: list[Article],
     knowledge_summary: str,
     settings: Settings,
     topic_name: str,
+    budget: int | None,
+    recent_alerts: Sequence[str] = (),
 ) -> tuple[list[dict[str, Any]], list[Article]]:
     """Assemble an article-bearing request that fits the model's context window.
 
-    Degrades in the order that costs the least information: shrink article bodies,
-    then drop trailing (oldest-scored) articles, then trim the knowledge state that
+    Degrades in the order that costs the least information: leave out the
+    already-reported alerts (the knowledge state normally holds the same facts),
+    shrink article bodies, then drop trailing (oldest-scored) articles, then trim the knowledge state that
     is only being READ for comparison. Each step is logged, because a silently
     smaller prompt is a silently worse analysis.
 
@@ -820,13 +884,21 @@ def _fit_article_prompt(
     marked processed, because the scraper deduplicates against stored hashes and
     no feed will ever offer it again (TW-AUD-016).
     """
-    budget = _input_token_budget(settings)
-    messages = build(articles, _PROMPT_ARTICLE_MAX_CHARS, knowledge_summary)
+    messages = build(articles, _PROMPT_ARTICLE_MAX_CHARS, knowledge_summary, recent_alerts)
     if budget is None or _count_messages(messages, settings.llm.model) <= budget:
         return messages, list(articles)
 
+    if recent_alerts:
+        messages = build(articles, _PROMPT_ARTICLE_MAX_CHARS, knowledge_summary, ())
+        if _count_messages(messages, settings.llm.model) <= budget:
+            logger.warning(
+                "Prompt for topic '%s' exceeded the model's input budget; already-reported alerts left out",
+                topic_name,
+            )
+            return messages, list(articles)
+
     for cap in _ARTICLE_CHAR_LADDER[1:]:
-        messages = build(articles, cap, knowledge_summary)
+        messages = build(articles, cap, knowledge_summary, ())
         if _count_messages(messages, settings.llm.model) <= budget:
             logger.warning(
                 "Prompt for topic '%s' exceeded the model's input budget; article bodies capped at %d chars",
@@ -839,7 +911,7 @@ def _fit_article_prompt(
     kept = list(articles)
     while len(kept) > 1:
         kept = kept[: len(kept) // 2]
-        messages = build(kept, floor, knowledge_summary)
+        messages = build(kept, floor, knowledge_summary, ())
         if _count_messages(messages, settings.llm.model) <= budget:
             logger.warning(
                 "Prompt for topic '%s' still over the input budget; analyzing %d of %d articles this cycle",
@@ -856,14 +928,19 @@ def _fit_article_prompt(
         trimmed = knowledge_summary
         while trimmed and _count_messages(messages, settings.llm.model) > budget:
             trimmed = trimmed[: len(trimmed) // 2]
-            messages = build(kept, floor, trimmed)
-        logger.warning(
-            "Prompt for topic '%s' still over the input budget; knowledge state trimmed to %d of %d chars",
-            topic_name,
-            len(trimmed),
-            len(knowledge_summary),
-        )
-        return messages, kept
+            messages = build(kept, floor, trimmed, ())
+        if trimmed:
+            logger.warning(
+                "Prompt for topic '%s' still over the input budget; knowledge state trimmed to %d of %d chars",
+                topic_name,
+                len(trimmed),
+                len(knowledge_summary),
+            )
+            return messages, kept
+        # The instructions alone fill the window. A prompt that says there is no
+        # knowledge yet would make every article look new, and it might just fit:
+        # send the full one, whose rejection is a failed check, not a false alert.
+        messages = build(kept, floor, knowledge_summary, ())
 
     logger.warning(
         "Prompt for topic '%s' exceeds the model's input budget and cannot be trimmed further; sending anyway",
@@ -923,15 +1000,23 @@ async def _call_with_transport_retry(
     raise last_exc
 
 
-# Last mode known to work, per (model, base URL, response-model name), with the
-# monotonic clock reading it expires at. A provider that permanently supports only
+@dataclass(frozen=True)
+class _ModeHint:
+    """A request shape a provider accepted, good until ``expires_at`` (monotonic)."""
+
+    mode: instructor.Mode
+    send_temperature: bool
+    expires_at: float
+
+
+# Last request shape known to work, per (model, base URL, response-model name). A provider that permanently supports only
 # JSON or MD_JSON (DeepSeek thinking mode) otherwise eats one or two predictably
 # rejected requests before EVERY analysis, initialization, compression and update
 # (AUG-032). The TTL is what keeps the hint a hint: after it lapses the preferred
 # mode is probed again, so a provider that gains TOOLS support is picked up
 # without a restart, and a wrong entry costs one extra call at most.
 _MODE_HINT_TTL_SECONDS = 900.0
-_mode_hints: dict[tuple[str, str, str], tuple[instructor.Mode, float]] = {}
+_mode_hints: dict[tuple[str, str, str], _ModeHint] = {}
 
 
 def _mode_hint_key(settings: Settings, response_model: type[BaseModel]) -> tuple[str, str, str]:
@@ -939,20 +1024,19 @@ def _mode_hint_key(settings: Settings, response_model: type[BaseModel]) -> tuple
     return (settings.llm.model, _effective_base_url(settings) or "", response_model.__name__)
 
 
-def _remember_mode(key: tuple[str, str, str], mode: instructor.Mode) -> None:
-    _mode_hints[key] = (mode, time.monotonic() + _MODE_HINT_TTL_SECONDS)
+def _remember_mode(key: tuple[str, str, str], mode: instructor.Mode, send_temperature: bool) -> None:
+    _mode_hints[key] = _ModeHint(mode, send_temperature, time.monotonic() + _MODE_HINT_TTL_SECONDS)
 
 
-def _starting_mode(key: tuple[str, str, str]) -> instructor.Mode:
-    """Hinted mode if the hint is still fresh, else the preferred mode (TOOLS)."""
+def _starting_mode(key: tuple[str, str, str]) -> tuple[instructor.Mode, bool]:
+    """Hinted mode and whether to send ``temperature``; TOOLS with it when unhinted."""
     hint = _mode_hints.get(key)
     if hint is None:
-        return instructor.Mode.TOOLS
-    mode, expires_at = hint
-    if time.monotonic() >= expires_at:
+        return instructor.Mode.TOOLS, True
+    if time.monotonic() >= hint.expires_at:
         del _mode_hints[key]
-        return instructor.Mode.TOOLS
-    return mode
+        return instructor.Mode.TOOLS, True
+    return hint.mode, hint.send_temperature
 
 
 async def _create_structured(
@@ -961,6 +1045,7 @@ async def _create_structured(
     response_model: type[T],
     build_messages: Callable[[], list[dict[str, Any]]],
     timeout: int,
+    size: _RequestSize | None = None,
 ) -> tuple[T, Any]:
     """Run one structured-output call, falling back TOOLS -> JSON -> MD_JSON.
 
@@ -974,6 +1059,12 @@ async def _create_structured(
     so a fallback-only provider pays the rejection once per TTL instead of on every
     call. The fallback order itself is unchanged.
 
+    A 400 that names ``temperature`` is retried once in the SAME mode without it,
+    and the hint remembers that as well.
+
+    ``size`` is the caller's ``_request_size`` when it fitted its prompt to one, so
+    the prompt and the request agree on the window; it is computed here otherwise.
+
     NOTHING is passed as instructor's ``context``. That kwarg doubles as the
     Jinja2 templating context: a non-empty one makes instructor render EVERY
     message through a sandboxed Jinja environment, so a ``{{`` in an article title
@@ -983,14 +1074,14 @@ async def _create_structured(
     model itself (see ``NoveltyResponse``), never through a validation context.
     """
     await _validate_llm_endpoint(settings)
-    # Off the event loop: litellm sizes an Ollama model by asking the server.
-    provider_options: dict[str, Any] = (
-        {"num_ctx": await asyncio.to_thread(_context_window, settings)} if _is_ollama(settings) else {}
-    )
+    if size is None:
+        size = await asyncio.to_thread(_request_size, settings)
+    provider_options: dict[str, Any] = {"num_ctx": size.window} if _is_ollama(settings) else {}
     hint_key = _mode_hint_key(settings, response_model)
-    mode: instructor.Mode = _starting_mode(hint_key)
+    mode, send_temperature = _starting_mode(hint_key)
     while True:
         client = _get_client(settings, mode)
+        sampling: dict[str, Any] = {"temperature": settings.llm_temperature} if send_temperature else {}
         try:
             result = await client.chat.completions.create_with_completion(
                 model=settings.llm.model,
@@ -1000,11 +1091,19 @@ async def _create_structured(
                 api_key=settings.llm.api_key,
                 api_base=_effective_base_url(settings),
                 timeout=timeout,
-                temperature=settings.llm_temperature,
-                max_tokens=_bounded_max_tokens(settings),
+                max_tokens=size.max_tokens,
+                **sampling,
                 **provider_options,
             )
         except Exception as exc:
+            if send_temperature and _rejects_temperature(exc):
+                logger.warning(
+                    "Model %s does not accept temperature=%s; using its default",
+                    settings.llm.model,
+                    settings.llm_temperature,
+                )
+                send_temperature = False
+                continue
             next_mode = _fallback_mode(mode, exc)
             if next_mode is None:
                 raise
@@ -1022,7 +1121,7 @@ async def _create_structured(
             # and re-probes from the hinted mode instead, one extra request.
             mode = next_mode
         else:
-            _remember_mode(hint_key, mode)
+            _remember_mode(hint_key, mode, send_temperature)
             return cast(tuple[T, Any], result)
 
 
@@ -1065,29 +1164,6 @@ def _sanitized_or_raise(text: str, field: str) -> str:
     return cleaned
 
 
-# --- source_urls subset guard (prompt-injection output validation) ---
-
-
-def _filter_source_urls(source_urls: list[str], articles: list[Article]) -> list[str]:
-    """Keep only LLM-returned source_urls that match an input article URL.
-
-    A successful-but-manipulated completion can emit an attacker-chosen
-    source_url (e.g. a phishing link injected via feed text) that still passes
-    schema validation and would otherwise flow into notifications/webhooks
-    (OVH-058). Cross-checking against the input set drops any smuggled URL while
-    preserving order and de-duplicating. Comparison is on the exact URL string,
-    matching how the URLs were presented to the model.
-    """
-    allowed = {article.url for article in articles}
-    seen: set[str] = set()
-    kept: list[str] = []
-    for url in source_urls:
-        if url in allowed and url not in seen:
-            kept.append(url)
-            seen.add(url)
-    return kept
-
-
 # --- Public API ---
 
 
@@ -1096,6 +1172,9 @@ async def analyze_articles(
     knowledge_summary: str,
     topic: Topic,
     settings: Settings,
+    *,
+    today: date | None = None,
+    recent_alerts: Sequence[str] = (),
 ) -> NoveltyResult:
     """Analyze articles for novelty against the current knowledge state.
 
@@ -1106,6 +1185,9 @@ async def analyze_articles(
     ``analyzed_article_ids`` reports the articles the request actually carried,
     and ``key_facts`` that merely restate the knowledge summary are dropped.
 
+    ``today`` and ``recent_alerts`` (summaries already sent, newest first) go into
+    the prompt as given; each is left out of it when absent.
+
     Keep it non-raising on LLM failure, unlike ``generate_initial_knowledge`` and
     ``generate_knowledge_update``: a missed update beats a false alert.
     """
@@ -1114,15 +1196,20 @@ async def analyze_articles(
     # per mode hop, so reading it afterwards is what makes the answer match the
     # request that was actually answered.
     fitted: list[Article] = list(articles)
+    size = await asyncio.to_thread(_request_size, settings)
 
     def _build_novelty_prompt() -> list[dict[str, Any]]:
         nonlocal fitted
         messages, fitted = _fit_article_prompt(
-            lambda arts, chars, summary: build_novelty_messages(arts, summary, topic, chars),
+            lambda arts, chars, summary, alerts: build_novelty_messages(
+                arts, summary, topic, chars, today=today, recent_alerts=alerts
+            ),
             articles,
             knowledge_summary,
             settings,
             topic.name,
+            size.input_budget,
+            recent_alerts,
         )
         return messages
 
@@ -1133,6 +1220,7 @@ async def analyze_articles(
                 response_model=NoveltyResponse,
                 build_messages=_build_novelty_prompt,
                 timeout=settings.llm_analysis_timeout,
+                size=size,
             ),
             max_retries=settings.llm_max_retries,
         )
@@ -1152,7 +1240,7 @@ async def analyze_articles(
             completion_tokens=usage.completion_tokens,
         )
 
-    novelty = _to_novelty_result(response)
+    novelty = _to_novelty_result(response, fitted)
     usage = _extract_usage(completion)
     novelty.prompt_tokens = usage.prompt_tokens
     novelty.completion_tokens = usage.completion_tokens
@@ -1165,11 +1253,10 @@ async def analyze_articles(
     # stripped.
     if novelty.summary:
         novelty.summary = _sanitize(novelty.summary)
+    if novelty.corrects:
+        novelty.corrects = _sanitize(novelty.corrects) or None
     sanitized_facts = [_sanitize(fact) for fact in novelty.key_facts]
     novelty.key_facts = _filter_restated_key_facts([fact for fact in sanitized_facts if fact], knowledge_summary)
-    # Drop any source_url not in the input set so an injected completion cannot
-    # smuggle an attacker-chosen URL into notifications/webhooks (OVH-058).
-    novelty.source_urls = _filter_source_urls(novelty.source_urls, articles)
     # Re-check the domain invariant after those mutations (TW-AUD-015): a positive
     # result whose summary was entirely citation/reliability artifacts would
     # otherwise notify the user with an empty body and feed an empty lead-in to the
@@ -1191,6 +1278,8 @@ async def generate_initial_knowledge(
     articles: list[Article],
     topic: Topic,
     settings: Settings,
+    *,
+    today: date | None = None,
 ) -> KnowledgeStateUpdate:
     """Generate an initial knowledge state from articles.
 
@@ -1200,17 +1289,19 @@ async def generate_initial_knowledge(
     """
     # See ``analyze_articles``: rebound per attempt, read after the winning call.
     fitted: list[Article] = list(articles)
+    size = await asyncio.to_thread(_request_size, settings)
 
     def _build_init_prompt() -> list[dict[str, Any]]:
         nonlocal fitted
         messages, fitted = _fit_article_prompt(
-            lambda arts, chars, _summary: build_knowledge_init_messages(
-                arts, topic, settings.knowledge_state_max_tokens, chars
+            lambda arts, chars, _summary, _alerts: build_knowledge_init_messages(
+                arts, topic, settings.knowledge_state_max_tokens, chars, today=today
             ),
             articles,
             "",
             settings,
             topic.name,
+            size.input_budget,
         )
         return messages
 
@@ -1220,6 +1311,7 @@ async def generate_initial_knowledge(
             response_model=KnowledgeStateUpdate,
             build_messages=_build_init_prompt,
             timeout=settings.llm_knowledge_timeout,
+            size=size,
         ),
         max_retries=settings.llm_max_retries,
     )
@@ -1281,6 +1373,8 @@ async def generate_knowledge_update(
     novelty_result: NoveltyResult,
     topic: Topic,
     settings: Settings,
+    *,
+    today: date | None = None,
 ) -> KnowledgeStateUpdate:
     """Update the knowledge state with new findings.
 
@@ -1297,6 +1391,7 @@ async def generate_knowledge_update(
                 key_facts=novelty_result.key_facts,
                 topic=topic,
                 max_tokens=settings.knowledge_state_max_tokens,
+                today=today,
             ),
             timeout=settings.llm_knowledge_timeout,
         ),

@@ -15,6 +15,7 @@ import app.analysis.llm as llm_module
 from app.analysis.llm import (
     InstructorRetryException,
     KnowledgeStateUpdate,
+    NoveltyResponse,
     NoveltyResult,
     _call_with_transport_retry,
     _fallback_mode,
@@ -275,7 +276,9 @@ class TestAnalyzeArticlesRateLimit:
     async def test_retries_on_rate_limit_and_returns_result(self) -> None:
         """analyze_articles retries on RateLimitError and returns result on success."""
         rate_error = _make_rate_limit_error()
-        expected = NoveltyResult(has_new_info=True, summary="Fresh development.", confidence=0.9)
+        expected = NoveltyResponse(
+            has_new_info=True, summary="Fresh development.", confidence=0.9, relevance=0.8, importance=3
+        )
         mock_client, mock_create = _mock_instructor_client(expected)
         mock_create.side_effect = [rate_error, (expected, _FakeCompletion())]
         settings = _make_settings()
@@ -962,7 +965,7 @@ class TestStructuredOutputModeFallback:
         assert len(sleeps) == 1
         assert "tool_choice" not in calls[3]
         # Only the mode that finally answered is remembered.
-        assert {mode for mode, _expiry in llm_module._mode_hints.values()} == {instructor.Mode.JSON}
+        assert {hint.mode for hint in llm_module._mode_hints.values()} == {instructor.Mode.JSON}
 
     async def test_working_mode_is_reused_by_the_next_call(self) -> None:
         """AUG-032: a fallback-only provider pays the rejection once per TTL, not
@@ -1021,6 +1024,67 @@ class TestStructuredOutputModeFallback:
         assert result.has_new_info is True  # the re-probed TOOLS attempt is the one that answered
 
 
+def _temperature_error() -> litellm.UnsupportedParamsError:
+    # LiteLLM raises this itself for a model it knows accepts only temperature=1.
+    return litellm.UnsupportedParamsError(
+        message="gpt-5 models don't support temperature=0.2. Only temperature=1 is supported.",
+        llm_provider="openai",
+        model="gpt-5-mini",
+    )
+
+
+class TestTemperatureRejected:
+    """A model that takes only its default temperature rejects ours in every
+    mode, so hopping modes burned all three and blamed structured output."""
+
+    def setup_method(self) -> None:
+        llm_module._clients.clear()
+        llm_module._mode_hints.clear()
+
+    async def test_same_mode_is_retried_without_temperature_and_remembered(self) -> None:
+        expected = NoveltyResult(has_new_info=True, summary="Fresh.", confidence=0.9, relevance=0.8, importance=4)
+
+        def handler(kwargs: dict) -> ModelResponse:
+            if "temperature" in kwargs:
+                raise _temperature_error()
+            return _tool_call_completion_for(expected)
+
+        with _fake_acompletion(handler) as calls:
+            first = await analyze_articles([_make_article()], "Known.", _make_topic(), _make_settings())
+            assert len(calls) == 2
+            assert all("tool_choice" in call for call in calls)  # still TOOLS
+            second = await analyze_articles([_make_article()], "Known.", _make_topic(), _make_settings())
+
+        assert first.has_new_info is True and second.has_new_info is True
+        assert len(calls) == 3  # the second analysis no longer sends it
+
+    async def test_mode_rejection_after_it_still_falls_back(self) -> None:
+        expected = NoveltyResult(has_new_info=True, summary="Fresh.", confidence=0.9, relevance=0.8, importance=4)
+
+        def handler(kwargs: dict) -> ModelResponse:
+            if "temperature" in kwargs:
+                raise _temperature_error()
+            if "tool_choice" in kwargs:
+                raise _tool_choice_error()
+            return _completion_for(expected)
+
+        with _fake_acompletion(handler) as calls:
+            result = await analyze_articles([_make_article()], "Known.", _make_topic(), _make_settings())
+
+        assert result.has_new_info is True
+        assert len(calls) == 3  # TOOLS, TOOLS without temperature, JSON
+
+    async def test_it_is_dropped_only_once(self) -> None:
+        def handler(_kwargs: dict) -> ModelResponse:
+            raise _temperature_error()
+
+        with _fake_acompletion(handler) as calls:
+            result = await analyze_articles([_make_article()], "Known.", _make_topic(), _make_settings())
+
+        assert result.error is not None
+        assert len(calls) == 4  # one extra attempt, then the ordinary mode chain
+
+
 # ============================================================
 # TestFallbackPredicates (unit tests, no instructor stack)
 # ============================================================
@@ -1068,6 +1132,18 @@ def _status_error(code: int) -> litellm.APIError:
     return litellm.APIError(status_code=code, message="nope", llm_provider="x", model="m")
 
 
+# Anthropic's answer once the account's own spend limit is reached, verbatim.
+_USAGE_LIMIT_400 = (
+    'AnthropicException - {"type":"error","error":{"type":"invalid_request_error","message":"You have reached '
+    'your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC."},'
+    '"request_id":"req_0"}'
+)
+
+
+def _spend_limit_error(status: int = 400, message: str = _USAGE_LIMIT_400) -> litellm.APIError:
+    return litellm.APIError(status_code=status, message=message, llm_provider="anthropic", model="m")
+
+
 class TestProviderFailure:
     """Which failed analyses the checker may retry without counting an attempt."""
 
@@ -1078,6 +1154,17 @@ class TestProviderFailure:
     @pytest.mark.parametrize("code", [400, 403, 408, 422, 500, 504])
     def test_statuses_one_prompt_can_cause(self, code: int) -> None:
         assert is_provider_failure(_status_error(code)) is False
+
+    @pytest.mark.parametrize(
+        "message", [_USAGE_LIMIT_400, "Your Credit Balance Is Too Low to access the Anthropic API."]
+    )
+    def test_spend_limit_reported_as_a_400(self, message: str) -> None:
+        assert is_provider_failure(_spend_limit_error(message=message)) is True
+        assert is_provider_failure(litellm.BadRequestError(message, "m", "anthropic")) is True
+
+    def test_spend_limit_wording_needs_the_400(self) -> None:
+        assert is_provider_failure(_spend_limit_error(status=500)) is False
+        assert is_provider_failure(ValueError(_USAGE_LIMIT_400)) is False
 
     def test_connection_error_counts_although_litellm_stamps_it_500(self) -> None:
         err = litellm.APIConnectionError(message="refused", llm_provider="x", model="m")
@@ -1098,7 +1185,11 @@ class TestProviderFailure:
         assert is_provider_failure(ValueError("bug")) is False
 
     async def test_analysis_reports_it_through_the_instructor_wrapper(self) -> None:
-        for error, expected in ((_make_rate_limit_error, True), (_make_bad_request_error, False)):
+        for error, expected in (
+            (_make_rate_limit_error, True),
+            (_spend_limit_error, True),
+            (_make_bad_request_error, False),
+        ):
             with (
                 _real_instructor_raising(error),
                 patch("app.analysis.llm.asyncio.sleep", new=AsyncMock()),

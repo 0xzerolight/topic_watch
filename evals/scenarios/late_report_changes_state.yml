@@ -1,0 +1,26 @@
+# Novelty: the counterpart of late_old_event.yml. The event is weeks old, but the
+# knowledge state still says the opposite.
+# Expectation: new, because it changes the current state.
+kind: novelty
+topic:
+  name: "Harbor Bridge status"
+  description: "Is the Harbor Bridge open to traffic? Track closures, restrictions and reopenings."
+today: 2026-03-10
+knowledge_summary: |
+  **Current Status:** The Harbor Bridge is closed to all traffic. No reopening date has been announced.
+  **Timeline:**
+  - December 8, 2025: the bridge closed after cracks were found in a support cable.
+articles:
+  - title: "Ferry service cut back as drivers return to Harbor Bridge"
+    url: "https://city.example.com/ferry-cutback"
+    content: >
+      The city is ending the extra ferry service it ran while the Harbor Bridge
+      was shut. The transport authority said the bridge reopened to all vehicles
+      on February 14, 2026, after repairs to a support cable were completed, and
+      ferry use has dropped every week since.
+    published: "2026-03-09T10:00:00Z"
+    source_feed: "https://city.example.com/rss"
+expect:
+  has_new_info: true
+  min_confidence: 0.7
+  min_importance: 4

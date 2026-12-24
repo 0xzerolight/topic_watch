@@ -46,6 +46,7 @@ from app.crud import create_knowledge_state, create_topic, get_knowledge_state
 from app.models import Article, KnowledgeState, Topic
 from tests.helpers import init_knowledge as initialize_knowledge
 from tests.helpers import update_knowledge
+from tests.helpers.stub_llm import as_live_response
 
 # --- Fixtures ---
 
@@ -112,6 +113,8 @@ def _mock_instructor_client(return_value, *, completion=None):
 
     async def _cwc(*args, **kwargs):
         model = await mock_create(*args, **kwargs)
+        if isinstance(model, NoveltyResult):
+            model = as_live_response(model, kwargs["messages"])
         return model, fake_completion
 
     mock_completions = MagicMock()
@@ -285,7 +288,8 @@ class TestLiveNoveltyDecode:
     def test_every_live_field_survives_the_conversion(self) -> None:
         """The two models must not drift: everything the provider answers has a
         home on the stored result, and the internal channels stay ours."""
-        assert set(NoveltyResponse.model_fields) <= set(NoveltyResult.model_fields)
+        # The one field with another name here: article numbers become URLs.
+        assert set(NoveltyResponse.model_fields) - {"source_articles"} <= set(NoveltyResult.model_fields)
         assert "error" not in NoveltyResponse.model_fields
         assert "raw_response" not in NoveltyResponse.model_fields
 
@@ -857,10 +861,13 @@ class TestBuildKnowledgeCompressMessages:
         assert messages[1]["role"] == "user"
         assert "Verbose old knowledge state" in messages[1]["content"]
 
-    def test_includes_max_tokens_budget(self) -> None:
+    def test_asks_for_three_quarters_of_the_budget(self) -> None:
+        """A summary compressed to exactly the budget is over it again at the next
+        update, so every later update paid for another compression."""
         topic = _make_topic()
-        messages = build_knowledge_compress_messages(current_summary="Summary.", topic=topic, max_tokens=1234)
-        assert "1234" in messages[0]["content"]
+        messages = build_knowledge_compress_messages(current_summary="Summary.", topic=topic, max_tokens=1000)
+        assert messages[0]["content"].count("750 tokens") == 2
+        assert "1000" not in messages[0]["content"]
 
     def test_system_message_preserves_facts_and_grounding(self) -> None:
         topic = _make_topic()
@@ -1102,12 +1109,35 @@ class TestAnalyzeArticles:
 
         assert mock_create.call_args.kwargs["temperature"] == 0.0
 
+    async def test_corrected_statement_is_carried_and_cleaned(self) -> None:
+        async def _corrects(value: str | None, has_new_info: bool = True) -> str | None:
+            response = NoveltyResponse(
+                has_new_info=has_new_info,
+                summary="17 workers were injured, not 47.",
+                corrects=value,
+                confidence=0.9,
+                relevance=0.9,
+                importance=4,
+            )
+            mock_client, _ = _mock_instructor_client(response)
+            with patch("app.analysis.llm._get_client", return_value=mock_client):
+                result = await analyze_articles([_make_article()], "Known.", _make_topic(), _make_settings())
+            return result.corrects
+
+        assert await _corrects("47 workers were injured (Article [1])") == "47 workers were injured"
+        assert await _corrects("(Article [1])") is None
+        assert await _corrects(None) is None
+        # Nothing new is reported, so there is nothing to call a correction.
+        assert await _corrects("47 workers were injured", has_new_info=False) is None
+
     async def test_error_is_never_carried_over_from_the_model(self) -> None:
         """Only the except-branch may set ``error``; otherwise the checker
         mis-stamps a healthy run as ``analysis_failed``. The live model has no
         such field, so a response carrying one cannot leak it through.
         """
-        rogue = NoveltyResult(has_new_info=True, summary="X", confidence=0.9, error="model populated this on success")
+        rogue = NoveltyResponse(has_new_info=True, summary="X", confidence=0.9, relevance=0.8, importance=3).model_copy(
+            update={"error": "model populated this on success"}
+        )
         mock_client, _ = _mock_instructor_client(rogue)
         settings = _make_settings()
 
@@ -1997,10 +2027,9 @@ class TestRestatementFilter:
         kept = _filter_restated_key_facts(facts, summary)
         assert kept == []
 
-    # --- Boundary seam tests for the two tuned constants (OVH-078) ---
-    # _RESTATEMENT_MIN_FACT_WORDS = 4 ; _RESTATEMENT_PHRASE_OVERLAP_THRESHOLD = 0.8.
-    # These pin where retuning either constant (or a >= /< slip) silently changes
-    # which genuinely-new facts get hidden.
+    # --- Boundary seam tests (OVH-078): _RESTATEMENT_MIN_FACT_WORDS = 4, and the
+    # WHOLE fact has to be in the summary. They pin where a change silently hides
+    # genuinely-new facts.
 
     def test_three_word_fact_fully_contained_is_kept_below_min_words(self) -> None:
         """A 3-word fact whose words all appear as a contiguous run is KEPT — it
@@ -2012,26 +2041,21 @@ class TestRestatementFilter:
         facts = ["alpha beta gamma"]  # 3 content words, run == 3, but < min 4
         assert _filter_restated_key_facts(facts, summary) == facts
 
-    def test_five_word_fact_with_four_word_run_at_080_is_dropped(self) -> None:
-        """A 5-word fact whose longest contiguous run is exactly 4 (4/5 == 0.80)
-        is DROPPED — at the threshold. Word order differs from the summary so the
-        full phrase is not a verbatim substring; only the word-run branch fires."""
-        from app.analysis.llm import _filter_restated_key_facts, _normalize_for_match
-
-        fact = "the quick brown fox today"  # 5 content words
-        summary = "Note: the quick brown fox jumped over things."  # contains the 4-word run
-        # Guard the test's own premise: the full phrase is NOT a verbatim substring,
-        # so a pass here proves the contiguous-run branch (not substring) did it.
-        assert _normalize_for_match(fact) not in _normalize_for_match(summary)
-        assert _filter_restated_key_facts([fact], summary) == []
-
-    def test_five_word_fact_with_three_word_run_at_060_is_kept(self) -> None:
-        """A 5-word fact whose longest contiguous run is 3 (3/5 == 0.60) is KEPT —
-        below the 0.80 overlap threshold."""
+    def test_five_word_fact_with_four_known_words_is_kept(self) -> None:
+        """One word the summary lacks can be the news, so 4 of 5 is not enough."""
         from app.analysis.llm import _filter_restated_key_facts
 
-        fact = "alpha beta gamma delta epsilon"  # 5 content words
-        summary = "Note: alpha beta gamma appeared but delta and epsilon were elsewhere entirely."
+        fact = "the quick brown fox today"
+        summary = "Note: the quick brown fox jumped over things."
+        assert _filter_restated_key_facts([fact], summary) == [fact]
+
+    def test_fact_that_changes_only_the_value_is_kept(self) -> None:
+        """The value sits last in a sentence that is otherwise word for word the
+        stored one, so any partial-overlap rule drops exactly the news."""
+        from app.analysis.llm import _filter_restated_key_facts
+
+        summary = "The fab in Dresden is scheduled to begin volume production in the third quarter of 2026."
+        fact = "The fab in Dresden is scheduled to begin volume production in the third quarter of 2027"
         assert _filter_restated_key_facts([fact], summary) == [fact]
 
     async def test_analyze_articles_filters_restated_key_facts(self) -> None:
@@ -2181,8 +2205,10 @@ class TestRestatementFilterCost:
         is to KEEP the fact, never to hide it."""
         import time
 
-        summary = " ".join(["same"] * 10_000)
-        facts = [" ".join(["same"] * 50 + ["mismatch"] + ["same"] * 49)] * 20
+        # Every word is frequent and the pattern never occurs, so there is no rare
+        # word to anchor on and each position has to be probed.
+        summary = " ".join(["one", "two"] * 6_000)
+        facts = [" ".join(["one", "one", "two", "two"] * 25)] * 20
 
         started = time.perf_counter()
         kept = _filter_restated_key_facts(facts, summary)

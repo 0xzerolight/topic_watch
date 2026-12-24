@@ -5,6 +5,7 @@ import json as jsonlib
 import math
 import re
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,9 +20,10 @@ from app.analysis.knowledge import _truncate_to_budget, compress_knowledge
 from app.analysis.llm import (
     CompressedKnowledge,
     KnowledgeStateUpdate,
+    NoveltyResponse,
     NoveltyResult,
     _fit_article_prompt,
-    _input_token_budget,
+    _request_size,
     analyze_articles,
     generate_initial_knowledge,
 )
@@ -823,8 +825,8 @@ class TestCompressionTriggerBoundary:
 # ============================================================
 
 
-def _novelty_build(articles, chars, summary, topic):
-    return build_novelty_messages(articles, summary, topic, chars)
+def _novelty_build(articles, chars, summary, topic, alerts=()):
+    return build_novelty_messages(articles, summary, topic, chars, recent_alerts=alerts)
 
 
 # gpt-4 has an 8k context window, so a realistic batch genuinely overruns it and
@@ -852,16 +854,16 @@ class TestAggregateInputBudget:
 
     def test_budget_reserves_output_and_schema(self) -> None:
         settings = _make_settings()
-        budget = _input_token_budget(settings)
+        budget = _request_size(settings).input_budget
         info = __import__("litellm").get_model_info(settings.llm.model)
         assert budget is not None
         assert budget < info["max_input_tokens"]
-        assert budget <= info["max_input_tokens"] - llm_module._bounded_max_tokens(settings)
+        assert budget <= info["max_input_tokens"] - _request_size(settings).max_tokens
 
     def test_unknown_model_has_no_budget(self) -> None:
         """A gateway model string litellm cannot size must not be guessed at."""
         settings = _make_settings(llm=LLMSettings(model="openai/some-private-gateway-model", api_key="k"))
-        assert _input_token_budget(settings) is None
+        assert _request_size(settings).input_budget is None
 
     def test_oversized_batch_is_trimmed_to_fit(self) -> None:
         topic = _make_topic()
@@ -869,14 +871,15 @@ class TestAggregateInputBudget:
         articles = [_long_article(i) for i in range(40)]
 
         messages, kept = _fit_article_prompt(
-            lambda arts, chars, summary: _novelty_build(arts, chars, summary, topic),
+            lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
             articles,
             "Known facts.",
             settings,
             topic.name,
+            _request_size(settings).input_budget,
         )
 
-        budget = _input_token_budget(settings)
+        budget = _request_size(settings).input_budget
         assert budget is not None
         assert llm_module._count_messages(messages, settings.llm.model) <= budget
         # The trim is reported, not merely logged: these are the only articles the
@@ -890,11 +893,12 @@ class TestAggregateInputBudget:
         articles = [_make_article(id=1, raw_content="x" * 900)]
 
         fitted, kept = _fit_article_prompt(
-            lambda arts, chars, summary: _novelty_build(arts, chars, summary, topic),
+            lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
             articles,
             "Known facts.",
             settings,
             topic.name,
+            _request_size(settings).input_budget,
         )
 
         # Full body, no ellipsis: nothing was degraded (the fence nonce is fresh
@@ -909,11 +913,12 @@ class TestAggregateInputBudget:
         articles = [_long_article(i, body_chars=3_000) for i in range(6)]
 
         messages, kept = _fit_article_prompt(
-            lambda arts, chars, summary: _novelty_build(arts, chars, summary, topic),
+            lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
             articles,
             "",
             settings,
             topic.name,
+            _request_size(settings).input_budget,
         )
 
         user = messages[1]["content"]
@@ -922,6 +927,34 @@ class TestAggregateInputBudget:
             assert f"https://example.com/{i}" in user
         assert kept == articles
 
+    def test_reported_alerts_go_first(self) -> None:
+        """They mostly repeat the knowledge state, so no article body pays for them."""
+        topic = _make_topic()
+        settings = _make_settings()
+        articles = [_make_article(id=1, raw_content="x" * 900)]
+        alerts = [f"2026-01-0{i}: Something happened." for i in range(1, 6)]
+        model = settings.llm.model
+        without = llm_module._count_messages(_novelty_build(articles, 1500, "Known.", topic), model)
+
+        def fit(budget: int) -> str:
+            messages, kept = _fit_article_prompt(
+                lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
+                articles,
+                "Known.",
+                settings,
+                topic.name,
+                budget,
+                alerts,
+            )
+            assert kept == articles
+            return messages[1]["content"]
+
+        assert "Already Reported" in fit(without + 500)
+        # Random fence nonces shift the count by a few tokens between builds.
+        tight = fit(without + 20)
+        assert "Already Reported" not in tight
+        assert "x" * 900 in tight
+
     def test_oversized_knowledge_state_is_trimmed_last(self) -> None:
         topic = _make_topic()
         settings = _make_settings(llm=_SMALL_CONTEXT)
@@ -929,18 +962,88 @@ class TestAggregateInputBudget:
         huge_summary = " ".join(f"fact{i}" for i in range(200_000))
 
         messages, kept = _fit_article_prompt(
-            lambda arts, chars, summary: _novelty_build(arts, chars, summary, topic),
+            lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
             articles,
             huge_summary,
             settings,
             topic.name,
+            _request_size(settings).input_budget,
         )
 
-        budget = _input_token_budget(settings)
+        budget = _request_size(settings).input_budget
         assert budget is not None
         assert llm_module._count_messages(messages, settings.llm.model) <= budget
         # Trimming the knowledge state costs no article: the one input stays read.
         assert kept == articles
+
+    async def test_window_that_equals_the_output_cap_still_bounds_the_prompt(self) -> None:
+        """An 8k model whose own output limit is 8k: reserving the full cap left
+        nothing, so the budget read as unknown and the prompt went out unfitted."""
+        captured: dict = {}
+
+        async def _cwc(*_args, **kwargs):
+            captured.update(kwargs)
+            return NoveltyResponse(has_new_info=False, confidence=0.5, relevance=0.5, importance=1), MagicMock(
+                usage=None
+            )
+
+        client = MagicMock()
+        client.chat.completions.create_with_completion = AsyncMock(side_effect=_cwc)
+        settings = _make_settings(llm=LLMSettings(model="openai/eight-k", api_key="k"))
+        info = {"max_input_tokens": 8192, "max_output_tokens": 8192}
+
+        with (
+            patch("app.analysis.llm._get_client", return_value=client),
+            patch("app.analysis.llm.litellm.get_model_info", return_value=info),
+            patch("app.analysis.llm.litellm.get_max_tokens", return_value=8192),
+        ):
+            await analyze_articles([_long_article(i) for i in range(20)], "Known.", _make_topic(), settings)
+
+        prompt = llm_module._count_messages(captured["messages"], settings.llm.model)
+        assert prompt + captured["max_tokens"] <= 8192
+
+    def test_prompt_that_cannot_fit_keeps_its_knowledge_state(self) -> None:
+        """Trimming the knowledge away would announce "no existing knowledge" and
+        turn every known fact into an alert."""
+        topic = _make_topic()
+        settings = _make_settings()
+
+        messages, _kept = _fit_article_prompt(
+            lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
+            [_make_article(id=1, raw_content="body")],
+            "The date is known.",
+            settings,
+            topic.name,
+            500,
+        )
+
+        assert "The date is known." in messages[1]["content"]
+
+    async def test_window_is_looked_up_once_and_off_the_event_loop(self) -> None:
+        """litellm asks an Ollama server synchronously and does not cache a failure."""
+        threads: list[int] = []
+
+        def _info(_model):
+            threads.append(threading.get_ident())
+            raise OSError("server not at the default address")
+
+        client = MagicMock()
+        client.chat.completions.create_with_completion = AsyncMock(
+            return_value=(
+                NoveltyResponse(has_new_info=False, confidence=0.5, relevance=0.5, importance=1),
+                MagicMock(usage=None),
+            )
+        )
+        settings = _make_settings(llm=LLMSettings(model="ollama_chat/qwen2.5:3b", api_key=""))
+
+        with (
+            patch("app.analysis.llm._get_client", return_value=client),
+            patch("app.analysis.llm.litellm.get_model_info", side_effect=_info),
+        ):
+            await analyze_articles([_make_article()], "Known.", _make_topic(), settings)
+
+        assert len(threads) == 1
+        assert threads[0] != threading.get_ident()
 
     async def test_analyze_articles_sends_a_fitting_request(self) -> None:
         """The gateway, not the caller, is where the whole request is bounded."""
@@ -948,7 +1051,9 @@ class TestAggregateInputBudget:
 
         async def _cwc(*_args, **kwargs):
             captured.update(kwargs)
-            return NoveltyResult(has_new_info=False, confidence=0.5), MagicMock(usage=None)
+            return NoveltyResponse(has_new_info=False, confidence=0.5, relevance=0.5, importance=1), MagicMock(
+                usage=None
+            )
 
         client = MagicMock()
         client.chat.completions.create_with_completion = AsyncMock(side_effect=_cwc)
@@ -957,7 +1062,7 @@ class TestAggregateInputBudget:
         with patch("app.analysis.llm._get_client", return_value=client):
             await analyze_articles([_long_article(i) for i in range(40)], "Known.", _make_topic(), settings)
 
-        budget = _input_token_budget(settings)
+        budget = _request_size(settings).input_budget
         assert budget is not None
         assert llm_module._count_messages(captured["messages"], settings.llm.model) <= budget
 
@@ -978,7 +1083,7 @@ class TestAggregateInputBudget:
         with patch("app.analysis.llm._get_client", return_value=client):
             await generate_initial_knowledge([_long_article(i) for i in range(40)], _make_topic(), settings)
 
-        budget = _input_token_budget(settings)
+        budget = _request_size(settings).input_budget
         assert budget is not None
         assert llm_module._count_messages(captured["messages"], settings.llm.model) <= budget
         assert build_knowledge_init_messages  # imported builder is the one under test
@@ -1043,7 +1148,7 @@ class TestOllamaContextWindow:
 
         with _fake_ollama(trained_window=32768) as bodies:
             await generate_initial_knowledge([_make_article()], _make_topic(), settings)
-            budget = _input_token_budget(settings)
+            budget = _request_size(settings).input_budget
 
         assert bodies
         assert all("num_ctx" in body["options"] for body in bodies)
@@ -1051,7 +1156,9 @@ class TestOllamaContextWindow:
         # A bounded window, not the model's trained 32k: the KV cache is sized to it.
         assert num_ctx == 16384
         assert budget is not None
-        assert budget + llm_module._bounded_max_tokens(settings) + llm_module._SCHEMA_TOKEN_RESERVE == num_ctx
+        max_tokens = bodies[-1]["options"]["num_predict"]
+        assert max_tokens == num_ctx // 3
+        assert budget + max_tokens + llm_module._SCHEMA_TOKEN_RESERVE == num_ctx
 
     @pytest.mark.parametrize(("trained_window", "expected"), [(8192, 8192), (None, 16384)])
     async def test_window_follows_a_smaller_or_unknown_trained_window(

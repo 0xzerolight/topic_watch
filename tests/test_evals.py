@@ -108,7 +108,7 @@ async def test_recorded_parsed_is_snapshot_immune_to_later_mutation() -> None:
     """
     from evals.recorder import recording_client
 
-    parsed = _novelty(key_facts=["x", "y"], source_urls=["http://kept"])
+    parsed = _novelty(key_facts=["x", "y"], source_articles=[1])
     inner = MagicMock()
     inner.chat.completions.create_with_completion = AsyncMock(return_value=(parsed, _StubCompletion()))
 
@@ -119,10 +119,10 @@ async def test_recorded_parsed_is_snapshot_immune_to_later_mutation() -> None:
         )
         # Simulate analyze_articles' post-call mutation of the same object.
         result.key_facts = []
-        result.source_urls = []
+        result.source_articles = []
 
     assert records[0].parsed.key_facts == ["x", "y"]
-    assert records[0].parsed.source_urls == ["http://kept"]
+    assert records[0].parsed.source_articles == [1]
 
 
 def test_recording_client_builds_real_inner_when_none_injected(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -639,6 +639,80 @@ def test_shipped_scenario_corpus_covers_every_dispatch_kind() -> None:
     )
 
 
+def test_load_scenario_reads_today_and_recent_alerts(tmp_path) -> None:
+    """The clock and the alert history are inputs, so a scenario states both."""
+    from datetime import date
+
+    from evals.scenario import load_scenario
+
+    p = tmp_path / "dated.yml"
+    p.write_text(
+        textwrap.dedent(
+            """
+            topic: {name: "Acme", description: "track acme"}
+            today: 2026-03-10
+            recent_alerts: ["2026-03-01: Acme raised $5M."]
+            """
+        )
+    )
+    sc = load_scenario(p)
+
+    assert sc.today == date(2026, 3, 10)
+    assert sc.recent_alerts == ["2026-03-01: Acme raised $5M."]
+
+
+async def test_run_scenario_evaluates_key_fact_and_source_expectations() -> None:
+    from evals.runner import run_scenario
+    from evals.scenario import Expectation, Scenario, ScenarioArticle, ScenarioTopic
+
+    articles = [ScenarioArticle(title=t, url=f"https://x.example/{t}", content="c") for t in ("a", "b")]
+    inner = _mock_inner(novelty=_novelty(key_facts=[], source_articles=[2, 1]))
+
+    async def _checks(expect: Expectation) -> dict[str, bool]:
+        sc = Scenario(topic=ScenarioTopic(name="T", description="d"), articles=articles, expect=expect)
+        return {c.check: c.ok for c in (await run_scenario(sc, _settings(), inner=inner)).expect_results}
+
+    both = ["https://x.example/a", "https://x.example/b"]
+    assert await _checks(Expectation(min_key_facts=1, source_urls=both)) == {
+        "min_key_facts": False,
+        "source_urls": True,
+    }
+    assert await _checks(Expectation(min_key_facts=0, source_urls=both[:1])) == {
+        "min_key_facts": True,
+        "source_urls": False,
+    }
+
+
+async def test_scenario_command_runs_a_directory_repeatedly_and_prints_a_table(tmp_path, monkeypatch, capsys) -> None:
+    import evals.__main__ as cli
+    from evals.runner import run_scenario
+
+    scenarios = tmp_path / "scenarios"
+    scenarios.mkdir()
+    for name, expected in (("alpha", "true"), ("beta", "false")):
+        (scenarios / f"{name}.yml").write_text(
+            f'topic: {{name: "{name}", description: "d"}}\nexpect: {{has_new_info: {expected}}}\n'
+        )
+
+    async def _offline(scenario, settings):
+        return await run_scenario(scenario, settings, inner=_mock_inner(novelty=_novelty()))
+
+    monkeypatch.setattr(cli, "run_scenario", _offline)
+    arts = await cli._cmd_scenario(str(scenarios), _settings(), dry_run=False, runs_dir=tmp_path / "runs", repeat=2)
+
+    assert [a.name for a in arts] == ["alpha", "alpha", "beta", "beta"]
+    table = capsys.readouterr().out.splitlines()
+    assert [line.split()[1] for line in table if line.startswith(("alpha", "beta", "TOTAL"))] == ["2/2", "0/2", "2/4"]
+    assert any(line.startswith("beta") and line.endswith("has_new_info x2") for line in table)
+
+
+async def test_scenario_command_rejects_an_empty_directory(tmp_path) -> None:
+    import evals.__main__ as cli
+
+    with pytest.raises(SystemExit, match="No"):
+        await cli._cmd_scenario(str(tmp_path), _settings(), dry_run=False, runs_dir=tmp_path / "runs")
+
+
 async def test_scenario_novelty_instruction_reaches_the_prompt() -> None:
     """A scenario's novelty instruction must land in the built prompt.
 
@@ -682,12 +756,12 @@ async def test_run_scenario_expectation_mismatch_is_reported_not_raised() -> Non
 
 async def test_run_scenario_captures_raw_vs_final_divergence() -> None:
     """The recorder snapshots the raw parsed result; the final reflects
-    analyze_articles' post-filtering. A smuggled source_url is dropped from final
-    but visible in the raw capture."""
+    analyze_articles' post-processing. A citation of an article that was not in
+    the batch is dropped from final but visible in the raw capture."""
     from evals.runner import run_scenario
     from evals.scenario import Scenario, ScenarioArticle, ScenarioTopic
 
-    inner = _mock_inner(novelty=_novelty(source_urls=["http://evil", "http://x"]))
+    inner = _mock_inner(novelty=_novelty(source_articles=[7, 1]))
     sc = Scenario(
         kind="novelty",
         topic=ScenarioTopic(name="T", description="d"),
@@ -696,9 +770,9 @@ async def test_run_scenario_captures_raw_vs_final_divergence() -> None:
     )
     art = await run_scenario(sc, _settings(), inner=inner)
 
-    assert art.calls[0].raw_parsed["source_urls"] == ["http://evil", "http://x"]
+    assert art.calls[0].raw_parsed["source_articles"] == [7, 1]
     assert art.final is not None
-    assert art.final["source_urls"] == ["http://x"]  # injected URL filtered out
+    assert art.final["source_urls"] == ["http://x"]
 
 
 async def test_run_scenario_surfaces_swallowed_llm_error() -> None:

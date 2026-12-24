@@ -17,7 +17,7 @@ import os
 import re
 import tempfile
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -89,6 +89,9 @@ class Expectation(BaseModel):
     max_importance: int | None = None  # catches over-scoring: a minor update scored as major
     summary_contains: str | None = None
     sufficient_data: bool | None = None  # knowledge_init / knowledge_update
+    min_key_facts: int | None = None  # novelty: facts left after the restatement filter
+    corrects: bool | None = None  # novelty: whether the finding names a corrected statement
+    source_urls: list[str] | None = None  # novelty: the exact set of cited URLs, order ignored
 
 
 class Scenario(BaseModel):
@@ -107,6 +110,10 @@ class Scenario(BaseModel):
     articles: list[ScenarioArticle] = Field(default_factory=list)
     novelty_summary: str | None = None  # knowledge_update: the new finding
     key_facts: list[str] = Field(default_factory=list)  # knowledge_update
+    # What production reads from the clock and the database. Stated in the file so
+    # a scenario means the same thing whatever day it runs.
+    today: date | None = None
+    recent_alerts: list[str] = Field(default_factory=list)  # novelty: summaries already sent
     expect: Expectation | None = None
     # Derived from the file stem on load (not part of the YAML body); used to name
     # the RunArtifact. Excluded from dump_scenario output.

@@ -96,6 +96,11 @@ class TestBuildWebhookPayload:
         payload = _build_webhook_payload("T", novelty)
         assert payload["summary"] == ""
 
+    def test_payload_names_the_corrected_statement(self) -> None:
+        payload = _build_webhook_payload("T", _make_novelty(corrects="47 were injured"))
+        assert payload["corrects"] == "47 were injured"
+        assert _build_webhook_payload("T", _make_novelty())["corrects"] is None
+
     def test_payload_contains_key_facts(self) -> None:
         novelty = _make_novelty(key_facts=["Fact A", "Fact B"])
         payload = _build_webhook_payload("T", novelty)
@@ -142,6 +147,7 @@ class TestBuildWebhookPayload:
             "confidence",
             "relevance",
             "importance",
+            "corrects",
             "timestamp",
         }
         assert set(payload.keys()) == expected_keys

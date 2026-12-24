@@ -420,7 +420,7 @@ class TestCheckTopic:
         pending = list_pending_notifications(db_conn)
         assert len(pending) == 1
         assert pending[0].topic_id == topic.id
-        assert "Topic Watch:" in pending[0].title
+        assert pending[0].title == "NotifFail: Update"
         # The intent was created inside the durable transition, so it is queued
         # whatever the send did — the outcome is applied to it, not the reason it
         # exists (TW-AUD-004).
@@ -3818,7 +3818,7 @@ class TestOnlyAnalyzedArticlesAreProcessed:
         """
         settings = _make_settings(
             llm=LLMSettings(model="openai/gpt-4", api_key="test-key"),
-            max_articles_per_check=16,
+            max_articles_per_check=32,
         )
         topic = _make_topic(db_conn, name="Overrun")
         create_knowledge_state(db_conn, KnowledgeState(topic_id=topic.id, summary_text="Known.", token_count=2))
@@ -3834,7 +3834,7 @@ class TestOnlyAnalyzedArticlesAreProcessed:
                     raw_content=body,
                 ),
             )
-            for i in range(12)
+            for i in range(24)
         ]
         db_conn.commit()
 

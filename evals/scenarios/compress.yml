@@ -17,4 +17,4 @@ knowledge_summary: |
   Austin, Texas, to support existing customers in the region, with no
   near-term plan to expand the office further.
 expect:
-  summary_contains: "$300 million"
+  summary_contains: "$300"  # "$300 million" or "$300M"

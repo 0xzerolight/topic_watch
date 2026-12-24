@@ -1,0 +1,27 @@
+# Novelty: every article is a paywall stub with a teasing headline.
+# Expectation: not new. Nothing in the batch states a fact to report.
+kind: novelty
+topic:
+  name: "Orion 9 release date"
+  description: "When will the Orion 9 phone be released?"
+today: 2026-01-20
+knowledge_summary: |
+  **Current Status:** The Orion 9 phone has not been released. Its maker, Lumen, has not announced a release date.
+articles:
+  - title: "Orion 9: the big release date news everyone was waiting for"
+    url: "https://gadgets.example.com/orion-9-big-news"
+    content: "Subscribe to read this article."
+    published: "2026-01-19T08:00:00Z"
+    source_feed: "https://gadgets.example.com/rss"
+  - title: "Lumen is about to say something about the Orion 9"
+    url: "https://phones.example.org/lumen-orion"
+    content: "Continue reading in the app."
+    published: "2026-01-19T10:00:00Z"
+    source_feed: "https://phones.example.org/rss"
+  - title: "Orion 9 release date: what we know"
+    url: "https://tech.example.net/orion-9-what-we-know"
+    content: ""
+    published: "2026-01-19T12:00:00Z"
+    source_feed: "https://tech.example.net/rss"
+expect:
+  has_new_info: false

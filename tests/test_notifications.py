@@ -172,7 +172,7 @@ class TestFormatNotification:
             confidence=0.9,
         )
         title, body = format_notification("Elden Ring DLC", novelty)
-        assert title == "Topic Watch: Elden Ring DLC"
+        assert title == "Elden Ring DLC: New release date announced"
 
     def test_body_includes_summary(self) -> None:
         novelty = NoveltyResult(
@@ -213,13 +213,13 @@ class TestFormatNotification:
             confidence=0.9,
         )
         title, body = format_notification("Test", novelty)
-        assert title == "Topic Watch: Test"
+        assert title == "Test"
         assert "A fact" in body
 
     def test_handles_empty_novelty(self) -> None:
         novelty = NoveltyResult(has_new_info=True, confidence=0.8)
         title, body = format_notification("Test", novelty)
-        assert title == "Topic Watch: Test"
+        assert title == "Test"
         assert isinstance(body, str)
 
     def test_long_topic_name_is_capped_in_the_title(self) -> None:
@@ -240,9 +240,7 @@ class TestFormatNotification:
         )
         _, body = format_notification("Test", novelty)
         assert len(body) <= NOTIFICATION_BODY_CHAR_LIMIT
-        assert "Confidence: 90%" in body
-        assert "Relevance: 80%" in body
-        assert "Importance: 4/5" in body
+        assert body.endswith("\n\nImportance 4/5 · confidence 90% · relevance 80%")
         assert "[trimmed to fit the notification channel]" in body
 
     def test_source_urls_are_dropped_whole_never_cut(self) -> None:
@@ -271,54 +269,51 @@ class TestFormatNotification:
         assert "[trimmed to fit the notification channel]" not in body
         assert "https://example.com/a" in body
 
-    def test_body_includes_confidence_percentage(self) -> None:
+    def test_scores_are_one_rounded_footer_line(self) -> None:
+        novelty = NoveltyResult(has_new_info=True, summary="Update", confidence=0.916, relevance=0.736, importance=4)
+        _, body = format_notification("Test", novelty)
+        assert body == "Update\n\nImportance 4/5 · confidence 92% · relevance 74%"
+
+    def test_title_headline_is_one_trimmed_line(self) -> None:
+        novelty = NoveltyResult(has_new_info=True, summary="  First line\n\nsecond " + "x" * 400, confidence=0.9)
+        title, _ = format_notification("Test", novelty)
+        assert title.startswith("Test: First line second xxx")
+        assert title.endswith("...")
+        assert len(title) == NOTIFICATION_TITLE_CHAR_LIMIT
+
+    def test_blank_summary_leaves_no_dangling_separator(self) -> None:
+        novelty = NoveltyResult(has_new_info=True, summary=" \n ", confidence=0.9)
+        title, _ = format_notification("Test", novelty)
+        assert title == "Test"
+
+    def test_correction_names_the_fact_it_replaces(self) -> None:
         novelty = NoveltyResult(
             has_new_info=True,
-            summary="Update",
+            summary="Launch moved to May 12.",
+            key_facts=["Launch is May 12"],
+            corrects="Launch is April 3",
             confidence=0.9,
         )
-        _, body = format_notification("Test", novelty)
-        assert "Confidence: 90%" in body
+        title, body = format_notification("Test", novelty)
+        assert title == "Test: Launch moved to May 12. (correction)"
+        assert body.startswith("Launch moved to May 12.\nPreviously: Launch is April 3\n\nKey facts:")
 
-    def test_body_confidence_truncates_to_int(self) -> None:
-        novelty = NoveltyResult(
-            has_new_info=True,
-            summary="Update",
-            confidence=0.856,
-        )
-        _, body = format_notification("Test", novelty)
-        assert "Confidence: 85%" in body
+    def test_ordinary_finding_is_not_called_a_correction(self) -> None:
+        title, body = format_notification("Test", NoveltyResult(has_new_info=True, summary="Update", confidence=0.9))
+        assert "correction" not in title
+        assert "Previously" not in body
 
-    def test_body_includes_relevance_percentage(self) -> None:
+    def test_oversized_correction_keeps_both_limits_and_its_marks(self) -> None:
         novelty = NoveltyResult(
-            has_new_info=True,
-            summary="Update",
-            confidence=0.9,
-            relevance=0.8,
+            has_new_info=True, summary="S" * 4000, corrects="C" * 4000, confidence=0.9, importance=4
         )
-        _, body = format_notification("Test", novelty)
-        assert "Relevance: 80%" in body
-
-    def test_body_relevance_truncates_to_int(self) -> None:
-        novelty = NoveltyResult(
-            has_new_info=True,
-            summary="Update",
-            confidence=0.9,
-            relevance=0.736,
-        )
-        _, body = format_notification("Test", novelty)
-        assert "Relevance: 73%" in body
-
-    def test_body_includes_importance(self) -> None:
-        novelty = NoveltyResult(
-            has_new_info=True,
-            summary="Update",
-            confidence=0.9,
-            relevance=0.8,
-            importance=4,
-        )
-        _, body = format_notification("Test", novelty)
-        assert "Importance: 4/5" in body
+        title, body = format_notification("Test", novelty)
+        assert len(title) == NOTIFICATION_TITLE_CHAR_LIMIT
+        assert title.endswith("... (correction)")
+        assert len(body) <= NOTIFICATION_BODY_CHAR_LIMIT
+        assert "\nPreviously: CCC" in body
+        assert "[trimmed to fit the notification channel]" in body
+        assert body.endswith("Importance 4/5 · confidence 90% · relevance 0%")
 
 
 # --- send_notification ---

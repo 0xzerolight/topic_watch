@@ -1,0 +1,31 @@
+# Novelty: an announced value is replaced by another, and the new sentence
+# differs from the stored one in its last word only. A restatement filter that
+# tolerates a small difference drops exactly this fact.
+# Expectation: flagged, with the new value surviving in key_facts.
+kind: novelty
+topic:
+  name: "Hollins Dresden fab"
+  description: "When will the Hollins Semiconductor fab in Dresden start volume production?"
+today: 2026-02-20
+knowledge_summary: |
+  **Current Status:** The Hollins Semiconductor fab in Dresden is scheduled to begin volume production in the third quarter of 2026.
+  **Confirmed Facts:**
+  - The schedule was given by Hollins in its November 2025 earnings report.
+articles:
+  - title: "Hollins updates schedule for Dresden fab"
+    url: "https://chips.example.com/hollins-dresden-schedule"
+    content: >
+      In its annual report published on Thursday, Hollins Semiconductor said the
+      Hollins Semiconductor fab in Dresden is scheduled to begin volume
+      production in the third quarter of 2027. The company said lithography
+      equipment will be delivered later than planned. Its previous schedule was
+      the third quarter of 2026.
+    published: "2026-02-19T09:00:00Z"
+    source_feed: "https://chips.example.com/rss"
+expect:
+  has_new_info: true
+  corrects: true
+  min_confidence: 0.7
+  min_importance: 4
+  summary_contains: "2027"
+  min_key_facts: 1

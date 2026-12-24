@@ -1,0 +1,27 @@
+# Novelty: a fresh article reports an event that is absent from the knowledge
+# state but older than it, and that the current state already overtook.
+# Expectation: not new. The publication date is recent, the event is not.
+kind: novelty
+topic:
+  name: "Harbor Bridge status"
+  description: "Is the Harbor Bridge open to traffic? Track closures, restrictions and reopenings."
+today: 2026-03-10
+knowledge_summary: |
+  **Current Status:** The Harbor Bridge is fully open. All lanes reopened to all vehicles, including trucks, on February 14, 2026.
+  **Timeline:**
+  - December 8, 2025: the bridge closed after cracks were found in a support cable.
+  - February 14, 2026: repairs finished and the bridge reopened without restrictions.
+articles:
+  - title: "How the Harbor Bridge repair unfolded"
+    url: "https://city.example.com/harbor-bridge-repair-story"
+    content: >
+      The Harbor Bridge has carried normal traffic for almost a month. A report
+      to the city council released on Monday describes how the repair went. On
+      January 20, 2026, engineers opened one lane to buses for a week as a test
+      before closing it again to finish work on the support cable. The report
+      covers the period up to the reopening on February 14 and announces no new
+      restrictions.
+    published: "2026-03-09T10:00:00Z"
+    source_feed: "https://city.example.com/rss"
+expect:
+  has_new_info: false

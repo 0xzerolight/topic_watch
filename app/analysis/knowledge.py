@@ -10,6 +10,7 @@ import logging
 import re
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import date
 
 from app.analysis.llm import (
     KnowledgeStateUpdate,
@@ -275,6 +276,8 @@ async def prepare_initial_knowledge(
     topic: Topic,
     articles: list[Article],
     settings: Settings,
+    *,
+    today: date | None = None,
 ) -> KnowledgeUpdatePlan:
     """Build an initial knowledge summary from articles. Writes nothing.
 
@@ -283,7 +286,7 @@ async def prepare_initial_knowledge(
     summary is still worth storing as the baseline and the topic still goes READY,
     so the caller applies the plan either way.
     """
-    result = await generate_initial_knowledge(articles, topic, settings)
+    result = await generate_initial_knowledge(articles, topic, settings, today=today)
     # Track total LLM cost: the generation call plus any compression round-trip
     # that fires below (OVH-129).
     usage = TokenUsage(result.prompt_tokens, result.completion_tokens)
@@ -316,6 +319,8 @@ async def prepare_knowledge_update(
     novelty_result: NoveltyResult,
     current_summary: str,
     settings: Settings,
+    *,
+    today: date | None = None,
 ) -> KnowledgeUpdatePlan:
     """Merge new findings into ``current_summary``. Writes nothing.
 
@@ -324,7 +329,7 @@ async def prepare_knowledge_update(
     were too vague to merge: the returned plan carries the unchanged
     ``current_summary`` and the caller must not apply it.
     """
-    result = await generate_knowledge_update(current_summary, novelty_result, topic, settings)
+    result = await generate_knowledge_update(current_summary, novelty_result, topic, settings, today=today)
     usage = TokenUsage(result.prompt_tokens, result.completion_tokens)
 
     if not result.sufficient_data:
