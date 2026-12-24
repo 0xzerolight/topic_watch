@@ -187,6 +187,14 @@ class TestCapabilityUrl:
         crud.set_topic_feed_token(db_conn, topic.id, None)
         assert (await client.get("/atom/tok-1.xml")).status_code == 404
 
+    @pytest.mark.parametrize("path", ["", "tok-1", "tok-1.rss", "a/b.xml", "tok-1.xml/"])
+    async def test_every_other_path_is_the_same_plain_404(self, client, topic, path) -> None:
+        response = await client.get(f"/atom/{path}", headers={"Accept": "text/html"})
+        assert response.status_code == 404
+        assert response.headers["content-type"].startswith("text/plain")
+        assert response.headers["cache-control"] == "private, no-cache"
+        assert response.text == "Not found\n"
+
     @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
     async def test_get_only(self, client, topic, method) -> None:
         assert (await client.request(method, "/atom/tok-1.xml")).status_code == 405
