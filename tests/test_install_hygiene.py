@@ -119,6 +119,25 @@ def test_compose_files_pass_through_secure_cookies() -> None:
         assert "TOPIC_WATCH_SECURE_COOKIES" in text, f"{compose_file} does not pass through TOPIC_WATCH_SECURE_COOKIES"
 
 
+def test_compose_files_pass_through_logging_but_no_provider_keys() -> None:
+    """The log switches in .env.example must reach the container. Provider keys must
+    not: a stale key in .env would override, and lock, the one saved in the wizard."""
+    for compose_file in ("docker-compose.yml", "docker-compose.prod.yml"):
+        compose = yaml.safe_load((_ROOT / compose_file).read_text())
+        environment = compose["services"]["topic-watch"]["environment"]
+        # Bare names: Compose leaves them out entirely when .env does not set them.
+        assert "TOPIC_WATCH_LOG_LEVEL" in environment
+        assert "TOPIC_WATCH_LOG_FORMAT" in environment
+        assert not [entry for entry in environment if "LLM" in entry or "EXA" in entry]
+
+
+def test_security_md_sets_the_ref_for_bash_not_curl() -> None:
+    """``VAR=x curl … | bash`` sets the variable for curl; the installer never sees it."""
+    security = (_ROOT / "SECURITY.md").read_text()
+    assert re.search(r"\| TOPIC_WATCH_REF=\S+ bash", security)
+    assert not re.search(r"TOPIC_WATCH_REF=\S+ curl", security)
+
+
 def test_install_and_update_scripts_exit_nonzero_on_failed_health_check() -> None:
     """AUG-059: install.sh, install.ps1, and update.sh must fail loudly (and
     stop before any success epilogue) when the post-start health check never
@@ -133,11 +152,15 @@ def test_install_and_update_scripts_exit_nonzero_on_failed_health_check() -> Non
     epilogue_pos = install_sh.index("Topic Watch is running!")
     assert unhealthy_pos < exit_pos < epilogue_pos
 
-    # install.ps1: same shape.
+    # install.ps1: same shape, but `throw`: under `irm | iex` an `exit` closes the
+    # user's PowerShell window. A script file that throws still exits 1.
     unhealthy_pos = install_ps1.index("if (-not $healthy) {")
-    exit_pos = install_ps1.index("exit 1", unhealthy_pos)
+    exit_pos = install_ps1.index("throw ", unhealthy_pos)
     epilogue_pos = install_ps1.index('"Topic Watch is running!"')
     assert unhealthy_pos < exit_pos < epilogue_pos
+    for script in ("install.ps1", "update.ps1"):
+        text = (_ROOT / "scripts" / script).read_text()
+        assert not re.search(r"^\s*exit\b", text, re.MULTILINE), f"{script} would close the user's window"
 
     # update.sh: the failure branch must exit 1, not fall off the end successfully.
     failure_pos = update_sh.index('error "Health check failed after update!"')

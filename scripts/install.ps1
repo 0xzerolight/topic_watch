@@ -9,9 +9,14 @@
 # compromise or a MITM proxy means arbitrary code runs as you. To reduce trust:
 #   1. Review this script before piping it to iex, or download + run it.
 #   2. Pin a specific commit or release tag instead of "main":
-#        $env:TOPIC_WATCH_REF="v1.1.2"; irm `
-#          https://raw.githubusercontent.com/0xzerolight/topic_watch/v1.1.2/scripts/install.ps1 | iex
-#      TOPIC_WATCH_REF also pins the docker-compose file this script downloads.
+#        $env:TOPIC_WATCH_REF="vX.Y.Z"; irm `
+#          https://raw.githubusercontent.com/0xzerolight/topic_watch/vX.Y.Z/scripts/install.ps1 | iex
+#      TOPIC_WATCH_REF also pins the docker-compose file this script downloads,
+#      and a release tag (vX.Y.Z) selects that release's image. Any other ref
+#      installs the "latest" image.
+#
+# Failures use "throw", never "exit": under irm|iex an exit closes the user's
+# PowerShell window, and the error message with it.
 
 $ErrorActionPreference = 'Stop'
 
@@ -20,12 +25,27 @@ $ImageRepo = "ghcr.io/$Repo"
 # Pin to a commit SHA or release tag for a verifiable install (OVH-146).
 # Defaults to "main" (mutable) — see the supply-chain note above.
 $Branch = if ($env:TOPIC_WATCH_REF) { $env:TOPIC_WATCH_REF } else { "main" }
+# Image tags carry no "v": git tag v1.5.3 published image 1.5.3.
+$ImageTag = if ($Branch -match '^v\d+\.\d+\.\d+$') { $Branch.Substring(1) } else { "latest" }
 $InstallDir = if ($env:TOPIC_WATCH_DIR) { $env:TOPIC_WATCH_DIR } else { Join-Path $env:LOCALAPPDATA "TopicWatch" }
-$Port = if ($env:TOPIC_WATCH_PORT) { $env:TOPIC_WATCH_PORT } else { "8000" }
+$EnvFile = Join-Path $InstallDir ".env"
+
+# Read a key's value out of .env, or $null if absent. Quotes are Compose syntax,
+# not part of the value.
+function Get-EnvVar($key, $file) {
+    if (-not (Test-Path $file)) { return $null }
+    $line = Get-Content $file | Where-Object { $_ -match "^$([regex]::Escape($key))=" } | Select-Object -First 1
+    if ($line) { return ($line -split '=', 2)[1].Trim('"', "'") }
+}
+
+# A re-run keeps the answers a previous run saved to .env; the environment still
+# overrides them.
+$Port = if ($env:TOPIC_WATCH_PORT) { $env:TOPIC_WATCH_PORT } else { Get-EnvVar "TOPIC_WATCH_PORT" $EnvFile }
+if (-not $Port) { $Port = "8000" }
 # Host interface the container's port is published on. Loopback by default:
 # Topic Watch has no authentication, so binding every interface would expose an
 # unauthenticated app to the whole network. Asked interactively below.
-$BindAddr = $env:TOPIC_WATCH_BIND_ADDR
+$BindAddr = if ($env:TOPIC_WATCH_BIND_ADDR) { $env:TOPIC_WATCH_BIND_ADDR } else { Get-EnvVar "TOPIC_WATCH_BIND_ADDR" $EnvFile }
 # Login autostart is opt-in (OVH-147). Set TOPIC_WATCH_AUTOSTART=yes|no to answer
 # non-interactively; default in a non-interactive (piped) run is "no".
 # Normalized to "" rather than $null so the switch below reliably reaches its
@@ -44,7 +64,28 @@ try {
     Write-Err "Docker with Compose plugin is required but not found."
     Write-Host ""
     Write-Host "Install Docker Desktop: https://docs.docker.com/desktop/install/windows-install/"
-    exit 1
+    throw "Docker with Compose plugin is required but not found."
+}
+
+# The CLI answers without a daemon, so ask the daemon too. Otherwise a stopped
+# Docker Desktop surfaces later as a failed image pull. 'Continue' because Windows
+# PowerShell turns redirected stderr into a terminating error under 'Stop'.
+$ErrorActionPreference = 'Continue'
+$dockerInfo = (& docker info 2>&1 | Out-String).Trim()
+$dockerReady = $LASTEXITCODE -eq 0
+$ErrorActionPreference = 'Stop'
+if (-not $dockerReady) {
+    if ($dockerInfo -match 'permission denied|access is denied') {
+        Write-Err "Docker is running, but your account is not allowed to use it."
+        Write-Host ""
+        Write-Host "  Add your account to the docker-users group, sign out and back in, and re-run."
+        throw "No permission to use Docker."
+    }
+    Write-Err "Docker is installed but not running."
+    Write-Host ""
+    Write-Host "  Start Docker Desktop, wait until it reports that it is running, and re-run."
+    Write-Host "  Docker said: $(($dockerInfo -split '\r?\n')[-1])"
+    throw "Docker is not running."
 }
 
 $dockerVersion = (docker compose version 2>&1) | Select-Object -First 1
@@ -52,8 +93,9 @@ Write-Info "Docker found: $dockerVersion"
 
 # --- Setup questions ---
 # Asked up front so the install runs uninterrupted afterwards. Every question is
-# skipped when its environment variable is already set, which keeps automated and
-# re-run installs reproducible. With no console, each falls back to its default.
+# skipped when its environment variable is already set, and the first and last when
+# a previous run saved the answer in .env, which keeps automated and re-run installs
+# reproducible. With no console, each falls back to its default.
 $Interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
 
 # 1. Network exposure. Loopback unless the user opts into LAN access.
@@ -110,11 +152,19 @@ if (-not $env:TOPIC_WATCH_PORT) {
         $inUse = $false
     }
     if ($inUse) {
+        # The listener on a re-run is usually the Topic Watch container itself.
+        try {
+            $published = & docker port topic-watch 8000/tcp 2>$null
+            if ($published -match ":$Port$") { $inUse = $false }
+        } catch {}
+    }
+    if ($inUse) {
         if ($Interactive) {
             Write-Host ""
             Write-Warn "Port $Port is already in use on this machine."
-            $chosen = Read-Host "Use a different port [8080]"
-            if (-not $chosen) { $chosen = "8080" }
+            $alternative = if ($Port -eq "8080") { "8081" } else { "8080" }
+            $chosen = Read-Host "Use a different port [$alternative]"
+            if (-not $chosen) { $chosen = $alternative }
             if ($chosen -match '^\d+$') { $Port = $chosen }
             else { Write-Warn "Not a port number - keeping $Port; the install may fail." }
         } else {
@@ -150,8 +200,6 @@ try {
 # The compose file reads these. Writing them here is what makes the answers above
 # survive a later `docker compose up -d` and any future re-run of this installer:
 # .env is upserted key by key, whereas docker-compose.yml is overwritten.
-$EnvFile = Join-Path $InstallDir ".env"
-
 function Set-EnvVar($key, $value, $file) {
     $line = "$key=$value"
     if (Test-Path $file) {
@@ -170,14 +218,18 @@ Write-Info "Wrote port and access settings to .env"
 Push-Location $InstallDir
 try {
     Write-Info "Pulling Docker image..."
+    # The tag is named explicitly (the process environment overrides .env for
+    # Compose): a previous run pinned a digest in .env, and a plain pull would fetch
+    # that same digest again, so re-running the installer would never upgrade.
+    $env:TOPIC_WATCH_IMAGE = "${ImageRepo}:${ImageTag}"
     & docker compose pull
     if ($LASTEXITCODE -ne 0) {
-        Write-Err "Could not pull the Docker image ($ImageRepo)."
+        Write-Err "Could not pull the Docker image (${ImageRepo}:${ImageTag})."
         Write-Host ""
         Write-Host "  Most likely the image is not publicly accessible, or ghcr.io is unreachable."
         Write-Host "  - Check your network and that https://ghcr.io is reachable."
         Write-Host "  - Maintainers: confirm the GHCR package visibility is set to Public."
-        Write-Host "  - Pin a known release instead of latest: set TOPIC_WATCH_REF=<tag> and re-run."
+        Write-Host "  - Pin a known release instead of latest: set TOPIC_WATCH_REF=vX.Y.Z and re-run."
         throw "docker compose pull failed"
     }
 
@@ -185,11 +237,13 @@ try {
     # reads TOPIC_WATCH_IMAGE for its image reference, so a later restart
     # (reboot, `docker compose up`) reruns this specific, already-verified
     # image instead of silently re-resolving the movable "latest" tag.
-    # Skipped, not fatal, if the digest can't be resolved.
+    # Skipped, not fatal, if the digest can't be resolved: the start below then
+    # still names the pulled tag, never an older digest left in .env.
     try {
-        $imageDigest = (& docker inspect --format '{{index .RepoDigests 0}}' "${ImageRepo}:latest" 2>$null)
+        $imageDigest = (& docker inspect --format '{{index .RepoDigests 0}}' "${ImageRepo}:${ImageTag}" 2>$null)
         if ($LASTEXITCODE -eq 0 -and $imageDigest) {
             Set-EnvVar "TOPIC_WATCH_IMAGE" $imageDigest $EnvFile
+            Remove-Item Env:TOPIC_WATCH_IMAGE
         }
     } catch {}
 
@@ -197,13 +251,16 @@ try {
     & docker compose up -d
     if ($LASTEXITCODE -ne 0) { throw "docker compose up failed" }
 } finally {
+    Remove-Item Env:TOPIC_WATCH_IMAGE -ErrorAction SilentlyContinue
     Pop-Location
 }
 
 # --- Wait for health check ---
+# Two minutes, like update.ps1: a re-run is an upgrade, and the first start of a new
+# version backs up and migrates the database before it answers.
 Write-Info "Waiting for Topic Watch to start..."
 $healthy = $false
-for ($i = 0; $i -lt 30; $i++) {
+for ($i = 0; $i -lt 120; $i++) {
     try {
         $response = Invoke-WebRequest -Uri "http://localhost:$Port/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction SilentlyContinue
         if ($response.StatusCode -eq 200) {
@@ -220,7 +277,7 @@ for ($i = 0; $i -lt 30; $i++) {
 if (-not $healthy) {
     Write-Err "Health check did not pass after starting Topic Watch."
     Write-Host "  Diagnose with: docker compose -f `"$ComposeDest`" logs"
-    exit 1
+    throw "Topic Watch did not become healthy."
 }
 
 # --- Desktop integration ---
