@@ -95,7 +95,11 @@ def _extract_usage(completion: Any) -> TokenUsage:
     (missing attribute, None, or non-integer values) so callers never crash on
     provider-specific shapes.
     """
-    usage = getattr(completion, "usage", None)
+    return _token_usage(getattr(completion, "usage", None))
+
+
+def _token_usage(usage: Any) -> TokenUsage:
+    """Token counts off a usage block, whatever shape the provider gave it."""
     if usage is None:
         return TokenUsage()
 
@@ -191,8 +195,8 @@ class NoveltyResult(BaseModel):
     in ``NoveltyResponse``; ``analyze_articles`` decodes into that and converts.
 
     ``prompt_tokens`` / ``completion_tokens`` are populated from the raw
-    completion's usage after the call (0 on the safe-default error path or when
-    the provider omits usage).
+    completion's usage after the call (0 when the provider omits usage). On the
+    safe-default error path they hold what the rejected attempts consumed.
     """
 
     reasoning: str = Field(default="", description="Brief chain-of-thought: what you compared, why you decided.")
@@ -427,6 +431,18 @@ def _salvage_raw_response(exc: BaseException) -> str | None:
     return None
 
 
+def _failed_call_usage(exc: BaseException) -> TokenUsage:
+    """Tokens a failed structured-output call consumed, zero when none are known.
+
+    A response the live contract rejects was still billed, once per re-prompt.
+    Instructor sums those attempts on ``InstructorRetryException.total_usage``.
+    """
+    for candidate in _iter_error_chain(exc):
+        if isinstance(candidate, InstructorRetryException):
+            return _token_usage(candidate.total_usage)
+    return TokenUsage()
+
+
 def _unwrap_rate_limit(exc: BaseException) -> litellm.RateLimitError | None:
     """Return the underlying ``RateLimitError`` if ``exc`` represents a 429."""
     return next((e for e in _iter_error_chain(exc) if isinstance(e, litellm.RateLimitError)), None)
@@ -484,6 +500,32 @@ def _is_transient(exc: BaseException) -> bool:
     if status is None:
         return False
     return status in _TRANSIENT_STATUS_CODES or (status >= 500 and status not in _PERMANENT_STATUS_CODES)
+
+
+# Statuses that say the provider was down or refused the account, whatever the
+# prompt held. 500 and 403 are left out: both are also how a provider answers one
+# particular prompt (a crash on its content, a policy refusal), and an uncounted
+# failure is retried, and billed, on every check until it clears.
+_PROVIDER_FAILURE_STATUS_CODES = frozenset({401, 402, 404, 429, 502, 503})
+
+
+def is_provider_failure(exc: BaseException) -> bool:
+    """True when ``exc`` is an outage or an account problem, not this request's fault.
+
+    The checker does not count such a failure against the batch's analysis
+    attempts. A timeout is excluded even though it is a connection error by type:
+    a batch the model is always too slow to answer times out on every check, and
+    never counting it would bill for that batch forever.
+    """
+    chain = list(_iter_error_chain(exc))
+    # The transport's own timeout too: LiteLLM reports some of them as a plain
+    # connection error with the httpx one as its cause.
+    if any(isinstance(e, litellm.Timeout | httpx.TimeoutException) for e in chain):
+        return False
+    # By type, before the status: LiteLLM stamps a connection error with 500.
+    if any(isinstance(e, litellm.APIConnectionError) for e in chain):
+        return True
+    return _status_code(exc) in _PROVIDER_FAILURE_STATUS_CODES
 
 
 # Ordered structured-output fallback chain. TOOLS sends a forced named
@@ -1099,11 +1141,15 @@ async def analyze_articles(
         # Keep the provider's own text when there is one: a response rejected by
         # the live contract may well have been a POSITIVE finding, and this is the
         # only copy of it left once the exception is swallowed.
+        usage = _failed_call_usage(exc)
         return NoveltyResult(
             has_new_info=False,
             confidence=0.0,
             error=_summarize_exc(exc),
             raw_response=_salvage_raw_response(exc),
+            provider_failure=is_provider_failure(exc),
+            prompt_tokens=usage.prompt_tokens,
+            completion_tokens=usage.completion_tokens,
         )
 
     novelty = _to_novelty_result(response)

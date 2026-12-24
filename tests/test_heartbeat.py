@@ -11,7 +11,7 @@ from app.crud import (
     get_topic,
 )
 from app.heartbeat import evaluate_heartbeat
-from app.models import CheckResult, Topic, TopicStatus
+from app.models import CheckResult, HeartbeatKind, Topic, TopicStatus
 
 
 def _topic(conn: sqlite3.Connection, **overrides) -> Topic:
@@ -22,16 +22,28 @@ def _topic(conn: sqlite3.Connection, **overrides) -> Topic:
     return topic
 
 
-def _record(conn: sqlite3.Connection, topic_id: int, stage_error: str | None, minutes_ago: int) -> None:
+def _record(
+    conn: sqlite3.Connection,
+    topic_id: int,
+    stage_error: str | None,
+    minutes_ago: int,
+    disposition: str | None = None,
+) -> None:
     create_check_result(
         conn,
         CheckResult(
             topic_id=topic_id,
             checked_at=datetime.now(UTC) - timedelta(minutes=minutes_ago),
             stage_error=stage_error,
+            notify_disposition=disposition,
         ),
     )
     conn.commit()
+
+
+def _fail_analyses(conn: sqlite3.Connection, topic_id: int, count: int, *, oldest_minutes: int = 120) -> None:
+    for i in range(count):
+        _record(conn, topic_id, "analysis_failed: invalid API key", oldest_minutes - i * 5, "analysis_failed")
 
 
 def _fail_run(conn: sqlite3.Connection, topic_id: int, count: int, *, oldest_minutes: int = 120) -> None:
@@ -39,8 +51,8 @@ def _fail_run(conn: sqlite3.Connection, topic_id: int, count: int, *, oldest_min
         _record(conn, topic_id, "sources_failed: all feed source(s) failed (see logs)", oldest_minutes - i * 5)
 
 
-def _latched(conn: sqlite3.Connection, topic: Topic) -> Topic:
-    claim_heartbeat_alert(conn, topic.id, datetime.now(UTC))
+def _latched(conn: sqlite3.Connection, topic: Topic, kind: HeartbeatKind = HeartbeatKind.SOURCES) -> Topic:
+    claim_heartbeat_alert(conn, topic.id, datetime.now(UTC), kind=kind)
     conn.commit()
     return get_topic(conn, topic.id)
 
@@ -150,6 +162,78 @@ class TestEvaluateHeartbeat:
         action = evaluate_heartbeat(db_conn, topic, threshold=3)
         assert action is not None
         assert "several topics" in action.body
+
+
+class TestAnalysisOutage:
+    """An LLM that cannot read the articles is as silent as a dead source (P-I1)."""
+
+    def test_alert_at_the_threshold(self, db_conn: sqlite3.Connection) -> None:
+        topic = _topic(db_conn)
+        _fail_analyses(db_conn, topic.id, 2)
+        assert evaluate_heartbeat(db_conn, topic, threshold=3) is None
+        _record(db_conn, topic.id, "analysis_failed: quota exhausted", 1, "analysis_failed")
+        decision = evaluate_heartbeat(db_conn, topic, threshold=3)
+        assert decision is not None
+        assert (decision.kind, decision.outage) == ("alert", HeartbeatKind.ANALYSIS)
+        assert decision.title == "Topic Watch: Fusion (LLM analysis failing)"
+        assert "Last error: analysis_failed: quota exhausted" in decision.body
+
+    def test_checks_without_an_llm_call_neither_break_nor_extend_the_streak(self, db_conn: sqlite3.Connection) -> None:
+        topic = _topic(db_conn)
+        _fail_analyses(db_conn, topic.id, 2, oldest_minutes=60)
+        for minutes_ago in (40, 35, 30):
+            _record(db_conn, topic.id, None, minutes_ago)
+        assert evaluate_heartbeat(db_conn, topic, threshold=3) is None
+        _fail_analyses(db_conn, topic.id, 1, oldest_minutes=10)
+        decision = evaluate_heartbeat(db_conn, topic, threshold=3)
+        assert decision is not None and "at least 3 consecutive attempts" in decision.body
+
+    def test_a_quiet_check_is_not_a_recovery(self, db_conn: sqlite3.Connection) -> None:
+        topic = _topic(db_conn)
+        _fail_analyses(db_conn, topic.id, 3)
+        latched = _latched(db_conn, topic, HeartbeatKind.ANALYSIS)
+        _record(db_conn, topic.id, None, 5)
+        assert evaluate_heartbeat(db_conn, latched, threshold=3) is None
+
+    def test_an_analysis_that_works_is_the_recovery(self, db_conn: sqlite3.Connection) -> None:
+        topic = _topic(db_conn)
+        _fail_analyses(db_conn, topic.id, 3)
+        latched = _latched(db_conn, topic, HeartbeatKind.ANALYSIS)
+        _record(db_conn, topic.id, None, 5, "no_new_info")
+        decision = evaluate_heartbeat(db_conn, latched, threshold=3)
+        assert decision is not None and decision.kind == "recovered"
+        assert decision.title == "Topic Watch: Fusion (LLM analysis recovered)"
+
+    def test_a_source_outage_takes_the_latch_over(self, db_conn: sqlite3.Connection) -> None:
+        """Otherwise an analysis alert on a quiet topic would hide a dead source for good."""
+        topic = _topic(db_conn)
+        _fail_analyses(db_conn, topic.id, 3)
+        latched = _latched(db_conn, topic, HeartbeatKind.ANALYSIS)
+        _fail_run(db_conn, topic.id, 3, oldest_minutes=20)
+        decision = evaluate_heartbeat(db_conn, latched, threshold=3)
+        assert decision is not None
+        assert (decision.kind, decision.outage) == ("alert", HeartbeatKind.SOURCES)
+        assert decision.latch_value == get_heartbeat_latch_raw(db_conn, topic.id)
+
+    def test_an_analysis_outage_waits_for_an_announced_source_outage(self, db_conn: sqlite3.Connection) -> None:
+        topic = _topic(db_conn)
+        _fail_run(db_conn, topic.id, 3)
+        latched = _latched(db_conn, topic)
+        for minutes_ago in (15, 10, 5):
+            _record(
+                db_conn, topic.id, "sources_failed: x; analysis_failed: invalid key", minutes_ago, "analysis_failed"
+            )
+        assert evaluate_heartbeat(db_conn, latched, threshold=3) is None
+
+    def test_a_latch_from_before_the_kind_column_is_a_source_outage(self, db_conn: sqlite3.Connection) -> None:
+        topic = _topic(db_conn)
+        _fail_run(db_conn, topic.id, 3)
+        latched = _latched(db_conn, topic)
+        db_conn.execute("UPDATE topics SET heartbeat_kind = NULL WHERE id = ?", (topic.id,))
+        db_conn.commit()
+        _record(db_conn, topic.id, None, 1)
+        decision = evaluate_heartbeat(db_conn, latched, threshold=3)
+        assert decision is not None and decision.title.endswith("(sources recovered)")
 
 
 class TestDecisionIsFencedToItsHeadCheck:

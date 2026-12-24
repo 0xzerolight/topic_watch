@@ -359,11 +359,14 @@ class Topic(SQLiteModel):
     importance_threshold: int | None = None
     init_attempts: int = 0
     # Silence Heartbeat latch: when the checker last announced that this topic's
-    # sources are failing. NULL = no outstanding alert. Written only by
+    # sources, or the LLM analysis of its articles, are failing. NULL = no outstanding alert. Written only by
     # ``crud.claim_heartbeat_alert`` / ``clear_heartbeat_alert`` and intentionally
     # excluded from the create_topic/update_topic column lists (mirroring
     # CheckResult.seen_at), so a topic edit carrying a stale Topic cannot reset it.
     heartbeat_alerted_at: datetime | None = None
+    # Which of the two (a ``HeartbeatKind`` value). Same owner and same rules as the
+    # latch; NULL beside a set latch reads as 'sources'.
+    heartbeat_kind: str | None = None
     # Never-reused lifecycle identity (see ``new_generation``). Written once by
     # ``crud.create_topic`` and deliberately absent from ``update_topic``'s column
     # list, so an edit carrying a stale Topic can never rotate or blank it.
@@ -464,7 +467,7 @@ class Article(SQLiteModel):
 
     _bool_fields = ("processed",)
     _required_dt_fields = ("fetched_at",)
-    _optional_dt_fields = ("published_at",)
+    _optional_dt_fields = ("published_at", "alerted_at")
 
     id: int | None = None
     topic_id: int
@@ -482,6 +485,10 @@ class Article(SQLiteModel):
     # and caps the retries so one undecodable row cannot ride along in every future
     # prompt (see ``crud.record_article_analysis_failure``).
     analysis_attempts: int = 0
+    # When a check first owed an alert about this article. Read only while the
+    # article is unprocessed: it keeps the retry of a failed knowledge merge from
+    # announcing the same news again. Written by ``crud.mark_articles_alerted``.
+    alerted_at: datetime | None = None
 
 
 class KnowledgeState(SQLiteModel):
@@ -510,6 +517,7 @@ class KnowledgeRevision(SQLiteModel):
     updates where the LLM returned no summary).
     """
 
+    _bool_fields = ("thin_baseline",)
     _required_dt_fields = ("created_at",)
 
     id: int | None = None
@@ -528,6 +536,9 @@ class KnowledgeRevision(SQLiteModel):
     # detectable rather than silently baked in (TW-AUD-017).
     model: str | None = None
     basis_hash: str | None = None
+    # True on an init revision the model called insufficient. Written only by
+    # ``crud.flag_thin_baseline``; NULL, so False, on every other row.
+    thin_baseline: bool = False
 
     @field_validator("source", mode="before")
     @classmethod
@@ -560,7 +571,9 @@ class KnowledgeRevision(SQLiteModel):
 #
 # These three mean "this check could not see the news".
 # ``analysis_failed`` / ``knowledge_update_failed`` are deliberately excluded:
-# articles were fetched, so the sources themselves are healthy.
+# articles were fetched, so the sources themselves are healthy. A check whose
+# sources failed while it re-analyzed stored articles keeps the source prefix and
+# has the later failure appended.
 SOURCE_FAILURE_PREFIXES: tuple[str, ...] = (
     "sources_failed:",
     "scrape_failed:",
@@ -580,9 +593,26 @@ def is_source_failure(stage_error: str | None) -> bool:
     return stage_error is not None and stage_error.startswith(SOURCE_FAILURE_PREFIXES)
 
 
+def join_stage_error(existing: str | None, new: str) -> str:
+    """Add a later stage's failure without losing the earlier one's prefix.
+
+    A check whose sources all failed can still analyze articles an earlier check
+    left behind. Overwriting ``sources_failed`` with what happened next made that
+    check look like proof that the sources were back.
+    """
+    return f"{existing}; {new}" if existing else new
+
+
 def is_internal_failure(stage_error: str | None) -> bool:
     """True when a check failed inside the pipeline without observing its sources."""
     return stage_error is not None and stage_error.startswith(INTERNAL_FAILURE_PREFIXES)
+
+
+class HeartbeatKind(StrEnum):
+    """What an outstanding Silence Heartbeat alert is about: ``topics.heartbeat_kind``."""
+
+    SOURCES = "sources"
+    ANALYSIS = "analysis"
 
 
 class NotifyDisposition(StrEnum):
@@ -608,6 +638,9 @@ class NotifyDisposition(StrEnum):
     BELOW_RELEVANCE = "below_relevance"
     SUPPRESSED_IMPORTANCE = "suppressed_importance"
     ANALYSIS_FAILED = "analysis_failed"
+    ALREADY_ALERTED = "already_alerted"
+    """An earlier check alerted on these articles, but its knowledge merge did not
+    land, so this one re-analyzed them to retry the merge."""
 
 
 _SUPPRESSED_DISPOSITIONS: frozenset[str] = frozenset(
@@ -617,6 +650,7 @@ _SUPPRESSED_DISPOSITIONS: frozenset[str] = frozenset(
         NotifyDisposition.BELOW_RELEVANCE,
         NotifyDisposition.SUPPRESSED_IMPORTANCE,
         NotifyDisposition.ANALYSIS_FAILED,
+        NotifyDisposition.ALREADY_ALERTED,
     }
 )
 """The dispositions that mean no send was ever intended for this check."""
@@ -809,6 +843,12 @@ class DashboardStats(BaseModel):
     last_notification_at: datetime | None = None
 
 
+# Failed attempts a delivery intent gets before it is abandoned. With the backoff
+# above, eight spans about two hours: long enough to outlive a channel's restart or
+# a short outage, where three gave up on the alert within minutes.
+DELIVERY_MAX_RETRIES = 8
+
+
 class DeliveryStatus(StrEnum):
     """Lifecycle of one delivery intent.
 
@@ -868,7 +908,7 @@ class PendingNotification(SQLiteModel):
     last_error: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     retry_count: int = 0
-    max_retries: int = 3
+    max_retries: int = DELIVERY_MAX_RETRIES
     claimed_at: str | None = None
     status: DeliveryStatus = DeliveryStatus.PENDING
     kind: NotificationKind = NotificationKind.NOVELTY
@@ -976,7 +1016,7 @@ class PendingWebhook(SQLiteModel):
     payload: dict = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     retry_count: int = 0
-    max_retries: int = 3
+    max_retries: int = DELIVERY_MAX_RETRIES
     claimed_at: str | None = None
     status: DeliveryStatus = DeliveryStatus.PENDING
     claim_token: str | None = None

@@ -498,8 +498,17 @@ class TestCheckResultCRUD:
         topic = create_topic(db_conn, Topic(name="Streak", description="d"))
         stamp = datetime(2026, 8, 3, 12, 0, tzinfo=UTC)
         # Identical timestamps: ordering must fall back to id DESC, not scan order.
-        for stage_error in ("sources_failed: a", None, "sources_failed: b"):
-            create_check_result(db_conn, CheckResult(topic_id=topic.id, checked_at=stamp, stage_error=stage_error))
+        for stage_error, disposition in (
+            ("sources_failed: a", None),
+            (None, "no_new_info"),
+            ("sources_failed: b", None),
+        ):
+            create_check_result(
+                db_conn,
+                CheckResult(
+                    topic_id=topic.id, checked_at=stamp, stage_error=stage_error, notify_disposition=disposition
+                ),
+            )
         db_conn.commit()
 
         ids = [row[0] for row in db_conn.execute("SELECT id FROM check_results ORDER BY id").fetchall()]
@@ -507,13 +516,13 @@ class TestCheckResultCRUD:
         # Each row travels with its id, so the heartbeat can fence its latch write
         # to the exact check it decided from.
         assert list_recent_check_stage_errors(db_conn, topic.id, limit=10) == [
-            (last, "sources_failed: b"),
-            (middle, None),
-            (first, "sources_failed: a"),
+            (last, "sources_failed: b", None),
+            (middle, None, "no_new_info"),
+            (first, "sources_failed: a", None),
         ]
         assert list_recent_check_stage_errors(db_conn, topic.id, limit=2) == [
-            (last, "sources_failed: b"),
-            (middle, None),
+            (last, "sources_failed: b", None),
+            (middle, None, "no_new_info"),
         ]
         assert list_recent_check_stage_errors(db_conn, 9999, limit=10) == []
 
@@ -543,49 +552,6 @@ class TestCheckResultCRUD:
 
         results = list_check_results(db_conn, topic.id)
         assert len(results) == 2
-
-    def test_update_delivery_outcome(self, db_conn: sqlite3.Connection) -> None:
-        """update_check_result_delivery records the post-send delivery outcome
-        onto an already-created CheckResult row (OVH-066)."""
-        from app.crud import update_check_result_delivery
-
-        topic = create_topic(db_conn, Topic(name="CRDelivery", description="desc"))
-        db_conn.commit()
-
-        created = create_check_result(
-            db_conn,
-            CheckResult(topic_id=topic.id, has_new_info=True),
-        )
-        db_conn.commit()
-        assert created.id is not None
-        # Created before the send: delivery fields default to "not sent".
-        assert get_check_result(db_conn, created.id).notification_sent is False
-
-        update_check_result_delivery(
-            db_conn,
-            created.id,
-            notification_sent=True,
-            notification_error=None,
-        )
-        db_conn.commit()
-
-        refreshed = get_check_result(db_conn, created.id)
-        assert refreshed is not None
-        assert refreshed.notification_sent is True
-        assert refreshed.notification_error is None
-
-        # And a failure outcome is recorded too.
-        update_check_result_delivery(
-            db_conn,
-            created.id,
-            notification_sent=False,
-            notification_error="Delivery failed",
-        )
-        db_conn.commit()
-        refreshed = get_check_result(db_conn, created.id)
-        assert refreshed is not None
-        assert refreshed.notification_sent is False
-        assert refreshed.notification_error == "Delivery failed"
 
     def test_ordered_newest_first(self, db_conn: sqlite3.Connection) -> None:
         topic = create_topic(db_conn, Topic(name="CROrder", description="desc"))
@@ -873,6 +839,25 @@ class TestMigrations:
             ("2026-01-01T00:00:00+00:00",),
         ).fetchall()
         assert "SEARCH check_results USING COVERING INDEX idx_check_results_checked_at" in plan[0]["detail"]
+
+    def test_m033_adds_article_alerted_at_and_is_rerunnable(self, db_conn: sqlite3.Connection) -> None:
+        from app.migrations import MIGRATIONS
+        from app.migrations.m033_article_alerted_at import up as m033_up
+
+        assert (33, m033_up) in [(version, up) for version, _, up in MIGRATIONS]
+        columns = {row[1]: row for row in db_conn.execute("PRAGMA table_info(articles)").fetchall()}
+        assert columns["alerted_at"][3] == 0  # nullable
+        m033_up(db_conn)
+
+    def test_m034_adds_thin_baseline_and_heartbeat_kind_and_is_rerunnable(self, db_conn: sqlite3.Connection) -> None:
+        from app.migrations import MIGRATIONS
+        from app.migrations.m034_revision_thin_baseline import up as m034_up
+
+        assert (34, m034_up) in [(version, up) for version, _, up in MIGRATIONS]
+        for table, column in (("knowledge_revisions", "thin_baseline"), ("topics", "heartbeat_kind")):
+            columns = {row[1]: row for row in db_conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            assert columns[column][3] == 0  # nullable
+        m034_up(db_conn)
 
     def test_topic_novelty_instruction_column_exists(self, db_conn: sqlite3.Connection) -> None:
         """Migration m022 adds the nullable novelty_instruction column."""
@@ -2269,6 +2254,20 @@ class TestGetDashboardStats:
 
         stats = get_dashboard_stats(db_conn)
         assert stats.last_notification_at == delivered
+
+    def test_last_notified_sees_a_webhook_delivery(self, db_conn: sqlite3.Connection) -> None:
+        """A webhook is the only channel some setups have; it was still notified."""
+        from app.crud import create_pending_webhook, get_dashboard_stats
+
+        topic = create_topic(db_conn, Topic(name="Hooked", description="d", status=TopicStatus.READY))
+        hook_id = create_pending_webhook(db_conn, topic.id, "https://h.example/x", {})
+        db_conn.execute(
+            "UPDATE pending_webhooks SET status = 'sent', delivered_at = '2026-05-01T12:00:00+00:00' WHERE id = ?",
+            (hook_id,),
+        )
+        db_conn.commit()
+
+        assert get_dashboard_stats(db_conn).last_notification_at == datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
 
     def test_24h_window_excludes_25h_old_check(self, db_conn: sqlite3.Connection) -> None:
         """OVH-021: a 25h-old check must be excluded from the 24h window.

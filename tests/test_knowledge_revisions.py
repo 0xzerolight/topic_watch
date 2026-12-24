@@ -39,6 +39,7 @@ class TestKnowledgeRevisionSchema:
             "created_at",
             "model",
             "basis_hash",
+            "thin_baseline",
         }
 
     def test_index_exists(self, db_conn: sqlite3.Connection) -> None:

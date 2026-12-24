@@ -21,7 +21,7 @@ from app.analysis.knowledge import (
     prepare_knowledge_update,
     reported_article_ids,
 )
-from app.analysis.llm import analyze_articles
+from app.analysis.llm import NoveltyResult, analyze_articles, is_provider_failure
 from app.check_context import check_id_var, cycle_id_var, generate_check_id
 from app.config import Settings
 from app.crud import (
@@ -38,6 +38,8 @@ from app.crud import (
     create_check_result,
     create_notification_intents,
     create_webhook_intents,
+    flag_thin_baseline,
+    get_check_result,
     get_heartbeat_latch_raw,
     get_knowledge_state,
     get_topic,
@@ -46,14 +48,16 @@ from app.crud import (
     list_due_check_intents,
     list_due_notification_intents,
     list_sent_heartbeat_alert_targets,
+    mark_articles_alerted,
     mark_articles_processed,
     max_check_result_id,
+    note_unconfirmed_send,
     record_article_analysis_failure,
+    refresh_check_delivery,
     release_stale_check_intent_claims,
     release_stale_notification_claims,
     revoke_heartbeat_intents,
     topic_generation_matches,
-    update_check_result_delivery,
     update_topic_init_status,
 )
 from app.database import get_db, short_conn
@@ -71,6 +75,7 @@ from app.models import (
     PendingWebhook,
     Topic,
     TopicStatus,
+    join_stage_error,
     next_attempt_at,
     to_db_utc,
 )
@@ -214,6 +219,8 @@ class CheckOutcome:
     knowledge merge they justified never landed. They stay unprocessed and take an
     attempt, so the next cycle re-analyzes them and a hopeless one is eventually
     abandoned (see ``crud.record_article_analysis_failure``)."""
+    alerted_article_ids: list[int] = field(default_factory=list)
+    """Articles the delivery intents below announce."""
     notify_disposition: str | None = None
     intents: list[PendingNotification] = field(default_factory=list)
     """Per-target notification delivery intents, inserted in the same commit as the
@@ -295,6 +302,12 @@ def _split_batch(batch: list[Article], analyzed_ids: list[int] | None) -> tuple[
     return [i for i in ids if i in seen], [i for i in ids if i not in seen]
 
 
+def _alert_subjects(analyzed: list[Article], novelty: NoveltyResult) -> list[Article]:
+    """The articles an alert is about: the ones the finding cites, or all of them."""
+    cited = [article for article in analyzed if article.url in novelty.source_urls]
+    return cited or analyzed
+
+
 def _commit_check_transition(
     conn: sqlite3.Connection,
     snapshot: TopicSnapshot,
@@ -360,6 +373,7 @@ def _commit_check_transition(
         webhook_intent.check_result_id = created.id
     create_notification_intents(conn, outcome.intents)
     create_webhook_intents(conn, outcome.webhook_intents)
+    mark_articles_alerted(conn, outcome.alerted_article_ids)
 
     conn.commit()
     return created
@@ -554,7 +568,7 @@ async def _check_topic_inner(
     # as the safe default plus a populated ``error``. Record it distinctly so a
     # broken analysis is not byte-identical to a clean "nothing new" run.
     if novelty.error:
-        result.stage_error = f"analysis_failed: {novelty.error}"
+        result.stage_error = join_stage_error(result.stage_error, f"analysis_failed: {novelty.error}")
 
     # Why this check will or will not notify, recorded truthfully on the row so
     # "we chose not to send" is never indistinguishable from "we sent" (m026).
@@ -579,7 +593,12 @@ async def _check_topic_inner(
     # or the model refused it as insufficient. Both leave the stored baseline
     # behind the evidence, so both leave the articles unfinished.
     knowledge_stale = False
+    # True when what failed was the provider (down, throttling, refusing the
+    # account), in the analysis or in the merge, rather than anything about this batch.
+    provider_outage = novelty.provider_failure
     should_notify = False
+    analyzed_ids, dropped_ids = _split_batch(articles, reported_article_ids(novelty))
+    alert_subjects = _alert_subjects([a for a in articles if a.id in analyzed_ids], novelty)
     notification: tuple[str, str] | None = None
     knowledge_plan: KnowledgeUpdatePlan | None = None
     if novelty.has_new_info:
@@ -614,6 +633,14 @@ async def _check_topic_inner(
                     novelty.importance,
                     importance_threshold,
                 )
+            elif alert_subjects and all(article.alerted_at is not None for article in alert_subjects):
+                # These articles are back only because the merge after their alert
+                # did not land. The merge is retried below; the user has the news.
+                # One cited article without a stamp is enough to alert: this may
+                # then be a finding nobody was told about.
+                should_notify = False
+                disposition = NotifyDisposition.ALREADY_ALERTED
+                logger.info("Topic '%s': already alerted on these articles; retrying the merge only", topic.name)
             try:
                 plan = await prepare_knowledge_update(topic, novelty, snapshot.knowledge_summary, settings)
                 result.prompt_tokens += plan.usage.prompt_tokens
@@ -628,8 +655,9 @@ async def _check_topic_inner(
                     # as new, and used to look identical to a clean update
                     # (TW-AUD-003).
                     knowledge_stale = True
-                    result.stage_error = (
-                        "knowledge_insufficient: findings too vague to merge; knowledge state unchanged"
+                    result.stage_error = join_stage_error(
+                        result.stage_error,
+                        "knowledge_insufficient: findings too vague to merge; knowledge state unchanged",
                     )
                     logger.warning(
                         "Topic '%s': knowledge merge refused as insufficient; baseline unchanged",
@@ -646,7 +674,10 @@ async def _check_topic_inner(
                 # new-info-bearing articles processed, so the next cycle
                 # re-attempts the knowledge update (no silent drift).
                 knowledge_stale = True
-                result.stage_error = f"knowledge_update_failed: {_summarize_exc(exc)}"
+                provider_outage = is_provider_failure(exc)
+                result.stage_error = join_stage_error(
+                    result.stage_error, f"knowledge_update_failed: {_summarize_exc(exc)}"
+                )
             if should_notify:
                 notification = format_notification(topic.name, novelty)
                 if knowledge_stale:
@@ -667,10 +698,16 @@ async def _check_topic_inner(
     # Articles dropped to fit the model's context window are in the same position:
     # they were paid for and stored, but never read. Marking them processed with
     # the rest is how they used to disappear unanalyzed.
-    analyzed_ids, dropped_ids = _split_batch(articles, reported_article_ids(novelty))
+    #
+    # A provider outage carries no attempt at all: the cap exists to retire a batch
+    # that cannot be analyzed, and an outage longer than three checks would spend it
+    # on articles nobody has read. ``is_provider_failure`` keeps that narrow, so a
+    # batch that breaks the provider by its own content still gets abandoned.
     unfinished = bool(novelty.error) or knowledge_stale
     article_ids = [] if unfinished else analyzed_ids
     failed_article_ids = (analyzed_ids + dropped_ids) if unfinished else dropped_ids
+    if provider_outage:
+        failed_article_ids = []
 
     # --- C3: THE durable transition. Knowledge + revision + article disposition
     # + CheckResult in one commit, fenced by the P0 generation and knowledge
@@ -697,6 +734,7 @@ async def _check_topic_inner(
         knowledge_change_note=novelty.summary,
         article_ids=article_ids,
         failed_article_ids=failed_article_ids,
+        alerted_article_ids=[a.id for a in alert_subjects if a.id is not None] if intents or webhook_intents else [],
         notify_disposition=disposition,
         intents=intents,
         webhook_intents=webhook_intents,
@@ -714,15 +752,7 @@ async def _check_topic_inner(
     # a message delivered here and one delivered three cycles later go through
     # exactly one code path.
     if intents or webhook_intents:
-        deliveries = await deliver_notification_intents(intents, settings, db_path)
-        # True only when every target this check owed actually delivered. A
-        # timed-out target is not a success: its outcome is unknown.
-        result.notification_sent = bool(deliveries) and all(d.ok for d in deliveries)
-        failed = [d for d in deliveries if not d.ok]
-        if failed:
-            # Surface the aggregated reason without leaking a raw URL.
-            result.notification_error = _summarize_delivery_failures(failed)
-
+        await deliver_notification_intents(intents, settings, db_path)
         try:
             await deliver_webhook_intents(webhook_intents, settings, db_path)
         except Exception:
@@ -732,20 +762,18 @@ async def _check_topic_inner(
                 exc_info=True,
             )
 
-        # --- C4: record the post-send delivery outcome onto the committed row.
+        # --- C4: every apply above already refreshed the committed row's delivery
+        # columns (``refresh_check_delivery``); read them back for the caller.
         if result.id is not None:
             with get_db(db_path) as conn:
-                update_check_result_delivery(
-                    conn,
-                    result.id,
-                    notification_sent=result.notification_sent,
-                    notification_error=result.notification_error,
-                )
-                conn.commit()
+                stored = get_check_result(conn, result.id)
+            if stored is not None:
+                result.notification_sent = stored.notification_sent
+                result.notification_error = stored.notification_error
+                result.notify_disposition = stored.notify_disposition
 
-    # Reaching analysis proves the sources are alive: clear any outstanding
-    # Silence Heartbeat (and announce the recovery once). The CheckResult was
-    # committed at the C3 boundary above, so the streak query sees it.
+    # Announce or clear an outage, of the sources or of the analysis. The CheckResult
+    # was committed at the C3 boundary above, so the streak query sees it.
     await _run_heartbeat(db_path, topic, result.id, settings)
 
     logger.info(
@@ -800,7 +828,7 @@ async def _run_heartbeat(
     check_result_id: int | None,
     settings: Settings,
 ) -> None:
-    """Announce (or clear) a source outage for this topic. Never raises.
+    """Announce (or clear) a source or analysis outage for this topic. Never raises.
 
     The heartbeat is an observability guarantee layered on top of the pipeline, so
     a failure here must not turn a recorded check into a lost one.
@@ -854,12 +882,18 @@ async def _run_heartbeat(
             # topic that recycled the rowid (AUG-020), and a decision from check N
             # must not land once check N+1 exists (AUG-131).
             if decision.kind == "alert":
+                if decision.latch_value is not None:
+                    # The latch holds a different outage that this one replaces.
+                    clear_heartbeat_alert(
+                        conn, topic.id, generation=topic.generation, head_check_id=decision.head_check_id
+                    )
                 won = claim_heartbeat_alert(
                     conn,
                     topic.id,
                     alerted_at,
                     generation=topic.generation,
                     head_check_id=decision.head_check_id,
+                    kind=decision.outage,
                 )
             else:
                 won = clear_heartbeat_alert(
@@ -1032,6 +1066,7 @@ async def _deliver_one_notification_intent(
                 error="intent has no target URL",
                 terminal=True,
             )
+            refresh_check_delivery(apply_conn, intent.check_result_id)
             apply_conn.commit()
         return None
 
@@ -1068,6 +1103,10 @@ async def _send_claimed_notification_intent(
                 "Notification intent id=%d left in flight after its deadline; outcome unknown",
                 intent_id,
             )
+            with short_conn(conn, db_path) as note_conn:
+                if note_unconfirmed_send(note_conn, intent_id, claim_token, delivery.error or "timed out"):
+                    refresh_check_delivery(note_conn, intent.check_result_id)
+                note_conn.commit()
             return delivery
 
         terminal = (delivery.error or "") in _TERMINAL_DELIVERY_ERRORS
@@ -1082,6 +1121,8 @@ async def _send_claimed_notification_intent(
                 next_attempt_at=due,
                 terminal=terminal,
             )
+            if applied:
+                refresh_check_delivery(apply_conn, intent.check_result_id)
             apply_conn.commit()
         if not applied:
             logger.warning("Late apply for notification intent id=%d ignored: the claim is no longer ours", intent_id)
@@ -1107,14 +1148,15 @@ async def _send_claimed_notification_intent(
         sent = delivery is not None and delivery.ok
         try:
             with short_conn(conn, db_path) as apply_conn:
-                apply_notification_outcome(
+                if apply_notification_outcome(
                     apply_conn,
                     intent_id,
                     claim_token,
                     sent=sent,
                     error=type(exc).__name__,
                     next_attempt_at=None if sent else next_attempt_at(intent.retry_count),
-                )
+                ):
+                    refresh_check_delivery(apply_conn, intent.check_result_id)
                 apply_conn.commit()
         except Exception:
             # The database is what failed; leave the claim to the stale release
@@ -1222,6 +1264,7 @@ async def _drain_notification_intents(
                 item.title,
                 item.created_at.isoformat(),
             )
+            refresh_check_delivery(snapshot, item.check_result_id)
         snapshot.commit()
         pending = list_due_notification_intents(snapshot, to_db_utc(now), _RETRY_DRAIN_LIMIT)
 
@@ -1230,6 +1273,77 @@ async def _drain_notification_intents(
 
     logger.info("Retrying %d pending notification(s)", len(pending))
     await deliver_notification_intents(pending, settings, db_path, conn)
+
+
+class CheckRunFailed(Exception):
+    """A check timed out or raised before it committed anything.
+
+    ``result`` is the failure row recorded for it. Its ``id`` is None when there was
+    nothing to file it against (the topic is gone) or the database refused it.
+    """
+
+    def __init__(self, result: CheckResult, *, timed_out: bool) -> None:
+        super().__init__(result.stage_error)
+        self.result = result
+        self.timed_out = timed_out
+
+
+async def run_bounded_check(
+    topic: Topic,
+    settings: Settings,
+    *,
+    db_path: Path | None = None,
+    guard: bool = True,
+) -> CheckResult:
+    """Run one check under ``CHECK_TIMEOUT_SECONDS`` and never lose its outcome.
+
+    Every slot holder has to be bounded below the threshold the callers pass to
+    ``clear_stale``: an evicted slot goes to a second checker of the SAME topic,
+    which then commits and delivers the same finding twice. The 1800-second
+    whole-cycle bound is not that bound (AUG-264 residual).
+
+    A check that is cut off or raises records nothing itself, and a topic with no
+    new row stays due: it re-ran every minute, invisible on every page. So the
+    failure is recorded here as ``pipeline_failed`` and :class:`CheckRunFailed` is
+    raised with that row.
+
+    The one exception is a check that ran out of time after its C3 commit, while
+    sending. Its finding and delivery intents are durable and the retry drain
+    finishes the sends, so the committed row is returned and no failure is filed
+    on top of it.
+    """
+    if topic.id is None:
+        raise ValueError("Topic must have an ID")
+    newest_before: int | None = None
+    try:
+        with get_db(db_path) as conn:
+            newest_before = max_check_result_id(conn, topic.id)
+        return await asyncio.wait_for(
+            check_topic(topic, settings, db_path=db_path, guard=guard),
+            timeout=CHECK_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        timed_out = isinstance(exc, TimeoutError)
+        if timed_out:
+            logger.error("Check timed out for topic '%s' after %d seconds", topic.name, CHECK_TIMEOUT_SECONDS)
+            reason = f"check timed out after {CHECK_TIMEOUT_SECONDS} seconds"
+        else:
+            logger.error("Check failed for topic '%s'", topic.name, exc_info=True)
+            reason = _summarize_exc(exc)
+        failure = CheckResult(topic_id=topic.id, stage_error=f"pipeline_failed: {reason}")
+        try:
+            with get_db(db_path) as conn:
+                newest = max_check_result_id(conn, topic.id)
+                committed = get_check_result(conn, newest) if newest is not None and newest != newest_before else None
+            if committed is not None:
+                return committed
+            failure = _record_result(db_path, failure, generation=topic.generation)
+        except CheckTransitionAborted as aborted:
+            logger.warning("Not recording the failed check: %s", aborted)
+        except Exception:
+            # Usually the same locked or full database that failed the check.
+            logger.warning("Could not record the failed check for topic '%s'", topic.name, exc_info=True)
+        raise CheckRunFailed(failure, timed_out=timed_out) from exc
 
 
 async def run_check_intent(intent: CheckIntent, settings: Settings, db_path: Path | None) -> CheckResult | None:
@@ -1256,6 +1370,7 @@ async def run_check_intent(intent: CheckIntent, settings: Settings, db_path: Pat
         check_result_id: int | None = None,
         error: str | None = None,
         retry: bool = False,
+        baseline_check_id: int | None = None,
     ) -> None:
         # Pre-increment count, like the delivery twins: 60 s before the first retry.
         due = next_attempt_at(intent.attempts) if retry else None
@@ -1267,6 +1382,7 @@ async def run_check_intent(intent: CheckIntent, settings: Settings, db_path: Pat
             check_result_id=check_result_id,
             error=error,
             next_attempt_at=due,
+            baseline_check_id=baseline_check_id,
         )
         if not applied:
             logger.warning("Late apply for check intent id=%d ignored: the claim is no longer ours", intent_id)
@@ -1283,23 +1399,19 @@ async def run_check_intent(intent: CheckIntent, settings: Settings, db_path: Pat
 
     try:
         with live_claim(claim_token):
-            result = await asyncio.wait_for(
-                check_topic(topic, settings, db_path=db_path, guard=True), timeout=CHECK_TIMEOUT_SECONDS
+            result = await run_bounded_check(topic, settings, db_path=db_path)
+    except CheckRunFailed as exc:
+        # Retried with backoff up to the cap. The baseline moves to the recorded
+        # failure, which would otherwise be the "newer result" that satisfies the
+        # intent on its next claim and turns the retry into a silent DONE.
+        with short_conn(None, db_path) as conn:
+            _apply(
+                conn,
+                CheckIntentStatus.PENDING,
+                error=type(exc.__cause__).__name__,
+                retry=True,
+                baseline_check_id=exc.result.id,
             )
-    except TimeoutError:
-        logger.error(
-            "Check intent id=%d for topic %d timed out after %d seconds",
-            intent_id,
-            intent.topic_id,
-            CHECK_TIMEOUT_SECONDS,
-        )
-        with short_conn(None, db_path) as conn:
-            _apply(conn, CheckIntentStatus.PENDING, error="TimeoutError", retry=True)
-        return None
-    except Exception as exc:  # a failed check retries with backoff up to the cap
-        logger.error("Check intent id=%d for topic %d failed", intent_id, intent.topic_id, exc_info=True)
-        with short_conn(None, db_path) as conn:
-            _apply(conn, CheckIntentStatus.PENDING, error=type(exc).__name__, retry=True)
         return None
 
     with short_conn(None, db_path) as conn:
@@ -1457,39 +1569,16 @@ async def _run_check_cycle(
 
     logger.info("Starting check cycle for %d due topics", len(due_topics))
 
-    async def _check_one(topic: Topic) -> CheckResult | None:
+    async def _check_one(topic: Topic) -> CheckResult:
         async with semaphore:
             try:
                 # No connection is opened here: check_topic owns its own
                 # short-lived per-phase connections (AUG-136). Wrapping this call
                 # in one held the handle — and, via the feed-health callback, the
                 # WAL writer — across every fetch/LLM/send await in the pipeline.
-                #
-                # Bounded per topic, not just per cycle: check_topic takes the
-                # per-topic guard, and ``clear_stale`` evicts a slot whose holder
-                # has outlived the callers' threshold — handing the slot to a
-                # second checker of the SAME topic, which then commits and
-                # delivers the same finding twice. Every slot holder must be
-                # bounded below that threshold; the 1800-second whole-cycle bound
-                # is not that bound (AUG-264 residual).
-                return await asyncio.wait_for(
-                    check_topic(topic, settings, db_path=db_path),
-                    timeout=CHECK_TIMEOUT_SECONDS,
-                )
-            except TimeoutError:
-                logger.error(
-                    "Check timed out for topic '%s' after %d seconds",
-                    topic.name,
-                    CHECK_TIMEOUT_SECONDS,
-                )
-                return None
-            except Exception:
-                logger.error(
-                    "Unexpected error checking topic '%s'",
-                    topic.name,
-                    exc_info=True,
-                )
-                return None
+                return await run_bounded_check(topic, settings, db_path=db_path)
+            except CheckRunFailed as exc:
+                return exc.result
 
     # The retry backlog runs BESIDE the due topics, not in front of them: a
     # source outage can queue one heartbeat row per topic per target, and each of
@@ -1590,6 +1679,8 @@ def _commit_init_transition(
         raise CheckTransitionAborted(
             f"knowledge for topic_id={topic_id} moved past version {snapshot.knowledge_version}"
         )
+    if not plan.sufficient_data:
+        flag_thin_baseline(conn, topic_id)
 
     mark_articles_processed(conn, article_ids)
     if not update_topic_init_status(

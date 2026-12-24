@@ -462,7 +462,7 @@ class TestCommitBeforeSendOrdering:
 
         processed_at_send: dict[str, object] = {}
 
-        async def _check_processed_on_send(*_args, **_kwargs) -> list[NotificationDelivery]:
+        async def _check_processed_on_send(*_args, **_kwargs) -> NotificationDelivery:
             # At send time, a *separate* connection should already see the article
             # marked processed (durable state committed before send).
             side = sqlite3.connect(str(_conn_db_path(db_conn)), check_same_thread=False)
@@ -472,7 +472,7 @@ class TestCommitBeforeSendOrdering:
                 processed_at_send["processed"] = bool(row["processed"]) if row else None
             finally:
                 side.close()
-            return [NotificationDelivery(url="json://localhost", ok=True)]
+            return NotificationDelivery(url="json://localhost", ok=True)
 
         with (
             patch(
@@ -482,7 +482,7 @@ class TestCommitBeforeSendOrdering:
             ),
             patch("app.checker.analyze_articles", new_callable=AsyncMock, return_value=novelty),
             patch("app.checker.prepare_knowledge_update", new_callable=AsyncMock, return_value=_write_result()),
-            patch("app.checker.deliver_notification_intents", side_effect=_check_processed_on_send),
+            patch("app.checker.send_single_notification", side_effect=_check_processed_on_send),
             patch("app.checker.deliver_webhook_intents", new_callable=AsyncMock, return_value=0),
         ):
             result = await check_topic(topic, settings, db_path=db_path)
@@ -516,9 +516,9 @@ class TestCommitBeforeSendOrdering:
             patch("app.checker.prepare_knowledge_update", new_callable=AsyncMock, return_value=_write_result()),
             # Delivery fails -> row must record notification_sent=0 + the reason.
             patch(
-                "app.checker.deliver_notification_intents",
+                "app.checker.send_single_notification",
                 new_callable=AsyncMock,
-                return_value=[NotificationDelivery(url="json://localhost", ok=False, error="delivery failed")],
+                return_value=NotificationDelivery(url="json://localhost", ok=False, error="delivery failed"),
             ),
             patch("app.checker.deliver_webhook_intents", new_callable=AsyncMock, return_value=0),
         ):

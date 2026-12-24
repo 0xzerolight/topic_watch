@@ -268,7 +268,25 @@ def _deliver_one(title: str, body: str, url: str) -> NotificationDelivery:
             logger.warning("Skipping invalid notification URL: %s", redact_url(url))
             return NotificationDelivery(url=url, ok=False, error="invalid notification URL")
 
-        ok = bool(ap.notify(title=title, body=body))
+        for server in ap:
+            if target is not None:
+                # The gate above validated the first hop only. Set on the loaded
+                # server rather than the Apprise asset, because a ``?redirect=yes``
+                # in the URL overrides the asset default.
+                server.redirects = False
+            if server.notify_format == apprise.NotifyFormat.HTML and not url.lower().startswith("tgram:"):
+                # Every HTML-by-default plugin but Telegram is an email service,
+                # and Apprise's text-to-HTML conversion turns each space into
+                # ``&nbsp;``: a paragraph then has nowhere to wrap. The message is
+                # plain text, so mail is sent as plain text. Telegram undoes the
+                # ``&nbsp;`` itself and always sends with an HTML parse mode, so it
+                # has to keep the escaping conversion.
+                server.notify_format = apprise.NotifyFormat.TEXT
+
+        # ``body_format`` tells Apprise the content is text. Without it, a service
+        # that defaults to HTML gets the LLM- and feed-derived body verbatim, so
+        # markup in an article reaches the channel as live markup.
+        ok = bool(ap.notify(title=title, body=body, body_format=apprise.NotifyFormat.TEXT))
         if ok:
             logger.info("Notification sent to %s: %s", redact_url(url), title)
             return NotificationDelivery(url=url, ok=True)

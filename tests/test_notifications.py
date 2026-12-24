@@ -6,9 +6,14 @@ behaviour (OVH-017), which lives in ``app.checker.retry_pending_notifications``.
 
 import asyncio
 import collections
+import email
+import json
 import logging
 import threading
 from unittest.mock import MagicMock, patch
+
+import apprise
+import pytest
 
 from app.analysis.llm import NoveltyResult
 from app.checker import retry_pending_notifications
@@ -281,7 +286,7 @@ class TestSendNotification:
 
         assert result is True
         mock_instance.add.assert_called_once_with("json://hooks.example.com")
-        mock_instance.notify.assert_called_once_with(title="Title", body="Body")
+        mock_instance.notify.assert_called_once_with(title="Title", body="Body", body_format=apprise.NotifyFormat.TEXT)
 
     @patch("app.notifications.apprise.Apprise")
     async def test_adds_multiple_urls(self, mock_apprise: MagicMock) -> None:
@@ -761,6 +766,62 @@ class TestGenericHttpNotifierSsrfGate:
         mock_apprise.return_value = instance
 
         assert _deliver_one("t", "b", "ntfy://192.168.1.5/alerts").ok is True
+
+
+class TestGenericSchemesNeverFollowRedirects:
+    """The SSRF gate sees only the first hop, so there must not be a second one."""
+
+    @pytest.mark.parametrize("scheme", ["json", "jsons", "form", "forms", "xml", "xmls"])
+    @pytest.mark.parametrize("query", ["", "?redirect=yes"])
+    def test_generic_post_disables_redirects(self, scheme: str, query: str) -> None:
+        with (
+            patch("app.notifications.validate_outbound_url"),
+            patch("requests.request") as request,
+            patch("requests.post") as post,
+        ):
+            for stub in (request, post):
+                stub.return_value = MagicMock(status_code=200, content=b"")
+            assert _deliver_one("t", "b", f"{scheme}://hooks.example.com/x{query}").ok is True
+
+        calls = request.call_args_list + post.call_args_list
+        assert calls
+        assert all(call.kwargs["allow_redirects"] is False for call in calls)
+
+
+class TestBodyIsSentAsPlainText:
+    """Feed- and LLM-derived text must not reach a channel as live markup."""
+
+    BODY = 'A <a href="https://evil.example">click here</a> & more\n\nKey facts:\n  - one'
+
+    def test_mail_is_plain_text_and_keeps_ordinary_spaces(self) -> None:
+        with patch("smtplib.SMTP") as smtp:
+            assert _deliver_one("T", self.BODY, "mailto://u:p@example.com/to@example.com").ok is True
+
+        message = email.message_from_string(smtp.return_value.sendmail.call_args[0][2])
+        parts = [part for part in message.walk() if not part.is_multipart()]
+        assert [part.get_content_type() for part in parts] == ["text/plain"]
+        payload = parts[0].get_payload(decode=True)
+        assert isinstance(payload, bytes)
+        assert payload.decode().strip() == self.BODY
+
+    def test_telegram_escapes_markup(self) -> None:
+        with patch("requests.post") as post:
+            post.return_value = MagicMock(status_code=200, content=b'{"ok": true, "result": []}')
+            assert _deliver_one("T <b>", self.BODY, "tgram://123456789:abcdefg_hijklmnop/12315544/").ok is True
+
+        text = json.loads(post.call_args.kwargs["data"])["text"]
+        assert "<a " not in text
+        assert "&lt;a href=" in text
+        assert "T &lt;b&gt;" in text
+        assert "&nbsp;" not in text
+
+    def test_slack_body_is_unchanged(self) -> None:
+        with patch("requests.request") as request:
+            request.return_value = MagicMock(status_code=200, content=b"ok", text="ok")
+            url = "slack://T1JJ3T3L2/A1BRTD4JD/TIiajkdnlazkcOXrIdevi7FQ/#channel"
+            assert _deliver_one("T", "Rates rise\n  - one fact", url).ok is True
+
+        assert "Rates rise\\n  - one fact" in request.call_args.kwargs["data"]
 
 
 class TestAppriseInternalLoggingSuppressed:

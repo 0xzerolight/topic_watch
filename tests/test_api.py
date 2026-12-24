@@ -1,5 +1,6 @@
 """Tests for the JSON API endpoints."""
 
+import asyncio
 import sqlite3
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -392,7 +393,7 @@ class TestAPITriggerCheck:
             assert guard is False
             return fake_result
 
-        monkeypatch.setattr("app.web.api.check_topic", _fake_check_topic)
+        monkeypatch.setattr("app.checker.check_topic", _fake_check_topic)
 
         from app.web.dependencies import get_db_conn
 
@@ -438,7 +439,7 @@ class TestAPITriggerCheck:
         async def _fake_check_topic(t, settings, *, db_path=None, guard=True):
             return fake_result
 
-        monkeypatch.setattr("app.web.api.check_topic", _fake_check_topic)
+        monkeypatch.setattr("app.checker.check_topic", _fake_check_topic)
 
         from app.web.dependencies import get_db_conn
 
@@ -458,6 +459,28 @@ class TestAPITriggerCheck:
                 assert data["notify_disposition"] == "analysis_failed"
         finally:
             app.dependency_overrides.pop(get_db_conn, None)
+
+    def test_trigger_answers_504_when_the_check_times_out(self, db_conn: sqlite3.Connection, monkeypatch) -> None:
+        """The API check is bounded like every other one, and leaves a row saying why."""
+        topic = _seed_topic(db_conn, status="ready")
+        db_conn.commit()
+
+        async def _hang(t, settings, *, db_path=None, guard=True):
+            await asyncio.sleep(9999)
+
+        monkeypatch.setattr("app.checker.check_topic", _hang)
+        monkeypatch.setattr("app.checker.CHECK_TIMEOUT_SECONDS", 0.05)
+
+        with TestClient(app) as client:
+            csrf_token = client.get("/").cookies.get("csrf_token", "")
+            url = f"/api/v1/topics/{topic.id}/check"
+            assert client.post(url, headers={"X-CSRF-Token": csrf_token}).status_code == 504
+            # The slot is free again, so a second attempt is not refused with 409.
+            assert client.post(url, headers={"X-CSRF-Token": csrf_token}).status_code == 504
+
+        rows = db_conn.execute("SELECT stage_error FROM check_results WHERE topic_id = ?", (topic.id,)).fetchall()
+        assert len(rows) == 2
+        assert all(row["stage_error"].startswith("pipeline_failed: check timed out") for row in rows)
 
     def test_trigger_requires_csrf(self, db_conn: sqlite3.Connection):
         topic = _seed_topic(db_conn)
@@ -530,7 +553,7 @@ class TestAPITriggerCheck:
         monkeypatch.setattr("app.web.api._checking_state.start_check", _slot_taken)
         monkeypatch.setattr("app.web.api._checking_state.finish_check", _noop)
         monkeypatch.setattr("app.web.api._checking_state.clear_stale", AsyncMock(return_value=[]))
-        monkeypatch.setattr("app.web.api.check_topic", _should_not_run)
+        monkeypatch.setattr("app.checker.check_topic", _should_not_run)
 
         from app.web.dependencies import get_db_conn
 
@@ -563,7 +586,7 @@ class TestAPITriggerCheck:
         async def _boom(t, settings, *, db_path=None, guard=True):
             raise RuntimeError("pipeline blew up")
 
-        monkeypatch.setattr("app.web.api.check_topic", _boom)
+        monkeypatch.setattr("app.checker.check_topic", _boom)
 
         from app.web.dependencies import get_db_conn
 

@@ -1,26 +1,32 @@
 """Tests for the core check loop: check_topic, check_all_topics, retry logic."""
 
+import asyncio
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import litellm
 import pytest
 
 from app.analysis.knowledge import KnowledgeUpdatePlan
 from app.analysis.llm import NoveltyResponse, NoveltyResult, TokenUsage
 from app.checker import (
     _SKIPPED_IN_FLIGHT,
+    CheckRunFailed,
     check_all_topics,
     check_topic,
+    deliver_notification_intents,
     retry_pending_check_intents,
     retry_pending_notifications,
+    run_bounded_check,
     run_check_intent,
 )
 from app.config import LLMSettings, NotificationSettings, Settings
 from app.crud import (
     MAX_ANALYSIS_ATTEMPTS,
+    MAX_UNCONFIRMED_SENDS,
     apply_notification_outcome,
     claim_check_intent,
     claim_notification_intent,
@@ -30,9 +36,13 @@ from app.crud import (
     create_knowledge_state,
     create_pending_notification,
     create_topic,
+    get_knowledge_revision,
     get_topic,
+    get_topics_due_for_check,
     list_articles_for_topic,
+    list_check_results,
     list_due_notification_intents,
+    list_knowledge_revision_headers,
     list_pending_notifications,
     release_stale_check_intent_claims,
     release_stale_notification_claims,
@@ -68,14 +78,21 @@ def _make_settings(**overrides) -> Settings:
     return Settings(**defaults)
 
 
-def _per_url_mock(*, ok: bool, error: str | None = None, url: str = "json://localhost") -> AsyncMock:
-    """AsyncMock for app.checker.deliver_notification_intents returning one outcome.
+def _per_url_mock(*, ok: bool, error: str | None = None) -> AsyncMock:
+    """AsyncMock for app.checker.deliver_notification_intents where every target answers the same.
 
-    Delivery is per-target (OVH-039); this mirrors the single-URL default settings
-    used across these tests. Patching at the deliver-intents seam leaves the intent
-    rows themselves untouched, which is what the pipeline tests care about.
+    Only the send is faked: the claim and the apply run for real, because the check's
+    delivery columns are derived from the intent rows they write.
     """
-    return AsyncMock(return_value=[NotificationDelivery(url=url, ok=ok, error=error)])
+
+    async def _send(title: str, body: str, url: str, timeout_s: float) -> NotificationDelivery:
+        return NotificationDelivery(url=url, ok=ok, error=error)
+
+    async def _deliver(*args, **kwargs) -> list[NotificationDelivery]:
+        with patch("app.checker.send_single_notification", side_effect=_send):
+            return await deliver_notification_intents(*args, **kwargs)
+
+    return AsyncMock(side_effect=_deliver)
 
 
 async def _ok_send(title: str, body: str, url: str, timeout_s: float) -> NotificationDelivery:
@@ -1682,6 +1699,22 @@ class TestMultiRoundInitialization:
         assert updated.init_attempts == 0
         assert updated.status_changed_at is not None
 
+    @pytest.mark.parametrize("sufficient", [True, False])
+    async def test_the_init_revision_remembers_a_thin_baseline(
+        self, db_conn: sqlite3.Connection, sufficient: bool
+    ) -> None:
+        """READY looks the same either way, so the revision has to carry the difference."""
+        topic = _make_topic(db_conn, status=TopicStatus.NEW, status_changed_at=None)
+
+        await self._init(db_conn, topic, _make_settings(), sufficient=sufficient)
+
+        (header,) = list_knowledge_revision_headers(db_conn, topic.id, limit=5)
+        assert header.source == "init"
+        assert header.thin_baseline is (not sufficient)
+        assert header.id is not None
+        revision = get_knowledge_revision(db_conn, header.id)
+        assert revision is not None and revision.thin_baseline is (not sufficient)
+
     async def test_insufficient_goes_ready_and_mark_articles_processed_called(
         self,
         db_conn: sqlite3.Connection,
@@ -1943,8 +1976,8 @@ class TestCheckAllTopics:
         ):
             results = await check_all_topics(settings, db_path=tmp_path / "test.db")
 
-        # Only the good topic produces a result; crash topic is excluded
-        assert len(results) == 1
+        # Due topics are ordered by name: the crash is reported beside the good result.
+        assert [(r.stage_error or "").split(":")[0] for r in results] == ["pipeline_failed", "sources_unavailable"]
 
 
 class TestCycleIdSharedAcrossCheckAllTopics:
@@ -2343,6 +2376,40 @@ class TestDeliveryIntentDurability:
         db_conn.commit()
         assert released == 1
         assert len(list_pending_notifications(db_conn)) == 1
+
+    @pytest.mark.parametrize("earlier_failures", [0, 4])
+    async def test_a_target_that_always_times_out_is_abandoned(
+        self, db_conn: sqlite3.Connection, earlier_failures: int
+    ) -> None:
+        """Every timed-out send may have been delivered, so the repeats are bounded.
+
+        Failures known to be failures do not use up that allowance: an alert that
+        was refused four times is not dropped at its first slow answer.
+        """
+        topic = _make_topic(db_conn)
+        create_pending_notification(
+            db_conn,
+            PendingNotification(
+                topic_id=topic.id, title="T", body="B", url="json://slow", retry_count=earlier_failures
+            ),
+        )
+        db_conn.commit()
+        sends = 0
+
+        async def timeout(title, body, url, timeout_s):  # noqa: ANN001
+            nonlocal sends
+            sends += 1
+            return NotificationDelivery(url=url, ok=False, error="timed out", timed_out=True)
+
+        with patch("app.checker.send_single_notification", side_effect=timeout):
+            for _ in range(MAX_UNCONFIRMED_SENDS + 3):
+                await retry_pending_notifications(db_conn, _make_settings())
+                db_conn.execute("UPDATE pending_notifications SET claimed_at = '2020-01-01T00:00:00+00:00'")
+                db_conn.commit()
+
+        assert sends == MAX_UNCONFIRMED_SENDS
+        assert PendingNotification(topic_id=1, title="T", body="B").max_retries > MAX_UNCONFIRMED_SENDS
+        assert db_conn.execute("SELECT status FROM pending_notifications").fetchone()["status"] == "abandoned"
 
     @pytest.mark.parametrize(
         ("error", "status"),
@@ -2807,6 +2874,7 @@ class TestSilenceHeartbeatPipeline:
         await self._failing_check(db_conn, topic, send, threshold=0)
         assert send.await_count == 1
         assert get_topic(db_conn, topic.id).heartbeat_alerted_at is None
+        assert get_topic(db_conn, topic.id).heartbeat_kind is None
 
         # Re-enabled later: a healthy check must NOT announce a stale recovery.
         await self._healthy_empty_check(db_conn, topic, send)
@@ -2872,6 +2940,94 @@ class TestSilenceHeartbeatPipeline:
             await check_topic(topic, _make_settings(silence_heartbeat_checks=3), db_path=conn_db_path(db_conn))
         assert send.await_count == 1
         assert get_topic(db_conn, topic.id).heartbeat_alerted_at is not None
+
+
+class TestAnalysisOutagePipeline:
+    """P-I1: repeated analysis failures reach the user, driven through check_topic."""
+
+    async def _check(
+        self,
+        db_conn: sqlite3.Connection,
+        topic: Topic,
+        send,
+        *,
+        articles: tuple[Article, ...] = (),
+        error: str | None = None,
+        sources_down: bool = False,
+        threshold: int = 3,
+    ) -> CheckResult:
+        fetched = FetchResult(
+            articles=list(articles), total_feed_entries=1, feeds_total=1, feeds_failed=1 if sources_down else 0
+        )
+        novelty = NoveltyResult(has_new_info=False, confidence=0.0 if error else 0.9, reasoning="r", error=error)
+        with (
+            patch("app.checker.fetch_new_articles_for_topic", new_callable=AsyncMock, return_value=fetched),
+            patch("app.checker.analyze_articles", new_callable=AsyncMock, return_value=novelty),
+            patch("app.checker.send_single_notification", send),
+        ):
+            return await check_topic(
+                get_topic(db_conn, topic.id),
+                _make_settings(silence_heartbeat_checks=threshold),
+                db_path=conn_db_path(db_conn),
+            )
+
+    def _stored_article(self, db_conn: sqlite3.Connection, topic: Topic, n: int) -> Article:
+        article = create_article(
+            db_conn,
+            Article(topic_id=topic.id, title=f"A{n}", url=f"https://a.test/{n}", content_hash=f"h{n}", source_feed="f"),
+        )
+        db_conn.commit()
+        return article
+
+    async def test_alert_then_recovery(self, db_conn: sqlite3.Connection) -> None:
+        topic = _make_topic(db_conn)
+        send = _heartbeat_sender()
+        article = self._stored_article(db_conn, topic, 1)
+        await self._check(db_conn, topic, send, articles=(article,), error="invalid API key")
+        for _ in range(MAX_ANALYSIS_ATTEMPTS - 1):
+            await self._check(db_conn, topic, send, error="invalid API key")
+        assert _titles(send) == [f"Topic Watch: {topic.name} (LLM analysis failing)"]
+        assert get_topic(db_conn, topic.id).heartbeat_kind == "analysis"
+
+        # The article is given up on now, so this check has nothing to analyze.
+        result = await self._check(db_conn, topic, send)
+        assert result.notify_disposition is None
+        assert send.await_count == 1
+
+        await self._check(db_conn, topic, send, articles=(self._stored_article(db_conn, topic, 2),))
+        assert _titles(send)[1:] == [f"Topic Watch: {topic.name} (LLM analysis recovered)"]
+        stored = get_topic(db_conn, topic.id)
+        assert (stored.heartbeat_alerted_at, stored.heartbeat_kind) == (None, None)
+
+    async def test_a_failed_analysis_does_not_hide_a_source_outage(self, db_conn: sqlite3.Connection) -> None:
+        """Re-analyzing a stored article while every source is down kept resetting the streak."""
+        topic = _make_topic(db_conn)
+        send = _heartbeat_sender()
+        self._stored_article(db_conn, topic, 1)
+        await self._check(db_conn, topic, send, sources_down=True, error="timeout", threshold=2)
+        assert send.await_count == 0
+        result = await self._check(db_conn, topic, send, sources_down=True, error="timeout", threshold=2)
+        assert result.stage_error.startswith("sources_failed: ")
+        assert result.stage_error.endswith("; analysis_failed: timeout")
+        assert _titles(send) == [f"Topic Watch: {topic.name} (sources failing)"]
+
+    async def test_a_source_outage_replaces_the_analysis_alert(self, db_conn: sqlite3.Connection) -> None:
+        topic = _make_topic(db_conn)
+        send = _heartbeat_sender()
+        article = self._stored_article(db_conn, topic, 1)
+        await self._check(db_conn, topic, send, articles=(article,), error="invalid API key")
+        for _ in range(2):
+            await self._check(db_conn, topic, send, error="invalid API key")
+        for _ in range(3):
+            await self._check(db_conn, topic, send, sources_down=True)
+        assert [title.split("(")[1] for title in _titles(send)] == ["LLM analysis failing)", "sources failing)"]
+        assert get_topic(db_conn, topic.id).heartbeat_kind == "sources"
+
+        # The sources come back, but no analysis has worked since, so that outage is
+        # announced again in its own right.
+        await self._check(db_conn, topic, send)
+        await self._check(db_conn, topic, send)
+        assert [title.split("(")[1] for title in _titles(send)[2:]] == ["sources recovered)", "LLM analysis failing)"]
 
 
 class TestHeartbeatTransitionIsAtomic:
@@ -3061,8 +3217,9 @@ class TestAnalysisFailureIsResumable:
         db_path: Path,
         topic: Topic,
         articles: list[Article],
+        failed: NoveltyResult | None = None,
     ):
-        failed = NoveltyResult(has_new_info=False, confidence=0.0, error="LLM analysis failed")
+        failed = failed or NoveltyResult(has_new_info=False, confidence=0.0, error="LLM analysis failed")
         with (
             patch(
                 "app.checker.fetch_new_articles_for_topic",
@@ -3106,6 +3263,64 @@ class TestAnalysisFailureIsResumable:
         ).fetchone()
         assert row["analysis_attempts"] == MAX_ANALYSIS_ATTEMPTS
         assert row["processed"] == 1
+
+    async def test_a_provider_outage_never_uses_up_the_articles_attempts(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        """An outage says nothing about the batch, so it must not discard unread news."""
+        topic = _make_topic(db_conn, name="Outage")
+        article = create_article(db_conn, _make_article(id=None, topic_id=topic.id))
+        db_conn.commit()
+        down = NoveltyResult(
+            has_new_info=False,
+            confidence=0.0,
+            error="AuthenticationError: bad key",
+            provider_failure=True,
+            prompt_tokens=11,
+            completion_tokens=3,
+        )
+
+        for _ in range(MAX_ANALYSIS_ATTEMPTS + 2):
+            result = await self._failing_analysis_check(db_conn, db_path, topic, [article], failed=down)
+
+        row = db_conn.execute(
+            "SELECT processed, analysis_attempts FROM articles WHERE id = ?", (article.id,)
+        ).fetchone()
+        assert (row["processed"], row["analysis_attempts"]) == (0, 0)
+        # What the failed call did consume is still on the check.
+        assert (result.prompt_tokens, result.completion_tokens) == (11, 3)
+
+    @pytest.mark.parametrize(
+        ("exc", "attempts"),
+        [
+            (litellm.RateLimitError("quota", llm_provider="openai", model="gpt-4o-mini"), 0),
+            (litellm.Timeout("slow", model="gpt-4o-mini", llm_provider="openai"), 1),
+        ],
+    )
+    async def test_a_merge_lost_to_an_outage_is_not_counted_either(
+        self, db_conn: sqlite3.Connection, db_path: Path, exc: Exception, attempts: int
+    ) -> None:
+        topic = _make_topic(db_conn, name="MergeOutage")
+        article = create_article(db_conn, _make_article(id=None, topic_id=topic.id))
+        db_conn.commit()
+        novelty = NoveltyResult(has_new_info=True, summary="New", confidence=0.9, relevance=0.9)
+
+        with (
+            patch(
+                "app.checker.fetch_new_articles_for_topic",
+                new_callable=AsyncMock,
+                return_value=FetchResult(articles=[article], total_feed_entries=1),
+            ),
+            patch("app.checker.analyze_articles", new_callable=AsyncMock, return_value=novelty),
+            patch("app.checker.prepare_knowledge_update", new_callable=AsyncMock, side_effect=exc),
+            patch("app.checker.deliver_notification_intents", _per_url_mock(ok=True)),
+        ):
+            await check_topic(topic, _make_settings(), db_path=db_path)
+
+        row = db_conn.execute(
+            "SELECT processed, analysis_attempts FROM articles WHERE id = ?", (article.id,)
+        ).fetchone()
+        assert (row["processed"], row["analysis_attempts"]) == (0, attempts)
 
     async def test_unprocessed_articles_are_re_analyzed_on_a_later_cycle(
         self, db_conn: sqlite3.Connection, db_path: Path
@@ -3277,6 +3492,84 @@ class TestInsufficientKnowledgeIsRecorded:
         # The stored decision survives a re-read, which is what history must render.
         stored = db_conn.execute("SELECT notify_disposition FROM check_results WHERE id = ?", (result.id,)).fetchone()
         assert stored["notify_disposition"] == "suppressed_importance"
+
+
+class TestNoRepeatAlertWhileTheMergeRetries:
+    """A failed merge re-analyzes its articles; the alert about them already went out."""
+
+    async def _check(
+        self, db_path: Path, topic: Topic, *, cites: list[Article], fresh: list[Article] = (), merge_fails: bool
+    ) -> tuple[CheckResult, AsyncMock]:
+        novelty = NoveltyResult(
+            has_new_info=True,
+            summary="Rates rise",
+            confidence=0.9,
+            relevance=0.9,
+            source_urls=[article.url for article in cites],
+        )
+        send = AsyncMock(side_effect=_ok_send)
+        merge = {"side_effect": RuntimeError("boom")} if merge_fails else {"return_value": _make_write_result()}
+        with (
+            patch(
+                "app.checker.fetch_new_articles_for_topic",
+                new_callable=AsyncMock,
+                return_value=FetchResult(articles=list(fresh), total_feed_entries=len(fresh), feeds_total=1),
+            ),
+            patch("app.checker.analyze_articles", new_callable=AsyncMock, return_value=novelty),
+            patch("app.checker.prepare_knowledge_update", new_callable=AsyncMock, **merge),
+            patch("app.checker.send_single_notification", send),
+        ):
+            return await check_topic(topic, _make_settings(), db_path=db_path), send
+
+    def _seed(self, conn: sqlite3.Connection, topic: Topic, slug: str) -> Article:
+        article = _make_article(id=None, topic_id=topic.id, url=f"https://example.com/{slug}", content_hash=slug)
+        create_article(conn, article)
+        conn.commit()
+        return article
+
+    @pytest.mark.parametrize("cited", [True, False])
+    async def test_the_retry_merges_and_sends_nothing(
+        self, db_conn: sqlite3.Connection, db_path: Path, cited: bool
+    ) -> None:
+        topic = _make_topic(db_conn, name="Merge Retry")
+        article = self._seed(db_conn, topic, "a")
+        cites = [article] if cited else []
+
+        first, send = await self._check(db_path, topic, cites=cites, fresh=[article], merge_fails=True)
+        send.assert_awaited_once()
+        assert first.notify_disposition == NotifyDisposition.PENDING_KNOWLEDGE_STALE
+
+        again, send = await self._check(db_path, topic, cites=cites, merge_fails=True)
+        send.assert_not_awaited()
+        assert again.notify_disposition == NotifyDisposition.ALREADY_ALERTED
+        assert again.notification_intended is False
+        assert (again.stage_error or "").startswith("knowledge_update_failed")
+
+        merged, send = await self._check(db_path, topic, cites=cites, merge_fails=False)
+        send.assert_not_awaited()
+        assert merged.stage_error is None
+        assert db_conn.execute("SELECT COUNT(*) FROM knowledge_revisions").fetchone()[0] == 1
+        assert db_conn.execute("SELECT processed FROM articles").fetchone()["processed"] == 1
+
+    async def test_an_article_nobody_was_told_about_still_alerts(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        """Only the cited article was announced, so a finding from another one is news."""
+        topic = _make_topic(db_conn, name="Second Finding")
+        first, second = self._seed(db_conn, topic, "a"), self._seed(db_conn, topic, "b")
+
+        await self._check(db_path, topic, cites=[first], fresh=[first, second], merge_fails=True)
+        _, send = await self._check(db_path, topic, cites=[first, second], merge_fails=True)
+
+        send.assert_awaited_once()
+
+    async def test_a_muted_finding_is_not_stamped(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        """No send was owed, so nothing may later be held back on its account."""
+        topic = _make_topic(db_conn, name="Muted", importance_threshold=5)
+        article = self._seed(db_conn, topic, "a")
+        await self._check(db_path, topic, cites=[article], fresh=[article], merge_fails=True)
+
+        assert db_conn.execute("SELECT alerted_at FROM articles").fetchone()["alerted_at"] is None
 
 
 class TestOnlyAnalyzedArticlesAreProcessed:
@@ -3483,6 +3776,65 @@ async def _commit_a_check_result(topic_id: int, db_path: Path) -> CheckResult:
         conn.close()
 
 
+class TestRunBoundedCheck:
+    """A check that is cut off or raises still leaves a row behind."""
+
+    async def test_an_exception_is_recorded_and_the_topic_stops_being_due(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        topic = _make_topic(db_conn, name="Raises")
+        with (
+            patch("app.checker.check_topic", side_effect=RuntimeError("boom at https://u:secret@host/x")),
+            pytest.raises(CheckRunFailed) as caught,
+        ):
+            await run_bounded_check(topic, _make_settings(), db_path=db_path)
+
+        assert caught.value.timed_out is False
+        rows = list_check_results(db_conn, topic.id)
+        assert [row.id for row in rows] == [caught.value.result.id]
+        assert (rows[0].stage_error or "").startswith("pipeline_failed: RuntimeError: boom")
+        assert "secret" not in (rows[0].stage_error or "")
+        assert get_topics_due_for_check(db_conn, 60) == []
+
+    async def test_a_timeout_after_the_commit_returns_the_committed_check(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        """Cut off while sending: the finding is durable, so no failure is filed on top."""
+        topic = _make_topic(db_conn, name="Slow Channel")
+        committed: list[int | None] = []
+
+        async def commit_then_hang(t, settings, *, db_path=None, guard=True):  # noqa: ANN001, ANN202
+            committed.append((await _commit_a_check_result(t.id, db_path)).id)
+            await asyncio.sleep(9999)
+
+        with (
+            patch("app.checker.check_topic", side_effect=commit_then_hang),
+            patch("app.checker.CHECK_TIMEOUT_SECONDS", 0.05),
+        ):
+            result = await run_bounded_check(topic, _make_settings(), db_path=db_path)
+
+        assert [result.id] == committed
+        assert [row.id for row in list_check_results(db_conn, topic.id)] == committed
+
+    async def test_a_topic_deleted_mid_check_records_nothing(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        """The rowid may already belong to another topic, so the row is fenced by generation."""
+        topic = _make_topic(db_conn, name="Deleted")
+
+        async def delete_then_raise(t, settings, *, db_path=None, guard=True):  # noqa: ANN001, ANN202
+            db_conn.execute("DELETE FROM topics WHERE id = ?", (t.id,))
+            _make_topic(db_conn, name="Replacement")
+            raise RuntimeError("boom")
+
+        with (
+            patch("app.checker.check_topic", side_effect=delete_then_raise),
+            pytest.raises(CheckRunFailed) as caught,
+        ):
+            await run_bounded_check(topic, _make_settings(), db_path=db_path)
+
+        assert caught.value.result.id is None
+        assert db_conn.execute("SELECT COUNT(*) FROM check_results").fetchone()[0] == 0
+
+
 class TestCheckIntents:
     """AUG-286: an accepted check is durable, claimed once, and resumable."""
 
@@ -3653,6 +4005,10 @@ class TestCheckIntents:
         assert row["status"] == "pending"
         assert row["last_error"] == "TimeoutError"
         assert row["next_attempt_at"] is not None
+        recorded = db_conn.execute("SELECT id, stage_error FROM check_results").fetchone()
+        assert recorded["stage_error"].startswith("pipeline_failed: check timed out")
+        # The recorded failure is not the answer to the command: the retry must run.
+        assert row["baseline_check_id"] == recorded["id"]
         assert any("timed out" in r.getMessage().lower() for r in caplog.records)
 
     async def test_drain_rearms_a_dead_processs_claim_then_runs_it(

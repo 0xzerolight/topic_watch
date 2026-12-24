@@ -10,13 +10,17 @@ import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
+from app.log_redaction import redact_url
 from app.models import (
+    DELIVERY_MAX_RETRIES,
     Article,
     CheckIntent,
     CheckIntentStatus,
     CheckResult,
     DashboardStats,
+    DeliveryStatus,
     FeedHealth,
+    HeartbeatKind,
     KnowledgeRevision,
     KnowledgeState,
     NotificationKind,
@@ -647,6 +651,21 @@ def mark_articles_processed(conn: sqlite3.Connection, article_ids: list[int]) ->
     )
 
 
+def mark_articles_alerted(conn: sqlite3.Connection, article_ids: list[int]) -> None:
+    """Stamp the articles an alert is about. Does NOT commit.
+
+    Runs in the transaction that creates the delivery intents, so an article is
+    stamped exactly when its alert is owed.
+    """
+    if not article_ids:
+        return
+    placeholders = ",".join("?" * len(article_ids))
+    conn.execute(
+        f"UPDATE articles SET alerted_at = ? WHERE id IN ({placeholders})",  # noqa: S608 - placeholders only, values are bound
+        [to_db_utc(datetime.now(UTC)), *article_ids],
+    )
+
+
 # How many analysis attempts an article gets before it is given up on. A cap, not
 # a preference: without one a permanently undecodable article is re-fetched and
 # re-sent to the model on every cycle forever, and with one set too low a
@@ -823,6 +842,18 @@ def create_knowledge_revision(conn: sqlite3.Connection, revision: KnowledgeRevis
     return revision
 
 
+def flag_thin_baseline(conn: sqlite3.Connection, topic_id: int) -> None:
+    """Mark the topic's newest revision as a baseline built on too little. NO commit.
+
+    Called by the init transaction right after it appended that revision.
+    """
+    conn.execute(
+        """UPDATE knowledge_revisions SET thin_baseline = 1
+            WHERE id = (SELECT MAX(id) FROM knowledge_revisions WHERE topic_id = ?)""",
+        (topic_id,),
+    )
+
+
 def list_knowledge_revision_headers(
     conn: sqlite3.Connection,
     topic_id: int,
@@ -848,7 +879,7 @@ def list_knowledge_revision_headers(
     """
     rows = conn.execute(
         """SELECT id, topic_id, '' AS summary_text, token_count, source,
-                  change_note, created_at, model, basis_hash
+                  change_note, created_at, model, basis_hash, thin_baseline
            FROM knowledge_revisions
            WHERE topic_id = ?
            ORDER BY id DESC
@@ -959,23 +990,53 @@ def create_check_result(conn: sqlite3.Connection, result: CheckResult) -> CheckR
     return result
 
 
-def update_check_result_delivery(
-    conn: sqlite3.Connection,
-    check_result_id: int,
-    *,
-    notification_sent: bool,
-    notification_error: str | None,
-) -> None:
-    """Record the post-send delivery outcome on an existing check_result row.
+def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None) -> None:
+    """Rewrite a check's delivery columns from its delivery intents. Does NOT commit.
 
-    The CheckResult is created and committed *before* the irreversible network
-    sends (OVH-066/OVH-101); this updates only the delivery-outcome columns
-    afterwards so the durable novelty state never depends on a send succeeding.
-    The caller commits.
+    The intents are the truth; ``notification_sent`` / ``notification_error`` are a
+    copy the history page still has after retention prunes the ledger. Call this in
+    every transaction that changes the status of an intent, so a retry that lands an
+    hour later, a manual resend and a webhook-only setup all read correctly
+    (they used to keep whatever the first Apprise attempt left behind).
+
+    A resend adds newer rows beside the old ones, so only the newest intent per
+    target counts. ``None`` and a check without intents are no-ops. Heartbeat
+    messages carry the id of the check that triggered them but say nothing about
+    its findings, hence the ``kind`` filter.
+
+    The disposition moves from ``pending`` to ``sent`` when every target has
+    delivered. ``pending_knowledge_stale`` keeps its value: it records what happened
+    to the knowledge, which a delivery does not change.
     """
+    if check_result_id is None:
+        return
+    rows = conn.execute(
+        """SELECT url, status, last_error FROM pending_notifications
+            WHERE id IN (SELECT MAX(id) FROM pending_notifications
+                          WHERE check_result_id = :check_id AND kind = :kind GROUP BY url)
+           UNION ALL
+           SELECT url, status, last_error FROM pending_webhooks
+            WHERE id IN (SELECT MAX(id) FROM pending_webhooks WHERE check_result_id = :check_id GROUP BY url)""",
+        {"check_id": check_result_id, "kind": NotificationKind.NOVELTY.value},
+    ).fetchall()
+    if not rows:
+        return
+    unsent = [row for row in rows if row["status"] != DeliveryStatus.SENT]
+    # Redacted: the column is shown in the UI, the API and the exports. A row with no
+    # error yet is still waiting for its first attempt, which is not a failure.
+    failures = [
+        f"{redact_url(row['url'] or '')}: {row['last_error'] or 'delivery failed'}"
+        for row in unsent
+        if row["last_error"] or row["status"] == DeliveryStatus.ABANDONED
+    ]
     conn.execute(
-        "UPDATE check_results SET notification_sent = ?, notification_error = ? WHERE id = ?",
-        (int(notification_sent), notification_error, check_result_id),
+        """UPDATE check_results
+              SET notification_sent = :sent,
+                  notification_error = :error,
+                  notify_disposition = CASE WHEN :sent AND notify_disposition = 'pending' THEN 'sent'
+                                            ELSE notify_disposition END
+            WHERE id = :check_id""",
+        {"check_id": check_result_id, "sent": int(not unsent), "error": "; ".join(failures) or None},
     )
 
 
@@ -1095,23 +1156,26 @@ def list_recent_check_stage_errors(
     conn: sqlite3.Connection,
     topic_id: int,
     limit: int,
-) -> list[tuple[int, str | None]]:
-    """Return ``(id, stage_error)`` for a topic's newest ``limit`` checks, newest first.
+) -> list[tuple[int, str | None, str | None]]:
+    """Return ``(id, stage_error, notify_disposition)`` for the newest ``limit`` checks, newest first.
 
-    Only the two columns are selected, so the Silence Heartbeat never ships the
+    ``notify_disposition`` is what says whether a check called the LLM: it is written
+    only by checks that did, and stays when ``llm_response`` is cleared by age.
+
+    Only these columns are selected, so the Silence Heartbeat never ships the
     ``llm_response`` blobs that ``list_check_results`` carries, and ties on
     ``checked_at`` break by ``id`` so back-to-back checks order deterministically
     (AUG-258). The id travels with the streak because the heartbeat's latch write
     is fenced to the exact check its decision was computed from (AUG-131).
     """
     rows = conn.execute(
-        f"""SELECT id, stage_error FROM check_results
+        f"""SELECT id, stage_error, notify_disposition FROM check_results
            WHERE topic_id = ?
            {_LATEST_CHECK_ORDER}
            LIMIT ?""",  # noqa: S608 - fixed ORDER BY constant
         (topic_id, limit),
     ).fetchall()
-    return [(int(row["id"]), row["stage_error"]) for row in rows]
+    return [(int(row["id"]), row["stage_error"], row["notify_disposition"]) for row in rows]
 
 
 def sum_check_tokens(conn: sqlite3.Connection, topic_id: int) -> tuple[int, int]:
@@ -1286,6 +1350,19 @@ def apply_notification_outcome(
     return cursor.rowcount == 1
 
 
+def note_unconfirmed_send(conn: sqlite3.Connection, intent_id: int, claim_token: str, error: str) -> bool:
+    """Say why a claimed intent has no outcome yet, leaving the claim in place.
+
+    Fenced like the applies. The row stays 'sending' until the stale release, and
+    this is what the check's history shows meanwhile.
+    """
+    cursor = conn.execute(
+        "UPDATE pending_notifications SET last_error = ? WHERE id = ? AND claim_token = ? AND status = 'sending'",
+        (error, intent_id, claim_token),
+    )
+    return cursor.rowcount == 1
+
+
 # Both heartbeat message kinds: what a latch transition (or the feature being
 # switched off) supersedes.
 HEARTBEAT_INTENT_KINDS: tuple[str, ...] = (
@@ -1322,7 +1399,9 @@ def reset_all_heartbeat_state(conn: sqlite3.Connection) -> int:
     either suppresses the newly enabled outage alert or fires a recovery for an
     outage nobody was told about (AUG-260). Returns the number of latches cleared.
     """
-    cursor = conn.execute("UPDATE topics SET heartbeat_alerted_at = NULL WHERE heartbeat_alerted_at IS NOT NULL")
+    cursor = conn.execute(
+        "UPDATE topics SET heartbeat_alerted_at = NULL, heartbeat_kind = NULL WHERE heartbeat_alerted_at IS NOT NULL"
+    )
     cleared = cursor.rowcount
     placeholders = ",".join("?" for _ in HEARTBEAT_INTENT_KINDS)
     conn.execute(
@@ -1360,6 +1439,13 @@ def _live_claim_exclusion(live_tokens: Sequence[str]) -> tuple[str, list[str]]:
     return f" AND (claim_token IS NULL OR claim_token NOT IN ({placeholders}))", list(live_tokens)
 
 
+# How many sends with an unknown outcome one intent gets. Each of them may have
+# been delivered, so this is a bound on duplicate alerts, not on lost ones; it is
+# lower than ``PendingNotification.max_retries``, which counts sends that are known
+# to have failed and can be repeated without that risk.
+MAX_UNCONFIRMED_SENDS = 3
+
+
 def release_stale_notification_claims(
     conn: sqlite3.Connection,
     cutoff: str,
@@ -1372,6 +1458,13 @@ def release_stale_notification_claims(
     the queue self-healing; the claim token makes the original owner's late apply
     harmless if it ever comes back.
 
+    The release counts the attempt, because nothing else does: a target that takes
+    longer than the deadline but still delivers never gets an outcome applied, so
+    an uncounted re-arm repeated the same alert every ten minutes for good. The
+    first release also lowers ``max_retries`` so that ``MAX_UNCONFIRMED_SENDS`` is
+    the most this row can send without knowing the result, however many ordinary
+    failures came before; ``abandon_expired_notifications`` retires it at that cap.
+
     ``cutoff`` is wall clock because a claim from a process that no longer exists
     has to be recoverable, and no monotonic reading survives that process. A
     forward clock step therefore makes live claims look stale — so the sends this
@@ -1381,9 +1474,10 @@ def release_stale_notification_claims(
     """
     exclusion, params = _live_claim_exclusion(live_tokens)
     cursor = conn.execute(
-        "UPDATE pending_notifications SET status = 'pending', claimed_at = NULL, claim_token = NULL "
+        "UPDATE pending_notifications SET status = 'pending', claimed_at = NULL, claim_token = NULL, "
+        "max_retries = MIN(max_retries, retry_count + ?), retry_count = retry_count + 1 "
         f"WHERE status = 'sending' AND claimed_at IS NOT NULL AND claimed_at <= ?{exclusion}",  # noqa: S608 - placeholders only
-        [cutoff, *params],
+        [MAX_UNCONFIRMED_SENDS, cutoff, *params],
     )
     return cursor.rowcount
 
@@ -1414,11 +1508,21 @@ def delete_old_delivery_intents(conn: sqlite3.Connection, days: int) -> int:
     delivery no matter how old it is, and a 'pending' or 'running' check intent
     still owes a run (AUG-286). The accepted-check ledger ages out on the same
     daily tick as the delivery ledger, so it needs no job and no window of its own.
+
+    One terminal row outlives the window: a delivered heartbeat alert whose outage is
+    still open. The recovery notice goes to the targets that row names
+    (``list_sent_heartbeat_alert_targets``), so pruning it at 30 days made the end of
+    every longer outage silent. It ages out normally once the latch is cleared.
     """
     cutoff = to_db_utc(datetime.now(UTC) - timedelta(days=days))
     removed = conn.execute(
-        "DELETE FROM pending_notifications WHERE status IN ('sent', 'abandoned', 'revoked') AND created_at < ?",
-        (cutoff,),
+        """DELETE FROM pending_notifications
+            WHERE status IN ('sent', 'abandoned', 'revoked') AND created_at < ?
+              AND NOT (status = 'sent' AND kind = ? AND EXISTS (
+                  SELECT 1 FROM topics
+                   WHERE topics.id = pending_notifications.topic_id
+                     AND topics.heartbeat_alerted_at = pending_notifications.latch_value))""",
+        (cutoff, NotificationKind.HEARTBEAT_ALERT.value),
     ).rowcount
     removed += conn.execute(
         "DELETE FROM pending_webhooks WHERE status IN ('sent', 'abandoned', 'revoked') AND created_at < ?",
@@ -1461,7 +1565,7 @@ def create_pending_webhook(
     url: str,
     payload: dict,
     check_result_id: int | None = None,
-    max_retries: int = 3,
+    max_retries: int = DELIVERY_MAX_RETRIES,
 ) -> int:
     """Insert a single webhook delivery intent. Returns the new row id."""
     intent = PendingWebhook(
@@ -1659,8 +1763,13 @@ def apply_check_intent_outcome(
     check_result_id: int | None = None,
     error: str | None = None,
     next_attempt_at: str | None = None,
+    baseline_check_id: int | None = None,
 ) -> bool:
     """Record what the claimed run did. Fenced by the claim token (invariant 2).
+
+    ``baseline_check_id``, when given, moves the admission baseline: a failed run
+    records a row of its own, and only a row newer than that one answers the
+    command.
 
     ``status`` is DONE, ABANDONED, or PENDING (retry later). A PENDING apply on a
     row whose attempts have reached the cap lands as 'abandoned' — the cap is
@@ -1672,6 +1781,7 @@ def apply_check_intent_outcome(
         """UPDATE check_intents SET
             status = CASE WHEN :status = 'pending' AND attempts >= max_attempts THEN 'abandoned' ELSE :status END,
             check_result_id = :check_result_id,
+            baseline_check_id = COALESCE(:baseline_check_id, baseline_check_id),
             last_error = :error,
             next_attempt_at = CASE WHEN :status = 'pending' AND attempts < max_attempts THEN :next_attempt_at ELSE NULL END,
             claimed_at = NULL, claim_token = NULL
@@ -1679,6 +1789,7 @@ def apply_check_intent_outcome(
         {
             "status": status.value,
             "check_result_id": check_result_id,
+            "baseline_check_id": baseline_check_id,
             "error": error,
             "next_attempt_at": next_attempt_at,
             "id": intent_id,
@@ -1901,8 +2012,9 @@ def claim_heartbeat_alert(
     *,
     generation: str | None = None,
     head_check_id: int | None = None,
+    kind: HeartbeatKind = HeartbeatKind.SOURCES,
 ) -> bool:
-    """Atomically claim the right to announce a source outage for a topic.
+    """Atomically claim the right to announce an outage (of ``kind``) for a topic.
 
     Returns True only for the caller that won (rowcount == 1). The guard is
     ``heartbeat_alerted_at IS NULL``, so an outage already announced — by this
@@ -1911,8 +2023,8 @@ def claim_heartbeat_alert(
     commits. ``generation`` and ``head_check_id`` add the lifecycle fences
     described above.
     """
-    sql = "UPDATE topics SET heartbeat_alerted_at = ? WHERE id = ? AND heartbeat_alerted_at IS NULL"
-    params: list = [to_db_utc(alerted_at), topic_id]
+    sql = "UPDATE topics SET heartbeat_alerted_at = ?, heartbeat_kind = ? WHERE id = ? AND heartbeat_alerted_at IS NULL"
+    params: list = [to_db_utc(alerted_at), kind.value, topic_id]
     sql, params = _heartbeat_fence(sql, params, generation, head_check_id)
     cursor = conn.execute(sql, params)
     return cursor.rowcount == 1
@@ -1935,6 +2047,14 @@ def get_heartbeat_latch_raw(conn: sqlite3.Connection, topic_id: int) -> str | No
     return str(row["heartbeat_alerted_at"])
 
 
+def get_heartbeat_kind(conn: sqlite3.Connection, topic_id: int) -> HeartbeatKind:
+    """What the outstanding alert is about. Meaningful only while the latch is set."""
+    row = conn.execute("SELECT heartbeat_kind FROM topics WHERE id = ?", (topic_id,)).fetchone()
+    if row is not None and row["heartbeat_kind"] == HeartbeatKind.ANALYSIS:
+        return HeartbeatKind.ANALYSIS
+    return HeartbeatKind.SOURCES
+
+
 def clear_heartbeat_alert(
     conn: sqlite3.Connection,
     topic_id: int,
@@ -1942,13 +2062,16 @@ def clear_heartbeat_alert(
     generation: str | None = None,
     head_check_id: int | None = None,
 ) -> bool:
-    """Clear an outstanding source-outage alert. True only if one was set.
+    """Clear an outstanding outage alert. True only if one was set.
 
     The ``IS NOT NULL`` guard makes the recovery notice exactly-once for the same
     reason the claim makes the alert exactly-once. The caller commits. Fenced by
     the same optional lifecycle conjuncts as :func:`claim_heartbeat_alert`.
     """
-    sql = "UPDATE topics SET heartbeat_alerted_at = NULL WHERE id = ? AND heartbeat_alerted_at IS NOT NULL"
+    sql = (
+        "UPDATE topics SET heartbeat_alerted_at = NULL, heartbeat_kind = NULL "
+        "WHERE id = ? AND heartbeat_alerted_at IS NOT NULL"
+    )
     params: list = [topic_id]
     sql, params = _heartbeat_fence(sql, params, generation, head_check_id)
     cursor = conn.execute(sql, params)
@@ -2037,6 +2160,8 @@ def get_dashboard_stats(conn: sqlite3.Connection) -> DashboardStats:
                 SELECT MAX(checked_at) AS stamp FROM check_results WHERE notification_sent = 1
                 UNION ALL
                 SELECT MAX(delivered_at) FROM pending_notifications WHERE status = 'sent'
+                UNION ALL
+                SELECT MAX(delivered_at) FROM pending_webhooks WHERE status = 'sent'
             )) AS last_notification_at
         """,
         {"day_ago": day_ago},
