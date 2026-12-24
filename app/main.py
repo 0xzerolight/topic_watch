@@ -23,6 +23,7 @@ from app.check_context import generate_check_id, request_id_var
 from app.config import DEFAULT_CONFIG_PATH, load_settings, resolve_db_path
 from app.crud import prune_all_knowledge_revisions, recover_stuck_topics, reset_all_heartbeat_state
 from app.database import get_db, init_db
+from app.log_redaction import redact_feed_path
 from app.logging_config import setup_logging
 from app.scheduler import start_scheduler, stop_scheduler
 from app.web.api import router as api_router
@@ -220,7 +221,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> HTMLR
     request_id = getattr(request.state, "request_id", None) or "-"
     token = request_id_var.set(request_id)
     try:
-        logger.exception("Unhandled exception while handling %s %s", request.method, request.url.path)
+        logger.exception("Unhandled exception while handling %s %s", request.method, redact_feed_path(request.url.path))
     finally:
         request_id_var.reset(token)
 

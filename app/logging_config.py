@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.check_context import CheckIdFilter
+from app.log_redaction import redact_feed_path
 
 
 class JSONFormatter(logging.Formatter):
@@ -86,6 +87,14 @@ def _drop_successful_health_probe(record: logging.LogRecord) -> bool:
     return not (str(path).split("?", 1)[0] == "/health" and status == 200)
 
 
+def _mask_feed_token(record: logging.LogRecord) -> bool:
+    """Mask the Atom feed token in a uvicorn access line; see above for its args."""
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5:
+        record.args = (*args[:2], redact_feed_path(str(args[2])), *args[3:])
+    return True
+
+
 def setup_logging() -> None:
     """Configure logging based on TOPIC_WATCH_LOG_FORMAT env var.
 
@@ -103,6 +112,7 @@ def setup_logging() -> None:
     # On the logger, not a handler, so it holds for uvicorn's own handler (text
     # mode) and for the root one (JSON mode). addFilter ignores a repeat.
     logging.getLogger("uvicorn.access").addFilter(_drop_successful_health_probe)
+    logging.getLogger("uvicorn.access").addFilter(_mask_feed_token)
 
     if log_format == "json":
         handler = logging.StreamHandler()

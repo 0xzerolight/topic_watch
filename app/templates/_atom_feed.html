@@ -1,0 +1,34 @@
+{# Atom feed card. The token is shown here and nowhere else: this page is as
+   private as the rest of the console, while the feed URL itself needs no login. #}
+<section class="card" id="atom-feed">
+    <span class="card-kicker">Atom feed</span>
+    {% if topic.feed_token %}
+    <p><a id="atom-feed-link" href="/atom/{{ topic.feed_token }}.xml" style="overflow-wrap: anywhere;">/atom/{{ topic.feed_token }}.xml</a></p>
+    <p><small class="quiet">Copy this link into your feed reader. Anyone with this link can read this topic's findings, without logging in. Rotate makes a new link, and the old link stops working.</small></p>
+    <div class="action-row">
+        <form method="post" action="/topics/{{ topic.id }}/feed/rotate" style="margin: 0;"
+              onsubmit="return confirm('Make a new feed link? The old link stops working.')">
+            <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+            <button type="submit" class="btn-sm outline secondary">Rotate</button>
+        </form>
+        <form method="post" action="/topics/{{ topic.id }}/feed/disable" style="margin: 0;"
+              onsubmit="return confirm('Turn the feed off? The link stops working.')">
+            <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+            <button type="submit" class="btn-sm outline secondary">Disable feed</button>
+        </form>
+    </div>
+    <script>
+    // Show the full address, as this browser reaches it.
+    (function () {
+        var link = document.getElementById("atom-feed-link");
+        link.textContent = link.href;
+    })();
+    </script>
+    {% else %}
+    <p><small class="quiet">Read this topic's findings in a feed reader. Enabling creates a secret link: anyone with it can read the findings, without logging in.</small></p>
+    <form method="post" action="/topics/{{ topic.id }}/feed/enable" style="margin: 0;">
+        <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+        <button type="submit" class="btn-sm outline secondary">Enable feed</button>
+    </form>
+    {% endif %}
+</section>
