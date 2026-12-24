@@ -205,7 +205,7 @@ async def fetch_exa_entries(
         logger.warning("Blocked Exa request to malformed endpoint: %s", redact_url(endpoint), exc_info=True)
         return _failed(endpoint, health_callback, "Malformed endpoint")
 
-    query = f"{topic.name} {topic.description}".strip()
+    query = topic.search_query or f"{topic.name} {topic.description}".strip()
     body: dict[str, Any] = {
         "query": query,
         "numResults": max_results,

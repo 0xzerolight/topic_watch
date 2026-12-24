@@ -13,12 +13,14 @@ from app.scraping.source import SourceIdentity
 
 
 def _build_search_query(topic: Topic) -> str:
-    """Build a search query string from topic name and description.
+    """The topic's own search query, or one built from its name and description.
 
     Shared by all providers that use keyword-based search URLs.
-    Includes the topic name plus the first 6 words of the description
-    (if any) for additional context.
+    The built query includes the topic name plus the first 6 words of the
+    description (if any) for additional context.
     """
+    if topic.search_query:
+        return topic.search_query
     query_parts = [topic.name]
     if topic.description:
         desc_words = topic.description.split()[:6]

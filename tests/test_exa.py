@@ -121,6 +121,19 @@ class TestFetchExaEntries:
         assert body["category"] == "news"
         assert body["contents"]["text"]["maxCharacters"] == 5000
 
+    async def test_search_query_replaces_name_and_description(self) -> None:
+        sent: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(json.loads(request.content)["query"])
+            return httpx.Response(200, json={"results": []})
+
+        topic = _EXA_TOPIC.model_copy(update={"search_query": "alignment incidents"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await fetch_exa_entries(topic, _ENABLED, max_results=7, timeout=5.0, client=client)
+
+        assert sent == ["alignment incidents"]
+
     async def test_maps_results_to_entries(self) -> None:
         transport = _exa_response(
             [
