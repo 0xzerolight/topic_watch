@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -26,6 +27,7 @@ from app.scraping.rss import (
     _resolve_google_news_url,
     compute_article_hash,
     fetch_feed,
+    fetch_feed_outcome,
     fetch_feeds_for_topic,
 )
 from app.scraping.source import (
@@ -3513,3 +3515,54 @@ class TestOrchestratorBackoff:
 
         assert result.feeds_skipped == 1
         assert len(result.articles) == 1
+
+
+class TestHostileFeedBodies:
+    """What a feed's own bytes may do to the process that parses them."""
+
+    def test_google_href_scan_stays_linear(self) -> None:
+        """S1: an unclosed run of ``<a`` made the href scan quadratic on the event loop."""
+        hostile = "<a " * 5000
+        started = time.perf_counter()
+        assert _resolve_google_news_url("https://news.google.com/rss/articles/x", hostile) == (
+            "https://news.google.com/rss/articles/x"
+        )
+        assert time.perf_counter() - started < 0.2
+
+    async def test_a_body_naming_a_local_file_never_opens_it(self, tmp_path: Path) -> None:
+        """F-B1: feedparser opens a bytes argument as a path before reading it as a document."""
+        secret = tmp_path / "local.xml"
+        secret.write_text(_SAMPLE_RSS)
+
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=str(secret).encode()))
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await fetch_feed_outcome("https://evil.example/feed", client)
+
+        assert result.entries == []
+        assert result.status is FetchStatus.FAILED
+
+
+class TestNotAFeed:
+    """F-B5: a 200 that is not a feed is a broken source, not a quiet one."""
+
+    @pytest.mark.parametrize(
+        "body",
+        ["", '<?xml version="1.0"?><urlset><url><loc>https://example.com/</loc></url></urlset>'],
+        ids=["empty-body", "xml-that-is-not-a-feed"],
+    )
+    async def test_a_200_that_is_not_a_feed_fails(self, body: str) -> None:
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, content=body.encode(), headers={"Content-Type": "application/xml"})
+        )
+        calls: list[FeedHealthOutcome] = []
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await fetch_feed_outcome("https://example.com/feed", client, health_callback=calls.append)
+
+        assert result.status is FetchStatus.FAILED
+        assert calls[0].error_msg == "Not an RSS/Atom feed"
+
+    async def test_a_real_feed_with_no_items_stays_quiet(self) -> None:
+        async with httpx.AsyncClient(transport=_mock_transport({"example.com/feed": (200, _EMPTY_RSS)})) as client:
+            result = await fetch_feed_outcome("https://example.com/feed", client)
+
+        assert result.status is FetchStatus.EMPTY

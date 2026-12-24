@@ -7,6 +7,7 @@ to FeedEntry models ready for dedup and storage.
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
 from calendar import timegm
@@ -100,7 +101,9 @@ def _parse_updated_date(entry: dict) -> datetime | None:
     return _struct_time_to_datetime(dict.get(entry, "updated_parsed"))
 
 
-_GOOGLE_NEWS_HREF_RE = re.compile(r'<a[^>]+href=["\']([^"\']+)["\']', re.IGNORECASE)
+# ``[^<>]`` and not ``[^>]``: a scan that may run past the next ``<`` restarts at
+# every ``<a`` of an unclosed run, which is quadratic in a body the feed controls.
+_GOOGLE_NEWS_HREF_RE = re.compile(r'<a\b[^<>]+href=["\']([^"\']+)["\']', re.IGNORECASE)
 
 
 def _resolve_google_news_url(link: str, description: str) -> str:
@@ -498,7 +501,10 @@ async def fetch_feed_outcome(
                     )
                     return FeedFetchResult(status=FetchStatus.NOT_MODIFIED)
                 response.raise_for_status()
-                parsed = feedparser.parse(response.content, response_headers=_parser_headers(response))
+                # A stream, never the bytes themselves: feedparser first tries to
+                # open() a bytes argument as a path, so a body naming a local file
+                # was answered with that file's contents.
+                parsed = feedparser.parse(io.BytesIO(response.content), response_headers=_parser_headers(response))
                 entries = []
                 for raw in parsed.entries:
                     # OVH-024: isolate each entry so one malformed entry does not
@@ -529,6 +535,13 @@ async def fetch_feed_outcome(
                         redact_url(feed_url),
                         bozo_exc,
                     )
+                # feedparser sets ``version`` only for a document it recognised, so
+                # an empty body or some other XML is a broken source; a real feed
+                # with nothing in it keeps its version and stays healthy-empty.
+                if not parsed.entries and not getattr(parsed, "version", ""):
+                    logger.warning("Not an RSS/Atom feed: %s", redact_url(feed_url))
+                    _report(health_callback, feed_url, FetchStatus.FAILED, "Not an RSS/Atom feed")
+                    return FeedFetchResult(status=FetchStatus.FAILED)
                 status = _classify_parsed_feed(feed_url, len(parsed.entries), entries)
                 if status.is_source_failure:
                     _report(
