@@ -389,10 +389,15 @@ class TestSettingsGet:
         response = await client.get("/settings")
         assert "check_interval" in response.text
 
+    # ---------------------------------------------------------------------------
+    # Route tests for POST /settings
+    # ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Route tests for POST /settings
-# ---------------------------------------------------------------------------
+    async def test_missing_exa_key_is_not_shown_as_a_masked_one(self, client: httpx.AsyncClient) -> None:
+        """W-I10: '...****' looked like a stored key."""
+        assert 'placeholder="No key set"' in (await client.get("/settings")).text
+        app.state.settings = _make_settings(exa=ExaSettings(api_key="exa-key-123456"))
+        assert 'placeholder="exa-...3456"' in (await client.get("/settings")).text
 
 
 class TestNumericControlsMatchConfig:

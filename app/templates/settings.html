@@ -124,7 +124,7 @@
             <label for="exa_api_key">Exa API Key <small>(leave blank to keep current key)</small></label>
             <!-- Never carries a submitted value (AUG-017), same as the LLM key above. -->
             <input type="password" id="exa_api_key" name="exa_api_key"
-                   placeholder="{{ settings.exa.api_key[:4] }}...{{ settings.exa.api_key[-4:] if settings.exa.api_key|length > 8 else '****' }}">
+                   placeholder="{% if settings.exa.api_key %}{{ settings.exa.api_key[:4] }}...{{ settings.exa.api_key[-4:] if settings.exa.api_key|length > 8 else '****' }}{% else %}No key set{% endif %}">
             {% if form %}
             <small class="help">For security, the Exa key is not echoed back — re-enter it if you were changing it.</small>
             {% endif %}
