@@ -7,7 +7,8 @@ Feed Health page's "Retry now", which immediately clears the backoff. The delay 
 retried eventually — feeds are never permanently disabled.
 
 AUTO-mode provider backoff is owned by ``ProviderRouter`` (3 fails -> 30 min
-cooldown); this helper is applied to MANUAL feed URLs only.
+cooldown); this helper is applied only to a topic's own feed URLs, which MANUAL
+and HYBRID topics have.
 """
 
 from __future__ import annotations

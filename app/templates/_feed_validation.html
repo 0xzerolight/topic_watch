@@ -9,6 +9,15 @@
     <small>
         {% if result.url %}<code>{{ result.url | truncate(60) }}</code> &mdash; {% endif %}
         {{ result.message }}
+        {% if result.feeds %}
+        <span data-line="{{ result.url }}">
+            {% for feed in result.feeds %}
+            <span><code>{{ feed }}</code>
+            <button type="button" class="secondary outline btn-sm" data-feed="{{ feed }}"
+                    aria-label="Use this feed: {{ feed }}" onclick="useDiscoveredFeed(this)">Use this</button></span>
+            {% endfor %}
+        </span>
+        {% endif %}
     </small>
 </div>
 {% endfor %}

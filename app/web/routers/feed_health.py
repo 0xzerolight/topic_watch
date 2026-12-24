@@ -77,11 +77,12 @@ async def feed_health_page(
     topics = list_topics(conn)
     rows = _build_feed_health_rows(feeds, topics, exa_search_endpoint(settings.exa))
 
-    # AUG-213: feed_backoff_until() is a MANUAL-feed-only formula (its own module
-    # docstring says so) — AUTO uses separate provider cooldown state and EXA is
+    # AUG-213: feed_backoff_until() is a formula for the user's own feeds only (its
+    # module docstring says so) — AUTO uses separate provider cooldown state and EXA is
     # attempted without this backoff, so applying it to every row could label an
     # AUTO/EXA source as "backing off" until a time the runtime never honors.
-    manual_urls = {url for topic in topics if topic.feed_mode == FeedMode.MANUAL for url in topic.feed_urls}
+    own_feed_modes = (FeedMode.MANUAL, FeedMode.HYBRID)
+    manual_urls = {url for topic in topics if topic.feed_mode in own_feed_modes for url in topic.feed_urls}
 
     now = datetime.now(UTC)
     backoff_map: dict[str, str] = {}
@@ -132,19 +133,31 @@ async def _validate_one(url: str) -> dict:
     malformed URL was a 'Valid RSS feed with 0 entries' and let them save a source
     that will never deliver news (AUG-175). Only a fetch the source actually
     answered counts as valid.
+
+    A web page is searched for the feeds it leads to, returned as ``feeds``. A page
+    with a Source Recipe skips the fetch, because it is never a feed itself.
     """
+    from app.scraping.discovery import discover_feeds, known_feed_url
     from app.scraping.rss import fetch_feed_outcome
-    from app.scraping.source import FeedHealthOutcome
+    from app.scraping.source import FeedFetchResult, FeedHealthOutcome, FetchStatus
 
     reports: list[FeedHealthOutcome] = []
     try:
-        result = await fetch_feed_outcome(url, timeout=10.0, health_callback=reports.append)
+        if known_feed_url(url) is not None:
+            result = FeedFetchResult(status=FetchStatus.FAILED, not_a_feed=True)
+        else:
+            result = await fetch_feed_outcome(url, timeout=10.0, health_callback=reports.append)
+        feeds = await discover_feeds(url) if result.not_a_feed else []
     except Exception as exc:  # the fetch layer is fail-safe, but never trust that here
         message = str(exc)[:_MAX_VALIDATION_ERROR_CHARS]
         return {"url": url, "valid": False, "message": message or type(exc).__name__}
 
     if result.status.succeeded:
         return {"url": url, "valid": True, "message": f"Valid RSS feed with {len(result.entries)} entries"}
+
+    if result.not_a_feed:
+        message = "Not a feed. Found:" if feeds else "Not a feed, and no working feed was found for this page."
+        return {"url": url, "valid": False, "message": message, "feeds": feeds}
 
     # The reason lives on the health report the fetch just filed for this URL.
     reason = next((r.error_msg for r in reports if r.error_msg), None) or "Feed could not be fetched"

@@ -189,23 +189,28 @@ def _feed_source_context(conn: sqlite3.Connection, topic: Topic, topic_id: int, 
     auto_feed_url = None
     auto_feed_urls: list[str] = []
     exa_endpoint = None
-    if topic.feed_mode == FeedMode.AUTO:
+    source_urls: list[str] = []
+    if topic.feed_mode in (FeedMode.AUTO, FeedMode.HYBRID):
         auto_feed_url = provider_router.get_provider().build_feed_url(topic)
         # Show health for all provider URLs, not just the active one.
-        source_urls = auto_feed_urls = [p.build_feed_url(topic) for p in provider_router.providers]
-    elif topic.feed_mode == FeedMode.EXA:
+        auto_feed_urls = [p.build_feed_url(topic) for p in provider_router.providers]
+        source_urls = list(auto_feed_urls)
+    if topic.feed_mode == FeedMode.EXA:
         exa_endpoint = exa_search_endpoint(settings.exa)
         source_urls = [exa_endpoint]
-    else:
-        source_urls = topic.feed_urls
+    elif topic.feed_mode != FeedMode.AUTO:
+        source_urls = [*source_urls, *topic.feed_urls]
     feed_health_map = {url: health for url in source_urls if (health := get_feed_health(conn, url))}
 
-    # Only manual feeds are skipped by this backoff; saying it of the others would
-    # promise a retry time the runtime never honors (AUG-213).
+    # Only a topic's own feeds are skipped by this backoff; saying it of the others
+    # would promise a retry time the runtime never honors (AUG-213).
     backoff_map: dict[str, str] = {}
-    if topic.feed_mode == FeedMode.MANUAL:
+    if topic.feed_mode in (FeedMode.MANUAL, FeedMode.HYBRID):
         now = datetime.now(UTC)
-        for url, health in feed_health_map.items():
+        for url in topic.feed_urls:
+            health = feed_health_map.get(url)
+            if health is None:
+                continue
             until = feed_backoff_until(
                 health,
                 now=now,

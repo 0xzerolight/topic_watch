@@ -92,7 +92,9 @@ async def export_opml_handler(
 
     topics = list_topics(conn)
     exportable = [t for t in topics if t.feed_urls]
-    topic_dicts = [{"name": t.name, "feed_urls": t.feed_urls, "tags": t.tags} for t in exportable]
+    topic_dicts = [
+        {"name": t.name, "feed_urls": t.feed_urls, "tags": t.tags, "feed_mode": t.feed_mode} for t in exportable
+    ]
     xml_content = export_opml(topic_dicts, omitted_count=len(topics) - len(exportable))
 
     return StreamingResponse(
@@ -165,11 +167,15 @@ async def import_opml_handler(
         if name in live_names or not urls:
             stale_dupes += 1
             continue
+        feed_mode = topic_data.get("feed_mode", FeedMode.MANUAL)
         topic = Topic(
             name=name,
             description=f"News monitoring for {name}",
             feed_urls=urls,
-            feed_mode=FeedMode.MANUAL,
+            feed_mode=feed_mode,
+            # Without a query of its own a news search is built from the name and
+            # the description, and the description above is only a placeholder.
+            search_query=name if feed_mode == FeedMode.HYBRID else None,
             status=TopicStatus.NEW,
             # NULL, not the current global value. OPML carries no interval, and
             # writing today's global number froze every imported topic on it: a
