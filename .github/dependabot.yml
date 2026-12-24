@@ -64,11 +64,9 @@ updates:
       docker:
         patterns:
           - "*"
-    # litellm (a core dep) currently caps Requires-Python <3.14, so a minor/major
-    # base-image jump (e.g. 3.13 -> 3.14) fails the build. Take digest/patch bumps
-    # only; lift this once litellm ships a >=3.14 release.
+    # The image build fails on Python 3.15: the pinned litellm caps Requires-Python
+    # <3.15 and the pinned fastuuid has no 3.15 wheel. Lift this once
+    # requirements.txt installs there.
     ignore:
       - dependency-name: "python"
-        update-types:
-          - "version-update:semver-minor"
-          - "version-update:semver-major"
+        versions: [">=3.15"]
