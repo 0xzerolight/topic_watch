@@ -392,6 +392,28 @@ class TestVacuumDb:
         # Should not raise
         await _vacuum_db(db_path)
 
+        assert len(list((tmp_path / "backups").glob("weekly.*.db"))) == 1
+
+    async def test_failed_backup_skips_the_vacuum_and_is_reported(self, tmp_path: Path) -> None:
+        """D-I2: never rewrite a database that could not be copied first."""
+        from app.database import init_db
+        from app.scheduler import VACUUM_JOB_ID, _health
+
+        db_path = tmp_path / "test.db"
+        init_db(db_path)
+        _health.reset()
+        statements: list[str] = []
+
+        def failing_backup(conn, path):  # noqa: ANN001
+            conn.set_trace_callback(statements.append)
+            raise OSError("disk full")
+
+        with patch("app.scheduler.create_weekly_backup", side_effect=failing_backup):
+            await _vacuum_db(db_path)
+
+        assert not any("VACUUM" in s for s in statements)
+        assert _health.job(VACUUM_JOB_ID).last_error == "OSError: disk full"
+
     async def test_does_not_raise_on_error(self, caplog) -> None:
         """VACUUM failure should be caught, not crash the scheduler.
 

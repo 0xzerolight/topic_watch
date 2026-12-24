@@ -1565,6 +1565,66 @@ class TestOnlineBackup:
         assert stat.S_IMODE(dest.stat().st_mode) == 0o600
         assert stat.S_IMODE(dest.parent.stat().st_mode) == 0o700
 
+    def test_existing_destination_directory_keeps_its_mode(self, tmp_path) -> None:
+        """D-I2: ``topic-watch backup ~/x.db`` must not lock down the user's home."""
+        import stat
+
+        from app.database import create_manual_backup, init_db
+
+        db_path = tmp_path / "live" / "topic_watch.db"
+        init_db(db_path)
+        theirs = tmp_path / "theirs"
+        theirs.mkdir()
+        theirs.chmod(0o755)
+
+        created = create_manual_backup(db_path, theirs / "copy.db")
+
+        assert created == theirs / "copy.db"
+        assert stat.S_IMODE(created.stat().st_mode) == 0o600
+        assert stat.S_IMODE(theirs.stat().st_mode) == 0o755
+
+    def test_backup_cut_short_leaves_no_file_behind(self, tmp_path) -> None:
+        """A half-written copy must not sit on disk looking like a usable backup."""
+        from unittest.mock import MagicMock
+
+        from app.database import backup_database
+
+        def fill_then_fail(dest_conn: sqlite3.Connection) -> None:
+            dest_conn.execute("CREATE TABLE partial (id INTEGER)")
+            raise sqlite3.OperationalError("database or disk is full")
+
+        source = MagicMock()
+        source.backup.side_effect = fill_then_fail
+        dest = tmp_path / "backups" / "partial.db"
+
+        with pytest.raises(sqlite3.OperationalError):
+            backup_database(source, dest)
+        assert list(dest.parent.iterdir()) == []
+
+    def test_weekly_backups_keep_two_and_never_evict_migration_backups(self, tmp_path) -> None:
+        from app.database import create_weekly_backup, get_connection, init_db
+
+        db_path = tmp_path / "topic_watch.db"
+        init_db(db_path)
+        backup_dir = tmp_path / "backups"
+        for old in backup_dir.iterdir():
+            old.unlink()
+        migration = [backup_dir / f"topic_watch.2020010{n}T000000Z.db" for n in range(1, 6)]
+        weekly = [backup_dir / f"weekly.2020010{n}T000000Z.db" for n in range(1, 4)]
+        manual = backup_dir / "manual.20200101T000000Z.db"
+        for path in (*migration, *weekly, manual):
+            path.touch()
+
+        conn = get_connection(db_path)
+        try:
+            created = create_weekly_backup(conn, db_path)
+        finally:
+            conn.close()
+
+        assert set(backup_dir.iterdir()) == {*migration, manual, weekly[-1], created}
+        with sqlite3.connect(created) as copy:
+            assert copy.execute("SELECT COUNT(*) FROM topics").fetchone()[0] == 0
+
     def test_migration_backup_is_readable_and_pruned(self, tmp_path, monkeypatch) -> None:
         """The pre-migration backup is a real, openable database."""
         import app.migrations as migrations_mod

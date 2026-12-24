@@ -28,7 +28,7 @@ from app.crud import (
     recover_stuck_researching,
     update_topic_init_status,
 )
-from app.database import get_db
+from app.database import create_weekly_backup, get_db
 from app.models import TopicStatus
 from app.web.state import _checking_state
 
@@ -225,23 +225,27 @@ async def _cleanup_delivery_intents(db_path: Path | None = None) -> None:
 
 
 def _vacuum_db_sync(db_path: Path | None = None) -> None:
-    """Run VACUUM synchronously with its own short-lived connection.
+    """Back the database up, then VACUUM it, on one short-lived connection.
 
     VACUUM rewrites the whole database file and can take a long time on a
     large DB; run it off the event loop (see _vacuum_db).
+
+    A backup that fails skips the VACUUM: the likely causes are a full disk, which
+    VACUUM would hit too, and a corrupt database, which it must not rewrite.
     """
     with get_db(db_path) as conn:
+        create_weekly_backup(conn, db_path)
         conn.execute("VACUUM")
         logger.info("Database VACUUM completed")
 
 
 async def _vacuum_db(db_path: Path | None = None) -> None:
-    """Run VACUUM in a worker thread so it can't block the event loop."""
+    """Run the weekly backup and VACUUM in a worker thread, off the event loop."""
     try:
         await asyncio.to_thread(_vacuum_db_sync, db_path)
         _health.job(VACUUM_JOB_ID).record_success()
     except Exception as exc:
-        logger.warning("Database VACUUM failed", exc_info=True)
+        logger.warning("Weekly database backup and VACUUM failed", exc_info=True)
         _health.job(VACUUM_JOB_ID).record_failure(_summarize(exc))
 
 
@@ -581,7 +585,7 @@ def start_scheduler(
         hour=3,
         args=[db_path, app],
         id=VACUUM_JOB_ID,
-        name="Weekly database VACUUM",
+        name="Weekly database backup and VACUUM",
         coalesce=True,
         max_instances=1,
         misfire_grace_time=_MAINTENANCE_MISFIRE_GRACE_SECONDS,
