@@ -21,7 +21,7 @@ from app.analysis.knowledge import (
     prepare_knowledge_update,
     reported_article_ids,
 )
-from app.analysis.llm import analyze_articles, is_provider_failure
+from app.analysis.llm import NoveltyResult, analyze_articles, is_provider_failure
 from app.check_context import check_id_var, cycle_id_var, generate_check_id
 from app.config import Settings
 from app.crud import (
@@ -47,6 +47,7 @@ from app.crud import (
     list_due_check_intents,
     list_due_notification_intents,
     list_sent_heartbeat_alert_targets,
+    mark_articles_alerted,
     mark_articles_processed,
     max_check_result_id,
     record_article_analysis_failure,
@@ -215,6 +216,8 @@ class CheckOutcome:
     knowledge merge they justified never landed. They stay unprocessed and take an
     attempt, so the next cycle re-analyzes them and a hopeless one is eventually
     abandoned (see ``crud.record_article_analysis_failure``)."""
+    alerted_article_ids: list[int] = field(default_factory=list)
+    """Articles the delivery intents below announce."""
     notify_disposition: str | None = None
     intents: list[PendingNotification] = field(default_factory=list)
     """Per-target notification delivery intents, inserted in the same commit as the
@@ -296,6 +299,12 @@ def _split_batch(batch: list[Article], analyzed_ids: list[int] | None) -> tuple[
     return [i for i in ids if i in seen], [i for i in ids if i not in seen]
 
 
+def _alert_subjects(analyzed: list[Article], novelty: NoveltyResult) -> list[Article]:
+    """The articles an alert is about: the ones the finding cites, or all of them."""
+    cited = [article for article in analyzed if article.url in novelty.source_urls]
+    return cited or analyzed
+
+
 def _commit_check_transition(
     conn: sqlite3.Connection,
     snapshot: TopicSnapshot,
@@ -361,6 +370,7 @@ def _commit_check_transition(
         webhook_intent.check_result_id = created.id
     create_notification_intents(conn, outcome.intents)
     create_webhook_intents(conn, outcome.webhook_intents)
+    mark_articles_alerted(conn, outcome.alerted_article_ids)
 
     conn.commit()
     return created
@@ -584,6 +594,8 @@ async def _check_topic_inner(
     # account), in the analysis or in the merge, rather than anything about this batch.
     provider_outage = novelty.provider_failure
     should_notify = False
+    analyzed_ids, dropped_ids = _split_batch(articles, reported_article_ids(novelty))
+    alert_subjects = _alert_subjects([a for a in articles if a.id in analyzed_ids], novelty)
     notification: tuple[str, str] | None = None
     knowledge_plan: KnowledgeUpdatePlan | None = None
     if novelty.has_new_info:
@@ -618,6 +630,14 @@ async def _check_topic_inner(
                     novelty.importance,
                     importance_threshold,
                 )
+            elif alert_subjects and all(article.alerted_at is not None for article in alert_subjects):
+                # These articles are back only because the merge after their alert
+                # did not land. The merge is retried below; the user has the news.
+                # One cited article without a stamp is enough to alert: this may
+                # then be a finding nobody was told about.
+                should_notify = False
+                disposition = NotifyDisposition.ALREADY_ALERTED
+                logger.info("Topic '%s': already alerted on these articles; retrying the merge only", topic.name)
             try:
                 plan = await prepare_knowledge_update(topic, novelty, snapshot.knowledge_summary, settings)
                 result.prompt_tokens += plan.usage.prompt_tokens
@@ -677,7 +697,6 @@ async def _check_topic_inner(
     # that cannot be analyzed, and an outage longer than three checks would spend it
     # on articles nobody has read. ``is_provider_failure`` keeps that narrow, so a
     # batch that breaks the provider by its own content still gets abandoned.
-    analyzed_ids, dropped_ids = _split_batch(articles, reported_article_ids(novelty))
     unfinished = bool(novelty.error) or knowledge_stale
     article_ids = [] if unfinished else analyzed_ids
     failed_article_ids = (analyzed_ids + dropped_ids) if unfinished else dropped_ids
@@ -709,6 +728,7 @@ async def _check_topic_inner(
         knowledge_change_note=novelty.summary,
         article_ids=article_ids,
         failed_article_ids=failed_article_ids,
+        alerted_article_ids=[a.id for a in alert_subjects if a.id is not None] if intents or webhook_intents else [],
         notify_disposition=disposition,
         intents=intents,
         webhook_intents=webhook_intents,

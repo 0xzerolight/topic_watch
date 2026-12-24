@@ -648,6 +648,21 @@ def mark_articles_processed(conn: sqlite3.Connection, article_ids: list[int]) ->
     )
 
 
+def mark_articles_alerted(conn: sqlite3.Connection, article_ids: list[int]) -> None:
+    """Stamp the articles an alert is about. Does NOT commit.
+
+    Runs in the transaction that creates the delivery intents, so an article is
+    stamped exactly when its alert is owed.
+    """
+    if not article_ids:
+        return
+    placeholders = ",".join("?" * len(article_ids))
+    conn.execute(
+        f"UPDATE articles SET alerted_at = ? WHERE id IN ({placeholders})",  # noqa: S608 - placeholders only, values are bound
+        [to_db_utc(datetime.now(UTC)), *article_ids],
+    )
+
+
 # How many analysis attempts an article gets before it is given up on. A cap, not
 # a preference: without one a permanently undecodable article is re-fetched and
 # re-sent to the model on every cycle forever, and with one set too low a

@@ -3379,6 +3379,84 @@ class TestInsufficientKnowledgeIsRecorded:
         assert stored["notify_disposition"] == "suppressed_importance"
 
 
+class TestNoRepeatAlertWhileTheMergeRetries:
+    """A failed merge re-analyzes its articles; the alert about them already went out."""
+
+    async def _check(
+        self, db_path: Path, topic: Topic, *, cites: list[Article], fresh: list[Article] = (), merge_fails: bool
+    ) -> tuple[CheckResult, AsyncMock]:
+        novelty = NoveltyResult(
+            has_new_info=True,
+            summary="Rates rise",
+            confidence=0.9,
+            relevance=0.9,
+            source_urls=[article.url for article in cites],
+        )
+        send = AsyncMock(side_effect=_ok_send)
+        merge = {"side_effect": RuntimeError("boom")} if merge_fails else {"return_value": _make_write_result()}
+        with (
+            patch(
+                "app.checker.fetch_new_articles_for_topic",
+                new_callable=AsyncMock,
+                return_value=FetchResult(articles=list(fresh), total_feed_entries=len(fresh), feeds_total=1),
+            ),
+            patch("app.checker.analyze_articles", new_callable=AsyncMock, return_value=novelty),
+            patch("app.checker.prepare_knowledge_update", new_callable=AsyncMock, **merge),
+            patch("app.checker.send_single_notification", send),
+        ):
+            return await check_topic(topic, _make_settings(), db_path=db_path), send
+
+    def _seed(self, conn: sqlite3.Connection, topic: Topic, slug: str) -> Article:
+        article = _make_article(id=None, topic_id=topic.id, url=f"https://example.com/{slug}", content_hash=slug)
+        create_article(conn, article)
+        conn.commit()
+        return article
+
+    @pytest.mark.parametrize("cited", [True, False])
+    async def test_the_retry_merges_and_sends_nothing(
+        self, db_conn: sqlite3.Connection, db_path: Path, cited: bool
+    ) -> None:
+        topic = _make_topic(db_conn, name="Merge Retry")
+        article = self._seed(db_conn, topic, "a")
+        cites = [article] if cited else []
+
+        first, send = await self._check(db_path, topic, cites=cites, fresh=[article], merge_fails=True)
+        send.assert_awaited_once()
+        assert first.notify_disposition == NotifyDisposition.PENDING_KNOWLEDGE_STALE
+
+        again, send = await self._check(db_path, topic, cites=cites, merge_fails=True)
+        send.assert_not_awaited()
+        assert again.notify_disposition == NotifyDisposition.ALREADY_ALERTED
+        assert again.notification_intended is False
+        assert (again.stage_error or "").startswith("knowledge_update_failed")
+
+        merged, send = await self._check(db_path, topic, cites=cites, merge_fails=False)
+        send.assert_not_awaited()
+        assert merged.stage_error is None
+        assert db_conn.execute("SELECT COUNT(*) FROM knowledge_revisions").fetchone()[0] == 1
+        assert db_conn.execute("SELECT processed FROM articles").fetchone()["processed"] == 1
+
+    async def test_an_article_nobody_was_told_about_still_alerts(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        """Only the cited article was announced, so a finding from another one is news."""
+        topic = _make_topic(db_conn, name="Second Finding")
+        first, second = self._seed(db_conn, topic, "a"), self._seed(db_conn, topic, "b")
+
+        await self._check(db_path, topic, cites=[first], fresh=[first, second], merge_fails=True)
+        _, send = await self._check(db_path, topic, cites=[first, second], merge_fails=True)
+
+        send.assert_awaited_once()
+
+    async def test_a_muted_finding_is_not_stamped(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        """No send was owed, so nothing may later be held back on its account."""
+        topic = _make_topic(db_conn, name="Muted", importance_threshold=5)
+        article = self._seed(db_conn, topic, "a")
+        await self._check(db_path, topic, cites=[article], fresh=[article], merge_fails=True)
+
+        assert db_conn.execute("SELECT alerted_at FROM articles").fetchone()["alerted_at"] is None
+
+
 class TestOnlyAnalyzedArticlesAreProcessed:
     """Articles trimmed out of an over-budget prompt were never evaluated."""
 

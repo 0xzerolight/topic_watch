@@ -464,7 +464,7 @@ class Article(SQLiteModel):
 
     _bool_fields = ("processed",)
     _required_dt_fields = ("fetched_at",)
-    _optional_dt_fields = ("published_at",)
+    _optional_dt_fields = ("published_at", "alerted_at")
 
     id: int | None = None
     topic_id: int
@@ -482,6 +482,10 @@ class Article(SQLiteModel):
     # and caps the retries so one undecodable row cannot ride along in every future
     # prompt (see ``crud.record_article_analysis_failure``).
     analysis_attempts: int = 0
+    # When a check first owed an alert about this article. Read only while the
+    # article is unprocessed: it keeps the retry of a failed knowledge merge from
+    # announcing the same news again. Written by ``crud.mark_articles_alerted``.
+    alerted_at: datetime | None = None
 
 
 class KnowledgeState(SQLiteModel):
@@ -608,6 +612,9 @@ class NotifyDisposition(StrEnum):
     BELOW_RELEVANCE = "below_relevance"
     SUPPRESSED_IMPORTANCE = "suppressed_importance"
     ANALYSIS_FAILED = "analysis_failed"
+    ALREADY_ALERTED = "already_alerted"
+    """An earlier check alerted on these articles, but its knowledge merge did not
+    land, so this one re-analyzed them to retry the merge."""
 
 
 _SUPPRESSED_DISPOSITIONS: frozenset[str] = frozenset(
@@ -617,6 +624,7 @@ _SUPPRESSED_DISPOSITIONS: frozenset[str] = frozenset(
         NotifyDisposition.BELOW_RELEVANCE,
         NotifyDisposition.SUPPRESSED_IMPORTANCE,
         NotifyDisposition.ANALYSIS_FAILED,
+        NotifyDisposition.ALREADY_ALERTED,
     }
 )
 """The dispositions that mean no send was ever intended for this check."""

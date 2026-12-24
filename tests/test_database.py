@@ -860,6 +860,15 @@ class TestMigrations:
         assert entry is not None, "migration 30 is not registered"
         assert "check_intents" in entry[1]
 
+    def test_m033_adds_article_alerted_at_and_is_rerunnable(self, db_conn: sqlite3.Connection) -> None:
+        from app.migrations import MIGRATIONS
+        from app.migrations.m033_article_alerted_at import up as m033_up
+
+        assert (33, m033_up) in [(version, up) for version, _, up in MIGRATIONS]
+        columns = {row[1]: row for row in db_conn.execute("PRAGMA table_info(articles)").fetchall()}
+        assert columns["alerted_at"][3] == 0  # nullable
+        m033_up(db_conn)
+
     def test_topic_novelty_instruction_column_exists(self, db_conn: sqlite3.Connection) -> None:
         """Migration m022 adds the nullable novelty_instruction column."""
         columns = {row[1] for row in db_conn.execute("PRAGMA table_info(topics)").fetchall()}
