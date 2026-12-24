@@ -651,7 +651,7 @@ async def _validate_llm_endpoint(settings: Settings) -> None:
 _OUTPUT_TOKEN_CAP = 8192
 
 
-def _bounded_max_tokens(settings: Settings) -> int:
+def _bounded_max_tokens(settings: Settings, window: int | None = None) -> int:
     """Explicit ``max_tokens`` for LLM calls: a hard, per-model output ceiling.
 
     Returns ``_OUTPUT_TOKEN_CAP``, clamped down to the model's own max output so a
@@ -668,12 +668,17 @@ def _bounded_max_tokens(settings: Settings) -> int:
     window) and RAISES for unmapped/gateway model strings; the ``or`` handles its
     ``None`` return and the ``except`` handles the raise — either way we fall back
     to the cap rather than crashing every call for gateway users.
+
+    When the context ``window`` is known the ceiling is also held to a third of it.
+    Prompt and output share the window, so the flat cap on an 8k model reserved all
+    of it and left the prompt no budget to be fitted to.
     """
     try:
         model_max = litellm.get_max_tokens(settings.llm.model) or _OUTPUT_TOKEN_CAP
     except Exception:
         model_max = _OUTPUT_TOKEN_CAP
-    return min(_OUTPUT_TOKEN_CAP, model_max)
+    ceiling = min(_OUTPUT_TOKEN_CAP, model_max)
+    return ceiling if window is None else min(ceiling, max(window // 3, 1))
 
 
 # Models whose tokenizer has already failed once. The char/4 fallback diverges
@@ -768,9 +773,9 @@ def _count_messages(messages: list[dict[str, Any]], model: str) -> int:
 # one its prompt was fitted to. It is a fixed size rather than each request's own
 # need because Ollama reloads the model whenever ``num_ctx`` changes, and not the
 # trained window because the KV cache is allocated for the whole window: gigabytes
-# at 128k on the small machines local models run on. 16k leaves 7k prompt tokens
-# after the reserved output and schema, enough for a check at the default settings;
-# a model trained on less gets its own window, the size Ollama would clamp to.
+# at 128k on the small machines local models run on. 16k leaves almost 10k prompt
+# tokens after the reserved output (a third of the window, 5461) and schema, enough
+# for a check at the default settings; a model trained on less gets its own window, the size Ollama would clamp to.
 _OLLAMA_CONTEXT_TOKENS = 16384
 _OLLAMA_PROVIDERS = frozenset({"ollama", "ollama_chat"})
 
@@ -797,19 +802,28 @@ def _context_window(settings: Settings) -> int | None:
     return window
 
 
-def _input_token_budget(settings: Settings) -> int | None:
-    """Tokens available for the PROMPT, or None when the context size is unknown.
+@dataclass(frozen=True)
+class _RequestSize:
+    """How one request divides the model's context window."""
 
-    The served context window minus the output we are about to request minus the
-    schema reserve. Returns None for models litellm has no entry for (gateway
-    strings especially), where guessing a window would be worse than not bounding
-    one: the request goes out as before.
-    """
+    window: int | None
+    max_tokens: int
+    input_budget: int | None
+    """Tokens available for the PROMPT: the window minus the output about to be
+    requested minus the schema reserve. None for models litellm has no entry for
+    (gateway strings especially), where guessing a window would be worse than not
+    bounding the prompt: the request goes out as before."""
+
+
+def _request_size(settings: Settings) -> _RequestSize:
+    """Size a request. BLOCKING: litellm asks the server how big an Ollama model is,
+    and does not cache a failed lookup, so async callers do this once, in a thread."""
     window = _context_window(settings)
+    max_tokens = _bounded_max_tokens(settings, window)
     if window is None:
-        return None
-    budget = window - _bounded_max_tokens(settings) - _SCHEMA_TOKEN_RESERVE
-    return budget if budget > 0 else None
+        return _RequestSize(None, max_tokens, None)
+    budget = window - max_tokens - _SCHEMA_TOKEN_RESERVE
+    return _RequestSize(window, max_tokens, budget if budget > 0 else None)
 
 
 def _fit_article_prompt(
@@ -818,6 +832,7 @@ def _fit_article_prompt(
     knowledge_summary: str,
     settings: Settings,
     topic_name: str,
+    budget: int | None,
 ) -> tuple[list[dict[str, Any]], list[Article]]:
     """Assemble an article-bearing request that fits the model's context window.
 
@@ -831,7 +846,6 @@ def _fit_article_prompt(
     marked processed, because the scraper deduplicates against stored hashes and
     no feed will ever offer it again (TW-AUD-016).
     """
-    budget = _input_token_budget(settings)
     messages = build(articles, _PROMPT_ARTICLE_MAX_CHARS, knowledge_summary)
     if budget is None or _count_messages(messages, settings.llm.model) <= budget:
         return messages, list(articles)
@@ -868,13 +882,18 @@ def _fit_article_prompt(
         while trimmed and _count_messages(messages, settings.llm.model) > budget:
             trimmed = trimmed[: len(trimmed) // 2]
             messages = build(kept, floor, trimmed)
-        logger.warning(
-            "Prompt for topic '%s' still over the input budget; knowledge state trimmed to %d of %d chars",
-            topic_name,
-            len(trimmed),
-            len(knowledge_summary),
-        )
-        return messages, kept
+        if trimmed:
+            logger.warning(
+                "Prompt for topic '%s' still over the input budget; knowledge state trimmed to %d of %d chars",
+                topic_name,
+                len(trimmed),
+                len(knowledge_summary),
+            )
+            return messages, kept
+        # The instructions alone fill the window. A prompt that says there is no
+        # knowledge yet would make every article look new, and it might just fit:
+        # send the full one, whose rejection is a failed check, not a false alert.
+        messages = build(kept, floor, knowledge_summary)
 
     logger.warning(
         "Prompt for topic '%s' exceeds the model's input budget and cannot be trimmed further; sending anyway",
@@ -979,6 +998,7 @@ async def _create_structured(
     response_model: type[T],
     build_messages: Callable[[], list[dict[str, Any]]],
     timeout: int,
+    size: _RequestSize | None = None,
 ) -> tuple[T, Any]:
     """Run one structured-output call, falling back TOOLS -> JSON -> MD_JSON.
 
@@ -995,6 +1015,9 @@ async def _create_structured(
     A 400 that names ``temperature`` is retried once in the SAME mode without it,
     and the hint remembers that as well.
 
+    ``size`` is the caller's ``_request_size`` when it fitted its prompt to one, so
+    the prompt and the request agree on the window; it is computed here otherwise.
+
     NOTHING is passed as instructor's ``context``. That kwarg doubles as the
     Jinja2 templating context: a non-empty one makes instructor render EVERY
     message through a sandboxed Jinja environment, so a ``{{`` in an article title
@@ -1004,10 +1027,9 @@ async def _create_structured(
     model itself (see ``NoveltyResponse``), never through a validation context.
     """
     await _validate_llm_endpoint(settings)
-    # Off the event loop: litellm sizes an Ollama model by asking the server.
-    provider_options: dict[str, Any] = (
-        {"num_ctx": await asyncio.to_thread(_context_window, settings)} if _is_ollama(settings) else {}
-    )
+    if size is None:
+        size = await asyncio.to_thread(_request_size, settings)
+    provider_options: dict[str, Any] = {"num_ctx": size.window} if _is_ollama(settings) else {}
     hint_key = _mode_hint_key(settings, response_model)
     mode, send_temperature = _starting_mode(hint_key)
     while True:
@@ -1022,7 +1044,7 @@ async def _create_structured(
                 api_key=settings.llm.api_key,
                 api_base=_effective_base_url(settings),
                 timeout=timeout,
-                max_tokens=_bounded_max_tokens(settings),
+                max_tokens=size.max_tokens,
                 **sampling,
                 **provider_options,
             )
@@ -1144,6 +1166,7 @@ async def analyze_articles(
     # per mode hop, so reading it afterwards is what makes the answer match the
     # request that was actually answered.
     fitted: list[Article] = list(articles)
+    size = await asyncio.to_thread(_request_size, settings)
 
     def _build_novelty_prompt() -> list[dict[str, Any]]:
         nonlocal fitted
@@ -1153,6 +1176,7 @@ async def analyze_articles(
             knowledge_summary,
             settings,
             topic.name,
+            size.input_budget,
         )
         return messages
 
@@ -1163,6 +1187,7 @@ async def analyze_articles(
                 response_model=NoveltyResponse,
                 build_messages=_build_novelty_prompt,
                 timeout=settings.llm_analysis_timeout,
+                size=size,
             ),
             max_retries=settings.llm_max_retries,
         )
@@ -1230,6 +1255,7 @@ async def generate_initial_knowledge(
     """
     # See ``analyze_articles``: rebound per attempt, read after the winning call.
     fitted: list[Article] = list(articles)
+    size = await asyncio.to_thread(_request_size, settings)
 
     def _build_init_prompt() -> list[dict[str, Any]]:
         nonlocal fitted
@@ -1241,6 +1267,7 @@ async def generate_initial_knowledge(
             "",
             settings,
             topic.name,
+            size.input_budget,
         )
         return messages
 
@@ -1250,6 +1277,7 @@ async def generate_initial_knowledge(
             response_model=KnowledgeStateUpdate,
             build_messages=_build_init_prompt,
             timeout=settings.llm_knowledge_timeout,
+            size=size,
         ),
         max_retries=settings.llm_max_retries,
     )
