@@ -1,14 +1,15 @@
 """JSON API endpoints for Topic Watch (v1).
 
-Read-only API for scripting and monitoring, plus one mutation endpoint
-to trigger topic checks. Reuses existing CRUD functions and Pydantic models.
+For scripting and monitoring: read access to everything, plus creating a topic,
+enabling or disabling one, and triggering a check. Every write depends on
+verify_api_csrf. Reuses existing CRUD functions and Pydantic models.
 """
 
 import sqlite3
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.checker import CHECK_TIMEOUT_SECONDS, CheckRunFailed, run_bounded_check
 from app.config import Settings
@@ -18,14 +19,16 @@ from app.crud import (
     get_topic,
     list_check_results,
     list_findings,
-    list_topics,
+    list_topic_rows,
     max_check_result_id,
+    update_topic,
 )
 from app.database import get_db
-from app.models import KnowledgeState, Topic, TopicStatus, normalize_tag
-from app.web.csrf import verify_csrf
+from app.models import KnowledgeState, NotifyFrequency, Topic, TopicStatus, normalize_tag
+from app.web.csrf import verify_api_csrf
 from app.web.dependencies import get_db_conn, get_settings
 from app.web.findings import stored_findings
+from app.web.routers._topic_create import TopicForm, TopicRejected, create_topic_from_form
 from app.web.state import _checking_state
 
 router = APIRouter(prefix="/api/v1", tags=["api"])
@@ -78,6 +81,77 @@ class FindingsResponse(BaseModel):
     last_id: int
 
 
+class LastCheck(BaseModel):
+    """What a topic's latest check recorded."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    checked_at: datetime
+    articles_found: int
+    articles_new: int
+    has_new_info: bool
+    stage_error: str | None
+    notification_sent: bool
+    notification_error: str | None
+    notify_disposition: str | None
+
+
+class TopicRow(Topic):
+    """A listed topic, with its latest check and how many findings are unopened."""
+
+    last_check: LastCheck | None
+    unseen_count: int
+
+
+class TopicCreate(BaseModel):
+    """The Add Topic form as JSON. Unknown fields are refused, so a typo cannot be lost."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    description: str = Field(min_length=1)
+    feed_mode: str = "auto"
+    feed_urls: list[str] = Field(default_factory=list)
+    check_interval: str = ""
+    tags: list[str] = Field(default_factory=list)
+    confidence_threshold: float | None = None
+    relevance_threshold: float | None = None
+    novelty_instruction: str = ""
+    importance_threshold: int | None = None
+    mute_terms: list[str] = Field(default_factory=list)
+    search_query: str = ""
+    notify_frequency: str = NotifyFrequency.INSTANT.value
+    notify_rules: dict[str, int] = Field(default_factory=dict)
+
+    def as_form(self) -> TopicForm:
+        """The same values as the form would submit them, so one validator serves both."""
+
+        def text(value: float | None) -> str:
+            return "" if value is None else str(value)
+
+        return TopicForm(
+            name=self.name,
+            description=self.description,
+            feed_mode=self.feed_mode,
+            feed_urls="\n".join(self.feed_urls),
+            check_interval=self.check_interval,
+            tags="\n".join(self.tags),
+            confidence_threshold=text(self.confidence_threshold),
+            relevance_threshold=text(self.relevance_threshold),
+            novelty_instruction=self.novelty_instruction,
+            importance_threshold=text(self.importance_threshold),
+            mute_terms="\n".join(self.mute_terms),
+            search_query=self.search_query,
+            notify_frequency=self.notify_frequency,
+            notify_rules="\n".join(f"{tag}={level}" for tag, level in self.notify_rules.items()),
+        )
+
+
+class SetActiveRequest(BaseModel):
+    active: bool
+
+
 @router.get("/findings")
 async def api_list_findings(
     after_id: int | None = Query(default=None, ge=0, le=_SQLITE_MAX_INT),
@@ -123,8 +197,8 @@ async def api_list_topics(
     active: bool | None = None,
     tag: str | None = None,
     conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
-) -> list[Topic]:
-    """List all topics with optional filters.
+) -> list[TopicRow]:
+    """List all topics with optional filters, each with its latest check and unseen findings.
 
     ``active`` is a tri-state filter: ``true`` returns only active topics,
     ``false`` returns only inactive topics, and omitting it returns all topics.
@@ -134,7 +208,35 @@ async def api_list_topics(
     """
     if tag is not None:
         tag = normalize_tag(tag)
-    return list_topics(conn, is_active=active, tag=tag)
+    return [
+        TopicRow(
+            **row["topic"].model_dump(),
+            last_check=LastCheck.model_validate(row["last_check"]) if row["last_check"] else None,
+            unseen_count=row["unseen_count"],
+        )
+        for row in list_topic_rows(conn, is_active=active, tag=tag)
+    ]
+
+
+@router.post("/topics", status_code=201, dependencies=[Depends(verify_api_csrf)])
+async def api_create_topic(
+    request: Request,
+    body: TopicCreate,
+    background_tasks: BackgroundTasks,
+    conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
+    settings: Settings = Depends(get_settings),
+) -> Topic:
+    """Create a topic and start its initial research in the background.
+
+    422 lists what is wrong with the submission; 409 means the name is taken.
+    """
+    db_path = getattr(request.app.state, "db_path", None)
+    try:
+        return await create_topic_from_form(conn, body.as_form(), settings, background_tasks, db_path)
+    except TopicRejected as rejected:
+        if rejected.duplicate:
+            raise HTTPException(status_code=409, detail=rejected.errors[0]) from rejected
+        raise HTTPException(status_code=422, detail=rejected.errors) from rejected
 
 
 @router.get("/topics/{topic_id}")
@@ -209,7 +311,24 @@ async def api_get_knowledge(
     return knowledge
 
 
-@router.post("/topics/{topic_id}/check", dependencies=[Depends(verify_csrf)])
+@router.post("/topics/{topic_id}/active", dependencies=[Depends(verify_api_csrf)])
+async def api_set_active(
+    topic_id: int,
+    body: SetActiveRequest,
+    conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
+) -> Topic:
+    """Enable or disable a topic, like the web toggle. Repeating a request changes nothing."""
+    topic = get_topic(conn, topic_id)
+    if topic is None:
+        raise HTTPException(status_code=404, detail="Topic not found")
+    if topic.is_active != body.active:
+        topic.is_active = body.active
+        update_topic(conn, topic)
+        conn.commit()
+    return topic
+
+
+@router.post("/topics/{topic_id}/check", dependencies=[Depends(verify_api_csrf)])
 async def api_trigger_check(
     request: Request,
     topic_id: int,

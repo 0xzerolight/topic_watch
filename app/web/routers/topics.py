@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import sqlite3
+from dataclasses import asdict
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Path, Request
@@ -27,7 +28,6 @@ from app.crud import (
     count_unseen_findings,
     create_check_intents,
     create_notification_intents,
-    create_topic,
     create_webhook_intents,
     delete_topic,
     get_check_result,
@@ -55,6 +55,7 @@ from app.database import short_conn
 from app.feed_backoff import feed_backoff_until
 from app.models import (
     NOVELTY_INSTRUCTION_MAX_CHARS,
+    SEARCH_QUERY_MAX_CHARS,
     CheckIntent,
     FeedMode,
     KnowledgeRevision,
@@ -70,9 +71,14 @@ from app.web.csrf import verify_csrf
 from app.web.dependencies import get_db_conn, get_settings
 from app.web.findings import stored_findings
 from app.web.routers import background
+from app.web.routers._topic_create import TopicForm, TopicRejected, create_topic_from_form
 from app.web.routers._validation import (
     parse_importance,
+    parse_mute_terms,
+    parse_notify_frequency,
+    parse_notify_rules,
     parse_novelty_instruction,
+    parse_search_query,
     parse_threshold,
     parse_topic_name,
     validate_topic_form,
@@ -97,6 +103,7 @@ async def topic_add_form(request: Request, settings: Settings = Depends(get_sett
             "global_confidence_threshold": settings.min_confidence_threshold,
             "global_relevance_threshold": settings.min_relevance_threshold,
             "novelty_instruction_max": NOVELTY_INSTRUCTION_MAX_CHARS,
+            "search_query_max": SEARCH_QUERY_MAX_CHARS,
             "exa_enabled": settings.exa.enabled,
         },
     )
@@ -118,85 +125,49 @@ async def create_topic_handler(
     relevance_threshold: str = Form(""),
     novelty_instruction: str = Form(""),
     importance_threshold: str = Form(""),
+    mute_terms: str = Form(""),
+    search_query: str = Form(""),
+    notify_frequency: str = Form(""),
+    notify_rules: str = Form(""),
 ):
     """Create a new topic and kick off initial research in the background."""
     from app.interval import format_interval
 
-    mode, urls, parsed_interval, errors = await validate_topic_form(feed_mode, feed_urls, check_interval)
-    name = parse_topic_name(name, errors)
-    tag_list = normalize_tags(tags.splitlines())
-    conf_threshold = parse_threshold(confidence_threshold, "Confidence threshold", errors)
-    rel_threshold = parse_threshold(relevance_threshold, "Relevance threshold", errors)
-    instruction = parse_novelty_instruction(novelty_instruction, errors)
-    imp_threshold = parse_importance(importance_threshold, errors)
-
-    # Guard: a brand-new EXA topic while Exa is disabled would instantly ERROR (no source).
-    if mode == FeedMode.EXA and not settings.exa.enabled:
-        errors.append("Exa search is not enabled. Configure an Exa API key in Settings first.")
-
-    def _render_errors() -> HTMLResponse:
-        # Reuse the already-parsed interval (no re-parse) for the schedule preview.
-        formatted = format_interval(parsed_interval) if parsed_interval else ""
+    form = TopicForm(
+        name=name.strip(),
+        description=description,
+        feed_urls=feed_urls,
+        feed_mode=feed_mode,
+        check_interval=check_interval,
+        tags=tags,
+        confidence_threshold=confidence_threshold,
+        relevance_threshold=relevance_threshold,
+        novelty_instruction=novelty_instruction,
+        importance_threshold=importance_threshold,
+        mute_terms=mute_terms,
+        search_query=search_query,
+        notify_frequency=notify_frequency,
+        notify_rules=notify_rules,
+    )
+    db_path = getattr(request.app.state, "db_path", None)
+    try:
+        created = await create_topic_from_form(conn, form, settings, background_tasks, db_path)
+    except TopicRejected as rejected:
         return templates.TemplateResponse(
             request,
             "topic_add.html",
             {
-                "errors": errors,
-                "name": name,
-                "description": description,
-                "feed_urls": feed_urls,
-                "feed_mode": feed_mode,
-                "check_interval": check_interval,
-                "interval_preview": formatted,
-                "tags": tags,
-                "confidence_threshold": confidence_threshold,
-                "relevance_threshold": relevance_threshold,
-                "novelty_instruction": novelty_instruction,
-                "importance_threshold": importance_threshold,
+                **asdict(form),
+                "errors": rejected.errors,
+                "interval_preview": format_interval(rejected.interval_minutes) if rejected.interval_minutes else "",
                 "global_confidence_threshold": settings.min_confidence_threshold,
                 "global_relevance_threshold": settings.min_relevance_threshold,
                 "novelty_instruction_max": NOVELTY_INSTRUCTION_MAX_CHARS,
+                "search_query_max": SEARCH_QUERY_MAX_CHARS,
                 "exa_enabled": settings.exa.enabled,
             },
             status_code=422,
         )
-
-    if errors:
-        return _render_errors()
-
-    if get_topic_by_name(conn, name) is not None:
-        errors.append("A topic with that name already exists")
-        return _render_errors()
-
-    topic = Topic(
-        name=name,
-        description=" ".join(description.split()),
-        feed_urls=urls,
-        feed_mode=mode,
-        status=TopicStatus.RESEARCHING,
-        status_changed_at=datetime.now(UTC),
-        check_interval_minutes=parsed_interval,
-        tags=tag_list,
-        confidence_threshold=conf_threshold,
-        relevance_threshold=rel_threshold,
-        novelty_instruction=instruction,
-        importance_threshold=imp_threshold,
-    )
-    try:
-        created = create_topic(conn, topic)
-        conn.commit()
-    except sqlite3.IntegrityError:
-        # Defense-in-depth against a name race between the pre-check and INSERT.
-        conn.rollback()
-        errors.append("A topic with that name already exists")
-        return _render_errors()
-
-    assert created.id is not None
-    db_path = getattr(request.app.state, "db_path", None)
-    # The INSERT above created the row already in RESEARCHING, so this request owns
-    # the claim outright — nobody else can have seen the topic yet.
-    background_tasks.add_task(background._run_init, created.id, settings, db_path, None, claimed=True)
-
     return RedirectResponse(url=f"/topics/{created.id}", status_code=303)
 
 
@@ -904,9 +875,11 @@ async def topic_edit_form(
             # with commas and reparsing on comma split a single OPML folder such
             # as "Policy, Europe" into two tags on any unchanged save (AUG-339).
             "tags_string": "\n".join(topic.tags),
+            "notify_rules_string": "\n".join(f"{tag}={level}" for tag, level in topic.notify_rules.items()),
             "global_confidence_threshold": settings.min_confidence_threshold,
             "global_relevance_threshold": settings.min_relevance_threshold,
             "novelty_instruction_max": NOVELTY_INSTRUCTION_MAX_CHARS,
+            "search_query_max": SEARCH_QUERY_MAX_CHARS,
             "exa_enabled": settings.exa.enabled,
         },
     )
@@ -928,6 +901,10 @@ async def edit_topic_handler(
     relevance_threshold: str = Form(""),
     novelty_instruction: str = Form(""),
     importance_threshold: str = Form(""),
+    mute_terms: str = Form(""),
+    search_query: str = Form(""),
+    notify_frequency: str = Form(""),
+    notify_rules: str = Form(""),
 ):
     """Update an existing topic's name, description, feed URLs, and feed mode."""
     topic = get_topic(conn, topic_id)
@@ -943,6 +920,10 @@ async def edit_topic_handler(
     rel_threshold = parse_threshold(relevance_threshold, "Relevance threshold", errors)
     instruction = parse_novelty_instruction(novelty_instruction, errors)
     imp_threshold = parse_importance(importance_threshold, errors)
+    muted = parse_mute_terms(mute_terms, errors)
+    query = parse_search_query(search_query, errors)
+    frequency = parse_notify_frequency(notify_frequency, errors)
+    rules = parse_notify_rules(notify_rules, errors)
 
     # Guard only a CONVERSION into EXA while Exa is disabled: block turning a working
     # AUTO/MANUAL topic into a non-fetching EXA one. An already-EXA topic edits freely
@@ -970,10 +951,15 @@ async def edit_topic_handler(
                 "relevance_threshold": relevance_threshold,
                 "novelty_instruction": novelty_instruction,
                 "importance_threshold": importance_threshold,
+                "mute_terms": mute_terms,
+                "search_query": search_query,
+                "notify_frequency": notify_frequency,
+                "notify_rules": notify_rules,
                 "default_interval": settings.check_interval,
                 "global_confidence_threshold": settings.min_confidence_threshold,
                 "global_relevance_threshold": settings.min_relevance_threshold,
                 "novelty_instruction_max": NOVELTY_INSTRUCTION_MAX_CHARS,
+                "search_query_max": SEARCH_QUERY_MAX_CHARS,
                 "exa_enabled": settings.exa.enabled,
             },
             status_code=422,
@@ -1000,6 +986,10 @@ async def edit_topic_handler(
     topic.relevance_threshold = rel_threshold
     topic.novelty_instruction = instruction
     topic.importance_threshold = imp_threshold
+    topic.mute_terms = muted
+    topic.search_query = query
+    topic.notify_frequency = frequency
+    topic.notify_rules = rules
     try:
         # Configuration columns only: this snapshot is older than the DNS
         # validation above, so writing its lifecycle fields back would undo any
@@ -1008,7 +998,7 @@ async def edit_topic_handler(
         conn.commit()
     except sqlite3.IntegrityError:
         # Defense-in-depth against a name race between the check above and the
-        # UPDATE, mirroring create_topic_handler.
+        # UPDATE, mirroring create_topic_from_form.
         conn.rollback()
         errors.append("A topic with that name already exists")
         return _render_errors()
