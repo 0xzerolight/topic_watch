@@ -1817,7 +1817,10 @@ _WEBHOOK_INTENT_INSERT = """INSERT INTO pending_webhooks
      :retry_count, :max_retries, :status, :next_attempt_at, :last_error, :kind,
      :latch_value)"""
 
-_WEBHOOK_DUE = "status = 'pending' AND retry_count < max_retries AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
+_WEBHOOK_DUE = (
+    "status = 'pending' AND retry_count < max_retries AND unconfirmed_sends < ? "
+    "AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
+)
 
 
 def create_webhook_intents(conn: sqlite3.Connection, intents: list[PendingWebhook]) -> list[int]:
@@ -1853,8 +1856,9 @@ def list_pending_webhooks(conn: sqlite3.Connection) -> list[PendingWebhook]:
     """Every webhook intent still awaiting delivery, oldest first."""
     rows = conn.execute(
         "SELECT * FROM pending_webhooks "
-        "WHERE status = 'pending' AND retry_count < max_retries "
-        "ORDER BY created_at ASC, id ASC"
+        "WHERE status = 'pending' AND retry_count < max_retries AND unconfirmed_sends < ? "
+        "ORDER BY created_at ASC, id ASC",
+        (MAX_UNCONFIRMED_SENDS,),
     ).fetchall()
     return [PendingWebhook.from_row(row) for row in rows]
 
@@ -1867,7 +1871,7 @@ def list_due_webhook_intents(
     """Webhook intents eligible to be sent right now, oldest first."""
     rows = conn.execute(
         f"SELECT * FROM pending_webhooks WHERE {_WEBHOOK_DUE} ORDER BY created_at ASC, id ASC LIMIT ?",
-        (now_iso, limit),
+        (MAX_UNCONFIRMED_SENDS, now_iso, limit),
     ).fetchall()
     return [PendingWebhook.from_row(row) for row in rows]
 
@@ -1882,7 +1886,7 @@ def claim_webhook_intent(
     cursor = conn.execute(
         "UPDATE pending_webhooks SET status = 'sending', claimed_at = ?, claim_token = ? "
         f"WHERE id = ? AND {_WEBHOOK_DUE}",
-        (now_iso, claim_token, intent_id, now_iso),
+        (now_iso, claim_token, intent_id, MAX_UNCONFIRMED_SENDS, now_iso),
     )
     return cursor.rowcount == 1
 
@@ -1939,12 +1943,14 @@ def release_stale_webhook_claims(
 ) -> int:
     """Re-arm webhook intents claimed at or before ``cutoff`` (ISO string).
 
-    ``live_tokens`` excludes this process's in-flight sends from the wall-clock
-    staleness rule, exactly as in the notification twin (AUG-277).
+    Exactly as in the notification twin: the release counts an unconfirmed send, up
+    to ``MAX_UNCONFIRMED_SENDS``, and ``live_tokens`` excludes this process's
+    in-flight sends from the wall-clock staleness rule (AUG-277).
     """
     exclusion, params = _live_claim_exclusion(live_tokens)
     cursor = conn.execute(
-        "UPDATE pending_webhooks SET status = 'pending', claimed_at = NULL, claim_token = NULL "
+        "UPDATE pending_webhooks SET status = 'pending', claimed_at = NULL, claim_token = NULL, "
+        "unconfirmed_sends = unconfirmed_sends + 1 "
         f"WHERE status = 'sending' AND claimed_at IS NOT NULL AND claimed_at <= ?{exclusion}",  # noqa: S608 - placeholders only
         [cutoff, *params],
     )
@@ -1957,11 +1963,15 @@ def abandon_expired_webhooks(conn: sqlite3.Connection) -> list[PendingWebhook]:
     The URL is redacted by the caller before it reaches a log.
     """
     rows = conn.execute(
-        "SELECT * FROM pending_webhooks WHERE status = 'pending' AND retry_count >= max_retries"
+        "SELECT * FROM pending_webhooks "
+        "WHERE status = 'pending' AND (retry_count >= max_retries OR unconfirmed_sends >= ?)",
+        (MAX_UNCONFIRMED_SENDS,),
     ).fetchall()
     abandoned = [PendingWebhook.from_row(row) for row in rows]
     conn.execute(
-        "UPDATE pending_webhooks SET status = 'abandoned' WHERE status = 'pending' AND retry_count >= max_retries"
+        "UPDATE pending_webhooks SET status = 'abandoned' "
+        "WHERE status = 'pending' AND (retry_count >= max_retries OR unconfirmed_sends >= ?)",
+        (MAX_UNCONFIRMED_SENDS,),
     )
     return abandoned
 
