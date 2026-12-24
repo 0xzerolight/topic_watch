@@ -38,6 +38,8 @@ upsert_env() {
         echo "${key}=${value}" >> "$tmp"
         mv "$tmp" "$file"
     else
+        # A last line without a newline would take the new setting onto itself.
+        if [ -n "$(tail -c 1 "$file")" ]; then echo >> "$file"; fi
         echo "${key}=${value}" >> "$file"
     fi
     chmod 600 "$file"

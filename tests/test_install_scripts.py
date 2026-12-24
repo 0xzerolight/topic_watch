@@ -55,7 +55,9 @@ def setting(key, default=""):
     env_file = Path(".env")
     for row in env_file.read_text().splitlines() if env_file.exists() else []:
         if row.startswith(key + "="):
-            return row.split("=", 1)[1].strip("\"'") or default
+            value = row.split("=", 1)[1].strip()
+            quoted = re.match(r"""(["'])(.*?)\1""", value)
+            return (quoted.group(2) if quoted else re.sub(r"(^|\s+)#.*", "", value)) or default
     return default
 
 
@@ -108,7 +110,9 @@ def record_health():
     refuses_schema = image == "old" and database.exists() and database.read_text().startswith("migrated")
     if image not in flag("FAKE_UNHEALTHY").split(",") and not refuses_schema:
         port = (state / "port").read_text()
-        (state / "health").write_text(f"http://localhost:{port}/health\n")
+        address = setting("TOPIC_WATCH_BIND_ADDR", "127.0.0.1")
+        host = "localhost" if address in ("127.0.0.1", "0.0.0.0") else address
+        (state / "health").write_text(f"http://{host}:{port}/health\n")
 
 
 if name == "docker":
@@ -134,6 +138,9 @@ if name == "docker":
             # ExecStop then takes down whatever is started next.
             (state / "pending_down").touch()
         stop_container()
+    elif args[:2] == ["compose", "logs"]:
+        if (state / "running").exists():
+            print("logs of " + (state / "running").read_text())
     elif line == "compose ps -aq topic-watch":
         if (state / "running").exists():
             print("c0ffee")
@@ -277,6 +284,19 @@ class Sandbox:
             **extra,
         )
         return self._run([_PWSH, "-NoProfile", "-NonInteractive", "-Command", _PWSH_PRELUDE + command], environment)
+
+    def lan_only(self) -> None:
+        """Publish the seeded install on one LAN address, where localhost never answers."""
+        env = self.env_file.read_text()
+        self.env_file.write_text(env.replace("=0.0.0.0\n", "=192.168.1.20   # the LAN interface\n"))
+
+    def release_with_a_hardcoded_image(self) -> str:
+        """A download source whose compose file names its image, as before 1.5.0."""
+        source = self.home.parent / "old-release"
+        source.mkdir()
+        (source / "docker-compose.prod.yml").write_text(_legacy_compose())
+        (source / "docker-compose.override.example.yml").touch()
+        return str(source)
 
     def _run(
         self, command: list[str], environment: dict[str, str], stdin: str = ""
@@ -475,6 +495,18 @@ def test_install_autostart_without_a_user_systemd(host: Sandbox) -> None:
     assert "autostart" in _output(result)
     assert "Systemd service installed" not in _output(result)
     assert "Topic Watch is running!" in result.stdout
+
+
+@pytest.mark.parametrize("script", ["install.sh", "update.sh"])
+def test_env_file_without_a_final_newline(host: Sandbox, script: str) -> None:
+    """O3: an appended setting must not join the last line."""
+    host.seed_install()
+    host.env_file.write_text("TOPIC_WATCH_PORT=8123\nTZ=Europe/Berlin")
+    result = host.sh(script)
+    assert result.returncode == 0, _output(result)
+    env = host.dotenv()
+    assert env["TZ"] == "Europe/Berlin"
+    assert env["TOPIC_WATCH_IMAGE"] == _NEW
 
 
 # --- update.sh ---
