@@ -188,6 +188,17 @@ if grep -qE "^[[:space:]]*image:[[:space:]]*[\"']?${IMAGE_REPO}(:latest)?[\"']?[
     info "docker-compose.yml now takes its image from .env"
 fi
 
+# Any other image named there, such as a release tag, is the user's own choice: it
+# stays, and it decides what runs, whatever this script pulled and pinned.
+OWN_IMAGE="$(grep -E "^[[:space:]]*image:.*${IMAGE_REPO}" docker-compose.yml | grep -v TOPIC_WATCH_IMAGE | head -n 1 || true)"
+if [ -n "$OWN_IMAGE" ]; then
+    warn "docker-compose.yml names its image directly:"
+    warn "  $(echo "$OWN_IMAGE" | sed -E 's/^[[:space:]]+//')"
+    warn "That line decides which version runs, not this updater. To get updates, edit"
+    warn "${INSTALL_DIR}/docker-compose.yml and change the line to:"
+    warn "  image: \${TOPIC_WATCH_IMAGE:-${IMAGE_REPO}:latest}"
+fi
+
 # Re-pin .env to the digest just pulled, so the *next* restart (reboot,
 # systemd) reruns this specific image instead of a movable "latest" tag.
 NEW_DIGEST="$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REPO}:latest" 2>/dev/null || true)"
@@ -204,7 +215,11 @@ fi
 
 if [ "$HEALTHY" = "1" ]; then
     NEW=$(docker compose exec -T topic-watch python -c "from app import __version__; print(__version__)" </dev/null 2>/dev/null || echo "unknown")
-    info "Updated: ${CURRENT} → ${NEW}"
+    if [ -n "$OWN_IMAGE" ]; then
+        warn "Restarted version ${NEW}, the one docker-compose.yml names."
+    else
+        info "Updated: ${CURRENT} → ${NEW}"
+    fi
     info "Database backups: ${INSTALL_DIR}/data/backups/"
     exit 0
 fi

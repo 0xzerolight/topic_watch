@@ -659,8 +659,15 @@ def test_failed_update_of_a_hardcoded_compose_file_rolls_back(host: Sandbox) -> 
 def test_update_leaves_a_hand_pinned_image_line_alone(host: Sandbox) -> None:
     pinned = _legacy_compose().replace(f"{_REPO}:latest", f"{_REPO}:1.5.0")
     host.seed_install(compose=pinned)
-    host.sh("update.sh")
+    (host.state / "tag-1.5.0").write_text(_OLD)
+    result = host.sh("update.sh")
+    assert result.returncode == 0, _output(result)
     assert (host.install / "docker-compose.yml").read_text() == pinned
+    # O6: nothing was updated, so say which line holds it back and what to write there.
+    output = _output(result)
+    assert "Updated:" not in output
+    assert f"image: {_REPO}:1.5.0" in output
+    assert f"image: ${{TOPIC_WATCH_IMAGE:-{_REPO}:latest}}" in output
 
 
 def test_update_failed_pull_changes_nothing(host: Sandbox) -> None:
@@ -881,3 +888,15 @@ def test_ps1_update_waits_on_the_bind_address(host: Sandbox) -> None:
     result = host.pwsh("update.ps1")
     assert result.returncode == 0, _output(result)
     assert host.running == _NEW
+
+
+@needs_pwsh
+def test_ps1_update_leaves_a_hand_pinned_image_line_alone(host: Sandbox) -> None:
+    pinned = _legacy_compose().replace(f"{_REPO}:latest", f"{_REPO}:1.5.0")
+    host.seed_install(compose=pinned)
+    (host.state / "tag-1.5.0").write_text(_OLD)
+    result = host.pwsh("update.ps1")
+    assert result.returncode == 0, _output(result)
+    assert (host.install / "docker-compose.yml").read_text() == pinned
+    assert "Updated:" not in _output(result)
+    assert f"image: {_REPO}:1.5.0" in _output(result)

@@ -161,6 +161,19 @@ try {
         Write-Info "docker-compose.yml now takes its image from .env"
     }
 
+    # Any other image named there, such as a release tag, is the user's own choice: it
+    # stays, and it decides what runs, whatever this script pulled and pinned.
+    $ownImage = Get-Content $ComposeFile |
+        Where-Object { $_ -match "^\s*image:.*$([regex]::Escape($ImageRepo))" -and $_ -notmatch "TOPIC_WATCH_IMAGE" } |
+        Select-Object -First 1
+    if ($ownImage) {
+        Write-Warn "docker-compose.yml names its image directly:"
+        Write-Warn "  $($ownImage.Trim())"
+        Write-Warn "That line decides which version runs, not this updater. To get updates, edit"
+        Write-Warn "$ComposeFile and change the line to:"
+        Write-Warn "  image: `${TOPIC_WATCH_IMAGE:-${ImageRepo}:latest}"
+    }
+
     # Pin the digest just pulled, so the next restart reruns this specific image
     # instead of a movable "latest" tag.
     $newDigest = Get-DockerOutput @("inspect", "--format", "{{index .RepoDigests 0}}", "${ImageRepo}:latest")
@@ -175,7 +188,11 @@ try {
     Remove-Item Env:TOPIC_WATCH_IMAGE -ErrorAction SilentlyContinue
 
     if ($healthy) {
-        Write-Info "Updated: $currentVersion -> $(Get-AppVersion)"
+        if ($ownImage) {
+            Write-Warn "Restarted version $(Get-AppVersion), the one docker-compose.yml names."
+        } else {
+            Write-Info "Updated: $currentVersion -> $(Get-AppVersion)"
+        }
         Write-Info "Database backups: $(Join-Path $DataDir 'backups')"
     } else {
         # A failed update must not leave the install pointed at the new image.
