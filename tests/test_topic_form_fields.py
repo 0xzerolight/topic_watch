@@ -64,6 +64,15 @@ def _assert_stored(topic: Topic | None) -> None:
     assert topic.notify_rules == {"phone": 4, "mail": 2}
 
 
+async def test_thresholds_accept_any_step(client: httpx.AsyncClient, db_conn: sqlite3.Connection) -> None:
+    """The server stores 0.755; a step of 0.01 made the browser refuse to submit it."""
+    topic = _seed(db_conn, confidence_threshold=0.755)
+    for path in ("/topics/new", f"/topics/{topic.id}/edit"):
+        html = (await client.get(path)).text
+        for name in ("confidence_threshold", "relevance_threshold"):
+            assert re.search(rf'<input type="number" id="{name}"[^>]*min="0" max="1" step="any"', html), (path, name)
+
+
 class TestAddForm:
     async def test_blank_form_defaults_to_instant(self, client: httpx.AsyncClient) -> None:
         html = (await client.get("/topics/new")).text
