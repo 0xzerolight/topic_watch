@@ -388,11 +388,14 @@ def test_second_tab_refreshes_its_row_but_does_not_announce_again() -> None:
             shown: shown(),
             stored: stored(),
             refreshed: harness.ajaxCalls.map((c) => c.path + " " + c.config.swap),
+            // Without a source, htmx issues every refresh from <body>, where a third
+            // one replaces the second while the first is in flight.
+            fromRow: harness.ajaxCalls.every((c) => c.config.source === row && c.config.target === row),
         };
         """,
         storage={**_ENABLED, "topic-watch-last-finding-id": "7"},
     )
-    assert result == {"shown": [], "stored": "9", "refreshed": ["/topics/2/row outerHTML"]}
+    assert result == {"shown": [], "stored": "9", "refreshed": ["/topics/2/row outerHTML"], "fromRow": True}
 
 
 def test_a_backlog_becomes_one_notification() -> None:

@@ -111,7 +111,9 @@
     function refreshTopicRow(topicId) {
         var row = document.getElementById("topic-" + topicId);
         if (row && window.htmx) {
-            window.htmx.ajax("GET", "/topics/" + topicId + "/row", { target: row, swap: "outerHTML" });
+            // Without a source, htmx issues the request from <body>: every indicator on the
+            // page lights up, and of several refreshes at once only two are ever sent.
+            window.htmx.ajax("GET", "/topics/" + topicId + "/row", { source: row, target: row, swap: "outerHTML" });
         }
     }
 
