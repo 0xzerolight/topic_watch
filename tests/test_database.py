@@ -544,49 +544,6 @@ class TestCheckResultCRUD:
         results = list_check_results(db_conn, topic.id)
         assert len(results) == 2
 
-    def test_update_delivery_outcome(self, db_conn: sqlite3.Connection) -> None:
-        """update_check_result_delivery records the post-send delivery outcome
-        onto an already-created CheckResult row (OVH-066)."""
-        from app.crud import update_check_result_delivery
-
-        topic = create_topic(db_conn, Topic(name="CRDelivery", description="desc"))
-        db_conn.commit()
-
-        created = create_check_result(
-            db_conn,
-            CheckResult(topic_id=topic.id, has_new_info=True),
-        )
-        db_conn.commit()
-        assert created.id is not None
-        # Created before the send: delivery fields default to "not sent".
-        assert get_check_result(db_conn, created.id).notification_sent is False
-
-        update_check_result_delivery(
-            db_conn,
-            created.id,
-            notification_sent=True,
-            notification_error=None,
-        )
-        db_conn.commit()
-
-        refreshed = get_check_result(db_conn, created.id)
-        assert refreshed is not None
-        assert refreshed.notification_sent is True
-        assert refreshed.notification_error is None
-
-        # And a failure outcome is recorded too.
-        update_check_result_delivery(
-            db_conn,
-            created.id,
-            notification_sent=False,
-            notification_error="Delivery failed",
-        )
-        db_conn.commit()
-        refreshed = get_check_result(db_conn, created.id)
-        assert refreshed is not None
-        assert refreshed.notification_sent is False
-        assert refreshed.notification_error == "Delivery failed"
-
     def test_ordered_newest_first(self, db_conn: sqlite3.Connection) -> None:
         topic = create_topic(db_conn, Topic(name="CROrder", description="desc"))
         db_conn.commit()
@@ -2143,6 +2100,20 @@ class TestGetDashboardStats:
 
         stats = get_dashboard_stats(db_conn)
         assert stats.last_notification_at == delivered
+
+    def test_last_notified_sees_a_webhook_delivery(self, db_conn: sqlite3.Connection) -> None:
+        """A webhook is the only channel some setups have; it was still notified."""
+        from app.crud import create_pending_webhook, get_dashboard_stats
+
+        topic = create_topic(db_conn, Topic(name="Hooked", description="d", status=TopicStatus.READY))
+        hook_id = create_pending_webhook(db_conn, topic.id, "https://h.example/x", {})
+        db_conn.execute(
+            "UPDATE pending_webhooks SET status = 'sent', delivered_at = '2026-05-01T12:00:00+00:00' WHERE id = ?",
+            (hook_id,),
+        )
+        db_conn.commit()
+
+        assert get_dashboard_stats(db_conn).last_notification_at == datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
 
     def test_24h_window_excludes_25h_old_check(self, db_conn: sqlite3.Connection) -> None:
         """OVH-021: a 25h-old check must be excluded from the 24h window.

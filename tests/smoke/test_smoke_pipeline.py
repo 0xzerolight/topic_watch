@@ -192,8 +192,8 @@ async def test_initialize_then_check_pipeline(db_conn: sqlite3.Connection, db_pa
         _inject_transport(_build_transport(check_entries)),
         stub_llm_boundary(novelty=novelty),
         patch(
-            "app.checker.deliver_notification_intents",
-            new=AsyncMock(return_value=[NotificationDelivery(url="json://localhost", ok=True)]),
+            "app.checker.send_single_notification",
+            new=AsyncMock(return_value=NotificationDelivery(url="json://localhost", ok=True)),
         ) as mock_notify,
         patch("app.checker.deliver_webhook_intents", new=AsyncMock(return_value=0)),
     ):

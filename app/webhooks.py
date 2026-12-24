@@ -28,6 +28,7 @@ from app.crud import (
     apply_webhook_outcome,
     claim_webhook_intent,
     list_due_webhook_intents,
+    refresh_check_delivery,
     release_stale_webhook_claims,
 )
 from app.database import short_conn
@@ -313,6 +314,8 @@ async def _send_claimed_webhook_intent(
                 next_attempt_at=due,
                 terminal=not outcome.retryable,
             )
+            if applied:
+                refresh_check_delivery(apply_conn, intent.check_result_id)
             apply_conn.commit()
         if not applied:
             logger.warning("Late apply for webhook intent id=%d ignored: the claim is no longer ours", intent_id)
@@ -337,14 +340,15 @@ async def _send_claimed_webhook_intent(
         sent = outcome is not None and outcome.ok
         try:
             with short_conn(conn, db_path) as apply_conn:
-                apply_webhook_outcome(
+                if apply_webhook_outcome(
                     apply_conn,
                     intent_id,
                     claim_token,
                     sent=sent,
                     error=type(exc).__name__,
                     next_attempt_at=None if sent else next_attempt_at(intent.retry_count),
-                )
+                ):
+                    refresh_check_delivery(apply_conn, intent.check_result_id)
                 apply_conn.commit()
         except Exception:
             # The database is what failed; leave the claim to the stale release
@@ -447,6 +451,7 @@ async def _drain_webhook_intents(
                 redact_url(item.url),
                 item.created_at.isoformat(),
             )
+            refresh_check_delivery(snapshot, item.check_result_id)
         snapshot.commit()
         pending = list_due_webhook_intents(snapshot, to_db_utc(now), _RETRY_DRAIN_LIMIT)
 

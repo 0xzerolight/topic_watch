@@ -17,6 +17,7 @@ from app.checker import (
     CheckRunFailed,
     check_all_topics,
     check_topic,
+    deliver_notification_intents,
     retry_pending_check_intents,
     retry_pending_notifications,
     run_bounded_check,
@@ -75,14 +76,21 @@ def _make_settings(**overrides) -> Settings:
     return Settings(**defaults)
 
 
-def _per_url_mock(*, ok: bool, error: str | None = None, url: str = "json://localhost") -> AsyncMock:
-    """AsyncMock for app.checker.deliver_notification_intents returning one outcome.
+def _per_url_mock(*, ok: bool, error: str | None = None) -> AsyncMock:
+    """AsyncMock for app.checker.deliver_notification_intents where every target answers the same.
 
-    Delivery is per-target (OVH-039); this mirrors the single-URL default settings
-    used across these tests. Patching at the deliver-intents seam leaves the intent
-    rows themselves untouched, which is what the pipeline tests care about.
+    Only the send is faked: the claim and the apply run for real, because the check's
+    delivery columns are derived from the intent rows they write.
     """
-    return AsyncMock(return_value=[NotificationDelivery(url=url, ok=ok, error=error)])
+
+    async def _send(title: str, body: str, url: str, timeout_s: float) -> NotificationDelivery:
+        return NotificationDelivery(url=url, ok=ok, error=error)
+
+    async def _deliver(*args, **kwargs) -> list[NotificationDelivery]:
+        with patch("app.checker.send_single_notification", side_effect=_send):
+            return await deliver_notification_intents(*args, **kwargs)
+
+    return AsyncMock(side_effect=_deliver)
 
 
 async def _ok_send(title: str, body: str, url: str, timeout_s: float) -> NotificationDelivery:

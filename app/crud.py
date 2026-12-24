@@ -10,6 +10,7 @@ import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
+from app.log_redaction import redact_url
 from app.models import (
     DELIVERY_MAX_RETRIES,
     Article,
@@ -17,6 +18,7 @@ from app.models import (
     CheckIntentStatus,
     CheckResult,
     DashboardStats,
+    DeliveryStatus,
     FeedHealth,
     KnowledgeRevision,
     KnowledgeState,
@@ -959,23 +961,53 @@ def create_check_result(conn: sqlite3.Connection, result: CheckResult) -> CheckR
     return result
 
 
-def update_check_result_delivery(
-    conn: sqlite3.Connection,
-    check_result_id: int,
-    *,
-    notification_sent: bool,
-    notification_error: str | None,
-) -> None:
-    """Record the post-send delivery outcome on an existing check_result row.
+def refresh_check_delivery(conn: sqlite3.Connection, check_result_id: int | None) -> None:
+    """Rewrite a check's delivery columns from its delivery intents. Does NOT commit.
 
-    The CheckResult is created and committed *before* the irreversible network
-    sends (OVH-066/OVH-101); this updates only the delivery-outcome columns
-    afterwards so the durable novelty state never depends on a send succeeding.
-    The caller commits.
+    The intents are the truth; ``notification_sent`` / ``notification_error`` are a
+    copy the history page still has after retention prunes the ledger. Call this in
+    every transaction that changes the status of an intent, so a retry that lands an
+    hour later, a manual resend and a webhook-only setup all read correctly
+    (they used to keep whatever the first Apprise attempt left behind).
+
+    A resend adds newer rows beside the old ones, so only the newest intent per
+    target counts. ``None`` and a check without intents are no-ops. Heartbeat
+    messages carry the id of the check that triggered them but say nothing about
+    its findings, hence the ``kind`` filter.
+
+    The disposition moves from ``pending`` to ``sent`` when every target has
+    delivered. ``pending_knowledge_stale`` keeps its value: it records what happened
+    to the knowledge, which a delivery does not change.
     """
+    if check_result_id is None:
+        return
+    rows = conn.execute(
+        """SELECT url, status, last_error FROM pending_notifications
+            WHERE id IN (SELECT MAX(id) FROM pending_notifications
+                          WHERE check_result_id = :check_id AND kind = :kind GROUP BY url)
+           UNION ALL
+           SELECT url, status, last_error FROM pending_webhooks
+            WHERE id IN (SELECT MAX(id) FROM pending_webhooks WHERE check_result_id = :check_id GROUP BY url)""",
+        {"check_id": check_result_id, "kind": NotificationKind.NOVELTY.value},
+    ).fetchall()
+    if not rows:
+        return
+    unsent = [row for row in rows if row["status"] != DeliveryStatus.SENT]
+    # Redacted: the column is shown in the UI, the API and the exports. A row with no
+    # error yet is still waiting for its first attempt, which is not a failure.
+    failures = [
+        f"{redact_url(row['url'] or '')}: {row['last_error'] or 'delivery failed'}"
+        for row in unsent
+        if row["last_error"] or row["status"] == DeliveryStatus.ABANDONED
+    ]
     conn.execute(
-        "UPDATE check_results SET notification_sent = ?, notification_error = ? WHERE id = ?",
-        (int(notification_sent), notification_error, check_result_id),
+        """UPDATE check_results
+              SET notification_sent = :sent,
+                  notification_error = :error,
+                  notify_disposition = CASE WHEN :sent AND notify_disposition = 'pending' THEN 'sent'
+                                            ELSE notify_disposition END
+            WHERE id = :check_id""",
+        {"check_id": check_result_id, "sent": int(not unsent), "error": "; ".join(failures) or None},
     )
 
 
@@ -1282,6 +1314,19 @@ def apply_notification_outcome(
         "status = CASE WHEN retry_count + 1 >= max_retries THEN 'abandoned' ELSE 'pending' END "
         "WHERE id = ? AND claim_token = ? AND status = 'sending'",
         (error, next_attempt_at, intent_id, claim_token),
+    )
+    return cursor.rowcount == 1
+
+
+def note_unconfirmed_send(conn: sqlite3.Connection, intent_id: int, claim_token: str, error: str) -> bool:
+    """Say why a claimed intent has no outcome yet, leaving the claim in place.
+
+    Fenced like the applies. The row stays 'sending' until the stale release, and
+    this is what the check's history shows meanwhile.
+    """
+    cursor = conn.execute(
+        "UPDATE pending_notifications SET last_error = ? WHERE id = ? AND claim_token = ? AND status = 'sending'",
+        (error, intent_id, claim_token),
     )
     return cursor.rowcount == 1
 
@@ -1998,6 +2043,8 @@ def get_dashboard_stats(conn: sqlite3.Connection) -> DashboardStats:
                 SELECT MAX(checked_at) AS stamp FROM check_results WHERE notification_sent = 1
                 UNION ALL
                 SELECT MAX(delivered_at) FROM pending_notifications WHERE status = 'sent'
+                UNION ALL
+                SELECT MAX(delivered_at) FROM pending_webhooks WHERE status = 'sent'
             )) AS last_notification_at
         """
     ).fetchone()

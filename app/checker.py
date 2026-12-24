@@ -50,12 +50,13 @@ from app.crud import (
     mark_articles_alerted,
     mark_articles_processed,
     max_check_result_id,
+    note_unconfirmed_send,
     record_article_analysis_failure,
+    refresh_check_delivery,
     release_stale_check_intent_claims,
     release_stale_notification_claims,
     revoke_heartbeat_intents,
     topic_generation_matches,
-    update_check_result_delivery,
     update_topic_init_status,
 )
 from app.database import get_db, short_conn
@@ -746,15 +747,7 @@ async def _check_topic_inner(
     # a message delivered here and one delivered three cycles later go through
     # exactly one code path.
     if intents or webhook_intents:
-        deliveries = await deliver_notification_intents(intents, settings, db_path)
-        # True only when every target this check owed actually delivered. A
-        # timed-out target is not a success: its outcome is unknown.
-        result.notification_sent = bool(deliveries) and all(d.ok for d in deliveries)
-        failed = [d for d in deliveries if not d.ok]
-        if failed:
-            # Surface the aggregated reason without leaking a raw URL.
-            result.notification_error = _summarize_delivery_failures(failed)
-
+        await deliver_notification_intents(intents, settings, db_path)
         try:
             await deliver_webhook_intents(webhook_intents, settings, db_path)
         except Exception:
@@ -764,16 +757,15 @@ async def _check_topic_inner(
                 exc_info=True,
             )
 
-        # --- C4: record the post-send delivery outcome onto the committed row.
+        # --- C4: every apply above already refreshed the committed row's delivery
+        # columns (``refresh_check_delivery``); read them back for the caller.
         if result.id is not None:
             with get_db(db_path) as conn:
-                update_check_result_delivery(
-                    conn,
-                    result.id,
-                    notification_sent=result.notification_sent,
-                    notification_error=result.notification_error,
-                )
-                conn.commit()
+                stored = get_check_result(conn, result.id)
+            if stored is not None:
+                result.notification_sent = stored.notification_sent
+                result.notification_error = stored.notification_error
+                result.notify_disposition = stored.notify_disposition
 
     # Reaching analysis proves the sources are alive: clear any outstanding
     # Silence Heartbeat (and announce the recovery once). The CheckResult was
@@ -1064,6 +1056,7 @@ async def _deliver_one_notification_intent(
                 error="intent has no target URL",
                 terminal=True,
             )
+            refresh_check_delivery(apply_conn, intent.check_result_id)
             apply_conn.commit()
         return None
 
@@ -1100,6 +1093,10 @@ async def _send_claimed_notification_intent(
                 "Notification intent id=%d left in flight after its deadline; outcome unknown",
                 intent_id,
             )
+            with short_conn(conn, db_path) as note_conn:
+                if note_unconfirmed_send(note_conn, intent_id, claim_token, delivery.error or "timed out"):
+                    refresh_check_delivery(note_conn, intent.check_result_id)
+                note_conn.commit()
             return delivery
 
         terminal = (delivery.error or "") in _TERMINAL_DELIVERY_ERRORS
@@ -1114,6 +1111,8 @@ async def _send_claimed_notification_intent(
                 next_attempt_at=due,
                 terminal=terminal,
             )
+            if applied:
+                refresh_check_delivery(apply_conn, intent.check_result_id)
             apply_conn.commit()
         if not applied:
             logger.warning("Late apply for notification intent id=%d ignored: the claim is no longer ours", intent_id)
@@ -1139,14 +1138,15 @@ async def _send_claimed_notification_intent(
         sent = delivery is not None and delivery.ok
         try:
             with short_conn(conn, db_path) as apply_conn:
-                apply_notification_outcome(
+                if apply_notification_outcome(
                     apply_conn,
                     intent_id,
                     claim_token,
                     sent=sent,
                     error=type(exc).__name__,
                     next_attempt_at=None if sent else next_attempt_at(intent.retry_count),
-                )
+                ):
+                    refresh_check_delivery(apply_conn, intent.check_result_id)
                 apply_conn.commit()
         except Exception:
             # The database is what failed; leave the claim to the stale release
@@ -1254,6 +1254,7 @@ async def _drain_notification_intents(
                 item.title,
                 item.created_at.isoformat(),
             )
+            refresh_check_delivery(snapshot, item.check_result_id)
         snapshot.commit()
         pending = list_due_notification_intents(snapshot, to_db_utc(now), _RETRY_DRAIN_LIMIT)
 
