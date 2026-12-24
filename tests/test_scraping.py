@@ -3566,3 +3566,38 @@ class TestNotAFeed:
             result = await fetch_feed_outcome("https://example.com/feed", client)
 
         assert result.status is FetchStatus.EMPTY
+
+
+class TestDeclaredCharset:
+    """F-B4: a page may name its encoding only in its own ``<meta>`` tag."""
+
+    _TEXT = "Новое исследование показало рост числа пользователей. " * 8
+
+    async def _extract(self, meta: str, body: bytes, content_type: str = "text/html") -> str:
+        page = b"<html><head>" + meta.encode() + b"</head><body><article><p>" + body + b"</p></article></body></html>"
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, content=page, headers={"Content-Type": content_type})
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await extract_article_content("https://example.com/a", client=client)
+
+    @pytest.mark.parametrize(
+        "meta",
+        [
+            '<meta charset="windows-1251">',
+            "<META content='text/html; charset=windows-1251' http-equiv=Content-Type>",
+        ],
+    )
+    async def test_the_meta_charset_decodes_the_page(self, meta: str) -> None:
+        assert "Новое исследование" in await self._extract(meta, self._TEXT.encode("windows-1251"))
+
+    async def test_a_header_charset_outranks_the_meta_tag(self) -> None:
+        content = await self._extract(
+            '<meta charset="windows-1251">', self._TEXT.encode(), content_type="text/html; charset=utf-8"
+        )
+        assert "Новое исследование" in content
+
+    @pytest.mark.parametrize("label", ["no-such-codec", "zlib", "utf-16"])
+    async def test_an_unusable_label_leaves_the_default(self, label: str) -> None:
+        """A label read as ASCII cannot be UTF-16, and zlib is a codec but not a text encoding."""
+        assert "Новое исследование" in await self._extract(f'<meta charset="{label}">', self._TEXT.encode())

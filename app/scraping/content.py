@@ -6,6 +6,7 @@ using trafilatura. Falls back to RSS summary when extraction fails.
 
 import asyncio
 import logging
+import re
 from typing import cast
 
 import httpx
@@ -18,6 +19,26 @@ logger = logging.getLogger(__name__)
 
 _ARTICLE_FETCH_TIMEOUT = 20.0
 _DEFAULT_MAX_CONTENT_LENGTH = 5000
+
+# Where a page may declare its own encoding. HTML asks for it in the first 1024
+# bytes; real pages overshoot that a little.
+_META_SCAN_BYTES = 4096
+_META_CHARSET_RE = re.compile(rb"""<meta\b[^<>]*\bcharset\s*=\s*["']?\s*([\w:.-]+)""", re.IGNORECASE)
+
+
+def _declared_charset(body: bytes) -> str | None:
+    """The usable text encoding a page's ``<meta>`` tag names, or None."""
+    match = _META_CHARSET_RE.search(body, 0, _META_SCAN_BYTES)
+    if match is None:
+        return None
+    label = match.group(1).decode("ascii", errors="replace")
+    # The tag itself was read as ASCII, so a charset that cannot read ASCII back is
+    # a wrong label (UTF-16), an unknown one, or a codec that is not a text
+    # encoding at all (zlib).
+    try:
+        return label if b"<".decode(label) == "<" else None
+    except (LookupError, UnicodeError):
+        return None
 
 
 def _truncate(text: str, max_length: int) -> str:
@@ -52,6 +73,8 @@ async def _fetch_html(
             try:
                 response = await safe_get(client, url)
                 response.raise_for_status()
+                if response.charset_encoding is None and (charset := _declared_charset(response.content)):
+                    response.encoding = charset
                 return response.text
             except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
                 is_server_error = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500
