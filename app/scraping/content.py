@@ -5,6 +5,7 @@ using trafilatura. Falls back to RSS summary when extraction fails.
 """
 
 import asyncio
+import codecs
 import logging
 import re
 from typing import cast
@@ -25,6 +26,16 @@ _DEFAULT_MAX_CONTENT_LENGTH = 5000
 # bytes; real pages overshoot that a little.
 _META_SCAN_BYTES = 4096
 _META_CHARSET_RE = re.compile(rb"""<meta\b[^<>]*\bcharset\s*=\s*["']?\s*([\w:.-]+)""", re.IGNORECASE)
+
+
+def _charset_override(response: httpx.Response) -> str | None:
+    """The encoding to read a page in instead of what httpx picks from its header, or None.
+
+    A byte order mark outranks both labels, and the header outranks the ``<meta>`` tag.
+    """
+    if response.content.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    return _declared_charset(response.content) if response.charset_encoding is None else None
 
 
 def _declared_charset(body: bytes) -> str | None:
@@ -74,7 +85,7 @@ async def _fetch_html(
             try:
                 response = await safe_get(client, url)
                 response.raise_for_status()
-                if response.charset_encoding is None and (charset := _declared_charset(response.content)):
+                if charset := _charset_override(response):
                     response.encoding = charset
                 return response.text
             except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:

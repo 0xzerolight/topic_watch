@@ -17,7 +17,7 @@ from app.config import LLMSettings, Settings
 from app.crud import create_article, create_topic, list_articles_for_topic, upsert_feed_health_failure
 from app.models import Article, FeedHealth, FeedMode, Topic, TopicStatus
 from app.scraping import fetch_new_articles_for_topic, published_cutoff
-from app.scraping.content import _truncate, extract_article_content
+from app.scraping.content import _fetch_html, _truncate, extract_article_content
 from app.scraping.providers import GoogleNewsProvider
 from app.scraping.rss import (
     FeedEntry,
@@ -3579,6 +3579,17 @@ class TestDeclaredCharset:
     )
     async def test_the_meta_charset_decodes_the_page(self, meta: str) -> None:
         assert "Новое исследование" in await self._extract(meta, self._TEXT.encode("windows-1251"))
+
+    @pytest.mark.parametrize("content_type", ["text/html", "text/html; charset=windows-1251"])
+    async def test_a_byte_order_mark_outranks_every_label(self, content_type: str) -> None:
+        page = f'<html><head><meta charset="windows-1251"></head><body><p>{self._TEXT}</p></body></html>'
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, content=page.encode("utf-8-sig"), headers={"Content-Type": content_type}
+            )
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            assert await _fetch_html("https://example.com/a", client) == page
 
     async def test_a_header_charset_outranks_the_meta_tag(self) -> None:
         content = await self._extract(
