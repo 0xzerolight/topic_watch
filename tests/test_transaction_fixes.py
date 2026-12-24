@@ -113,42 +113,16 @@ def _make_article(**overrides) -> Article:
 
 
 @pytest.fixture
-def mem_conn():
-    """Provide an in-memory SQLite connection with the topics schema.
+def mem_conn(db_path: Path):
+    """Provide a connection to a migration-built database.
 
-    The topics table is hand-written here, not built by the migrations. A
-    migration that adds a topics column ``create_topic`` inserts must add it to
-    this table too, or every test using this fixture fails on the INSERT.
+    Built by ``init_db`` like ``db_conn``, so a migration that adds a topics
+    column needs no edit here. Kept separate for ``check_same_thread=False``.
     """
-    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    database.init_db(db_path)
+    conn = sqlite3.connect(str(db_path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS topics (
-            id INTEGER PRIMARY KEY,
-            name TEXT NOT NULL UNIQUE,
-            description TEXT NOT NULL,
-            feed_urls TEXT NOT NULL DEFAULT '[]',
-            feed_mode TEXT NOT NULL DEFAULT 'auto',
-            created_at TEXT NOT NULL,
-            status_changed_at TEXT DEFAULT NULL,
-            is_active INTEGER NOT NULL DEFAULT 1,
-            status TEXT NOT NULL DEFAULT 'researching',
-            error_message TEXT,
-            check_interval_hours INTEGER,
-            check_interval_minutes INTEGER,
-            tags TEXT NOT NULL DEFAULT '[]',
-            confidence_threshold REAL DEFAULT NULL,
-            relevance_threshold REAL DEFAULT NULL,
-            novelty_instruction TEXT DEFAULT NULL,
-            importance_threshold INTEGER DEFAULT NULL,
-            init_attempts INTEGER NOT NULL DEFAULT 0,
-            generation TEXT NOT NULL DEFAULT ''
-        );
-        """
-    )
-    conn.commit()
     yield conn
     conn.close()
 
