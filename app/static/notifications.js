@@ -137,7 +137,8 @@
             refreshTopicRow(finding.topic_id);
         });
 
-        var fresh = data.findings.filter(function (finding) { return finding.id > announced; });
+        // A digest finding is reported by its topic's digest, not by an alert of its own.
+        var fresh = data.findings.filter(function (finding) { return finding.id > announced && !finding.digest; });
         if (fresh.length > FINDINGS_BURST) {
             show("Topic Watch", fresh.length + " new findings", { url: "/", tag: "findings-" + data.last_id });
             return;

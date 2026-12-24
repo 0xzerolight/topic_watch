@@ -118,10 +118,11 @@ class TestFeedContent:
         assert "PRIVATE" not in body
         assert "tok-1" not in body
 
-    async def test_same_gate_as_findings_and_this_topic_only(self, client, db_conn, topic) -> None:
+    async def test_same_gate_as_the_unseen_badge_and_this_topic_only(self, client, db_conn, topic) -> None:
         other = crud.create_topic(db_conn, Topic(name="Other", description="d", status=TopicStatus.READY))
         _finding(db_conn, other, summary="other topic")
         _finding(db_conn, topic, summary="muted", disposition=NotifyDisposition.SUPPRESSED_IMPORTANCE)
+        _finding(db_conn, topic, summary="queued", disposition=NotifyDisposition.DIGEST_QUEUED)
         _finding(db_conn, topic, summary="kept")
         assert [e.findtext("a:title", namespaces=NS) for e in await _entries(client)] == ["kept"]
 

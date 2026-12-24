@@ -398,6 +398,28 @@ def test_second_tab_refreshes_its_row_but_does_not_announce_again() -> None:
     assert result == {"shown": [], "stored": "9", "refreshed": ["/topics/2/row outerHTML"], "fromRow": True}
 
 
+def test_a_digest_finding_refreshes_its_row_without_an_alert() -> None:
+    """Digest findings asked not to interrupt; they do not count toward a burst either."""
+    result = _poll_scenario(
+        """
+        const row = harness.document.createElement("tr");
+        row.id = "topic-2";
+        harness.document.body.appendChild(row);
+        harness.loadScript(NOTIFICATIONS_JS);
+        const digest = (id) => ({ ...finding(id, 2), digest: true });
+        harness.respondWith(page(11, digest(8), digest(9), finding(10, 1), digest(11)));
+        await poll();
+        result = { shown: shown(), stored: stored(), refreshed: harness.ajaxCalls.map((c) => c.path) };
+        """,
+        storage={**_ENABLED, "topic-watch-last-finding-id": "7"},
+    )
+    assert result == {
+        "shown": ["New Info: Topic 1|News 10|finding-10"],
+        "stored": "11",
+        "refreshed": ["/topics/2/row"],
+    }
+
+
 def test_a_backlog_becomes_one_notification() -> None:
     result = _poll_scenario(
         """

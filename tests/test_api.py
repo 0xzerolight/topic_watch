@@ -365,6 +365,7 @@ class TestAPIFindings:
                     "confidence": 0.9,
                     "relevance": 0.8,
                     "importance": 4,
+                    "digest": False,
                 }
             ],
             "last_id": check.id,
@@ -384,6 +385,23 @@ class TestAPIFindings:
         db_conn.commit()
 
         assert [f["id"] for f in client.get("/api/v1/findings").json()["findings"]] == listed
+
+    def test_a_digest_finding_is_listed_before_its_digest(
+        self, client: TestClient, db_conn: sqlite3.Connection
+    ) -> None:
+        """Once the digest is out, the finding's id is below the cursor of every client."""
+        topic = _seed_topic(db_conn)
+        queued = self._finding(db_conn, topic.id, notify_disposition="digest_queued")
+        digested = self._finding(db_conn, topic.id, notify_disposition="digested")
+        instant = self._finding(db_conn, topic.id)
+
+        for query in ("", "?after_id=0"):
+            findings = client.get(f"/api/v1/findings{query}").json()["findings"]
+            assert [(f["id"], f["digest"]) for f in findings] == [
+                (queued.id, True),
+                (digested.id, True),
+                (instant.id, False),
+            ]
 
     def test_cursor_walks_every_finding_once(self, client: TestClient, db_conn: sqlite3.Connection) -> None:
         first_topic, second_topic = _seed_topic(db_conn, "One"), _seed_topic(db_conn, "Two")
