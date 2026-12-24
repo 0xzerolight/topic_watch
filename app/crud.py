@@ -700,6 +700,22 @@ def delete_old_articles(conn: sqlite3.Connection, retention_days: int) -> int:
     return cursor.rowcount
 
 
+def clear_old_quiet_llm_responses(conn: sqlite3.Connection, retention_days: int) -> int:
+    """Drop the stored model answer from old checks that found nothing. Returns rows changed.
+
+    Those answers are the bulk of a long-lived database and only matter while the
+    articles they judged still exist. The rows stay: check history, token totals and
+    the heartbeat streak all read them. Checks with new information keep their answer,
+    which is the finding itself.
+    """
+    cutoff = to_db_utc(datetime.now(UTC) - timedelta(days=retention_days))
+    return conn.execute(
+        "UPDATE check_results SET llm_response = NULL"
+        " WHERE checked_at < ? AND has_new_info = 0 AND llm_response IS NOT NULL",
+        (cutoff,),
+    ).rowcount
+
+
 # --- KnowledgeState CRUD ---
 
 
@@ -1779,6 +1795,23 @@ def list_all_feed_health(conn: sqlite3.Connection) -> list[FeedHealth]:
     return [FeedHealth.from_row(row) for row in rows]
 
 
+def delete_orphaned_feed_health(conn: sqlite3.Connection, owned_urls: set[str], idle_days: int) -> int:
+    """Prune health rows for feeds no topic uses and nothing has fetched lately. Returns rows removed.
+
+    ``feed_health`` has no topic column (see ``topic_owned_feed_urls``), so a removed
+    feed, a renamed AUTO query or a deleted topic each leave a row behind for good.
+    The idle window keeps the history of a feed the user takes out and puts back.
+    """
+    cutoff = to_db_utc(datetime.now(UTC) - timedelta(days=idle_days))
+    idle = conn.execute(
+        "SELECT feed_url FROM feed_health WHERE MAX(COALESCE(last_success_at, ''), COALESCE(last_error_at, '')) < ?",
+        (cutoff,),
+    ).fetchall()
+    orphaned = [(row["feed_url"],) for row in idle if row["feed_url"] not in owned_urls]
+    conn.executemany("DELETE FROM feed_health WHERE feed_url = ?", orphaned)
+    return len(orphaned)
+
+
 # --- NEW topic CRUD ---
 
 
@@ -1934,21 +1967,65 @@ def get_all_topic_names(conn: sqlite3.Connection) -> set[str]:
     return {row[0] for row in rows}
 
 
+# --- Diagnostics ---
+
+
+def get_check_diagnostics(conn: sqlite3.Connection) -> dict:
+    """Last check time, plus the last 24 hours' failure stages and dispositions.
+
+    A ``stage_error`` is ``<stage>: <exception text>``. Only the stage is returned:
+    the text can quote a URL or a provider response, and ``doctor`` output is pasted
+    into public bug reports.
+    """
+    day_ago = to_db_utc(datetime.now(UTC) - timedelta(days=1))
+    last = conn.execute("SELECT MAX(checked_at) FROM check_results").fetchone()[0]
+    stages = conn.execute(
+        """SELECT substr(stage_error, 1, instr(stage_error || ':', ':') - 1) AS label, COUNT(*) AS n
+           FROM check_results WHERE checked_at >= ? AND stage_error IS NOT NULL
+           GROUP BY label ORDER BY n DESC, label""",
+        (day_ago,),
+    ).fetchall()
+    dispositions = conn.execute(
+        """SELECT notify_disposition AS label, COUNT(*) AS n
+           FROM check_results WHERE checked_at >= ? AND notify_disposition IS NOT NULL
+           GROUP BY label ORDER BY n DESC, label""",
+        (day_ago,),
+    ).fetchall()
+    return {
+        "last_checked_at": last,
+        "stage_errors": {row["label"]: row["n"] for row in stages},
+        "dispositions": {row["label"]: row["n"] for row in dispositions},
+    }
+
+
+def count_deliveries_by_status(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
+    """Delivery-intent counts per status, for notifications and webhooks."""
+    return {
+        "notifications": dict(
+            conn.execute("SELECT status, COUNT(*) FROM pending_notifications GROUP BY status").fetchall()
+        ),
+        "webhooks": dict(conn.execute("SELECT status, COUNT(*) FROM pending_webhooks GROUP BY status").fetchall()),
+    }
+
+
 # --- Dashboard Stats ---
 
 
 def get_dashboard_stats(conn: sqlite3.Connection) -> DashboardStats:
     """Get aggregate statistics for the dashboard."""
+    # A canonical bound against the bare column, so idx_check_results_checked_at
+    # (m031) answers the 24-hour counts; see ``_DELETE_OLD_ARTICLES_SQL``.
+    day_ago = to_db_utc(datetime.now(UTC) - timedelta(days=1))
     row = conn.execute(
         """
         SELECT
             (SELECT COUNT(*) FROM topics) AS total_topics,
             (SELECT COUNT(*) FROM topics WHERE is_active = 1) AS active_topics,
             (SELECT COUNT(*) FROM check_results
-             WHERE datetime(checked_at) >= datetime('now', '-1 day')) AS checks_24h,
+             WHERE checked_at >= :day_ago) AS checks_24h,
             (SELECT COUNT(*) FROM check_results) AS checks_total,
             (SELECT COUNT(*) FROM check_results
-             WHERE has_new_info = 1 AND datetime(checked_at) >= datetime('now', '-1 day')) AS new_info_24h,
+             WHERE has_new_info = 1 AND checked_at >= :day_ago) AS new_info_24h,
             (SELECT COUNT(*) FROM check_results WHERE has_new_info = 1) AS new_info_total,
             -- "Last notified" means the most recent alert of ANY kind that actually
             -- left. The delivery ledger is the truthful source: heartbeat outage and
@@ -1961,7 +2038,8 @@ def get_dashboard_stats(conn: sqlite3.Connection) -> DashboardStats:
                 UNION ALL
                 SELECT MAX(delivered_at) FROM pending_notifications WHERE status = 'sent'
             )) AS last_notification_at
-        """
+        """,
+        {"day_ago": day_ago},
     ).fetchone()
     assert row is not None
     last_notif = None

@@ -308,6 +308,60 @@ class TestUvicornLoggersJSON:
         assert lg.propagate is False
 
 
+class TestQuietThirdPartyLines:
+    """Lines that leak secrets (httpx) or drown the log (health probes)."""
+
+    @pytest.fixture(autouse=True)
+    def reset_loggers(self):
+        """Give each test loggers no import has already configured, then restore them."""
+        saved = []
+        for name in ("httpx", "uvicorn.access"):
+            lg = logging.getLogger(name)
+            saved.append((lg, lg.level, lg.filters[:]))
+            lg.setLevel(logging.NOTSET)
+            lg.filters = []
+        yield
+        for lg, level, filters in saved:
+            lg.setLevel(level)
+            lg.filters = filters
+
+    @pytest.mark.parametrize("log_format", ["text", "json"])
+    @pytest.mark.parametrize("log_level", ["INFO", "DEBUG"])
+    def test_httpx_request_lines_are_off(self, monkeypatch, log_format, log_level):
+        """H1: httpx logs every full request URL at INFO, webhook tokens included."""
+        monkeypatch.setenv("TOPIC_WATCH_LOG_FORMAT", log_format)
+        monkeypatch.setenv("TOPIC_WATCH_LOG_LEVEL", log_level)
+        setup_logging()
+        assert logging.getLogger("httpx").level == logging.WARNING
+
+    @staticmethod
+    def _access_lines(monkeypatch, log_format, requests):
+        monkeypatch.setenv("TOPIC_WATCH_LOG_FORMAT", log_format)
+        setup_logging()
+        setup_logging()  # idempotent: a second call must not change the outcome
+        stream = io.StringIO()
+        logging.root.handlers[0].stream = stream
+        access_logger = logging.getLogger("uvicorn.access")
+        monkeypatch.setattr(access_logger, "propagate", True)
+        monkeypatch.setattr(access_logger, "handlers", [])
+        access_logger.setLevel(logging.INFO)
+        for path, status in requests:
+            # The exact call uvicorn's h11 and httptools protocols make.
+            access_logger.info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:5000", "GET", path, "1.1", status)
+        return stream.getvalue()
+
+    @pytest.mark.parametrize("log_format", ["text", "json"])
+    def test_successful_health_probes_are_dropped(self, monkeypatch, log_format):
+        """O-I11: the container healthcheck wrote ~2,900 identical lines a day."""
+        out = self._access_lines(monkeypatch, log_format, [("/health", 200), ("/health?probe=1", 200)])
+        assert out == ""
+
+    @pytest.mark.parametrize("log_format", ["text", "json"])
+    def test_failed_health_probes_and_other_requests_stay(self, monkeypatch, log_format):
+        out = self._access_lines(monkeypatch, log_format, [("/health", 500), ("/", 200), ("/healthy", 200)])
+        assert len(out.strip().splitlines()) == 3
+
+
 class TestLiteLLMLoggerJSON:
     """AUG-249: LiteLLM installs its own "LiteLLM" logger with a plain
     StreamHandler at import time; in JSON mode it must be retargeted like

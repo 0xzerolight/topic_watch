@@ -50,7 +50,7 @@ Record always lands before any notification is attempted — the durable transac
 1. **APScheduler** - a background job ticks every 1 minute, queries which topics are due based on their individual `check_interval_minutes`, and runs the pipeline for each.
 2. **Web UI** - users can trigger manual checks via the dashboard/topic detail page, which runs the same pipeline as a FastAPI background task.
 3. **JSON API** - `POST /api/v1/topics/{id}/check` runs a check synchronously and returns its outcome.
-4. **CLI** - `python -m app.cli check` / `check-all` run the same pipeline from a separate process.
+4. **CLI** - `python -m app.cli check` / `check-all` run the same pipeline from a separate process, and refuse to start while a server holds `scheduler.lock` for the same database unless given `--force` (POSIX only).
 
 The scheduler, web UI and API share one process, so their in-flight guards (`app.web.state._checking_state`) coordinate with each other. The CLI is a separate process with its own empty guard state at every invocation — it does not coordinate with a running server, and running it against the same database as a live server can double-check a topic and double-notify (see the CLI module's own docstring).
 
@@ -63,7 +63,7 @@ All application code lives under `app/`.
 | Module | Responsibility |
 |--------|---------------|
 | `checker.py` | Orchestrates the full check pipeline in phases that never hold a database connection across a network or LLM call: snapshot (P0) → fetch (P1) → analyze (P2) → generate the knowledge update (P3) → one durable transaction committing knowledge + article state + `CheckResult` + delivery intents (C3) → notification/webhook sends (P4) → record the delivery outcome (C4) → Silence Heartbeat (P5). `check_topic()` is the primary entry point. `check_all_topics()` iterates due topics. `retry_pending_notifications()` drains queued delivery intents; `retry_pending_check_intents()` resumes accepted manual checks a dead process left behind. `initialize_new_topic()` builds initial knowledge for NEW topics through the same snapshot/offline-work/durable-commit shape. |
-| `scheduler.py` | APScheduler 3.x `AsyncIOScheduler`, four jobs: every-minute tick (`_scheduled_check` — runs the check cycle, then initializes one NEW topic), stuck-topic recovery (every 5 min, 15-min timeout), weekly VACUUM (Sun 3 AM), daily article + delivery/check-intent ledger cleanup (4 AM). Only the minute tick has jitter; all jobs coalesce and are single-instance. One process at a time runs a scheduler: `start_scheduler()` takes an advisory lock on `scheduler.lock` beside the database and returns `None` without one, so extra web workers serve requests only. Per-job outcomes (last success/error, consecutive failures, missed runs) are recorded and reported by `/health`. The check cycle (`_run_check_cycle`) snapshots due topics, then drains pending notification/webhook retries and resumes accepted check intents *alongside* the per-topic checks in one `asyncio.gather()` rather than ahead of them, so a retry backlog cannot delay a tick's due-topic work. The lease is `fcntl.flock`, so it is enforced on POSIX only; on a platform without `fcntl` the acquire is a no-op and the documented one-worker rule is all there is. Each due topic runs under `CHECK_TIMEOUT_SECONDS` (540 s, under the 600 s guard-eviction threshold); the whole-cycle deadline (`_CHECK_ALL_TIMEOUT_SECONDS` plus the backlog's share) wraps only the web UI's Check All Now — the scheduler tick relies on the per-topic bound plus APScheduler `max_instances=1` / `coalesce=True`; the CLI on the per-topic bound alone. |
+| `scheduler.py` | APScheduler 3.x `AsyncIOScheduler`, four jobs: every-minute tick (`_scheduled_check` — runs the check cycle, then initializes one NEW topic), stuck-topic recovery (every 5 min, 15-min timeout), weekly verified backup then VACUUM (Sun 3 AM; a failed backup skips the VACUUM), daily cleanup (4 AM: articles, delivery/check-intent ledgers, model answers of old quiet checks, health rows of feeds no topic uses). Only the minute tick has jitter; all jobs coalesce and are single-instance. One process at a time runs a scheduler: `start_scheduler()` takes an advisory lock on `scheduler.lock` beside the database and returns `None` without one, so extra web workers serve requests only. Per-job outcomes (last success/error, consecutive failures, missed runs) are recorded and reported by `/health`. The check cycle (`_run_check_cycle`) snapshots due topics, then drains pending notification/webhook retries and resumes accepted check intents *alongside* the per-topic checks in one `asyncio.gather()` rather than ahead of them, so a retry backlog cannot delay a tick's due-topic work. The lease is `fcntl.flock`, so it is enforced on POSIX only; on a platform without `fcntl` the acquire is a no-op and the documented one-worker rule is all there is. Each due topic runs under `CHECK_TIMEOUT_SECONDS` (540 s, under the 600 s guard-eviction threshold); the whole-cycle deadline (`_CHECK_ALL_TIMEOUT_SECONDS` plus the backlog's share) wraps only the web UI's Check All Now — the scheduler tick relies on the per-topic bound plus APScheduler `max_instances=1` / `coalesce=True`; the CLI on the per-topic bound alone. |
 
 ### LLM Analysis
 
@@ -95,8 +95,8 @@ All application code lives under `app/`.
 |--------|---------------|
 | `models.py` | Pydantic models: `Topic`, `Article`, `KnowledgeState`, `KnowledgeRevision`, `CheckResult`, `FeedHealth`, `DashboardStats`, `PendingNotification`, `PendingWebhook`, `CheckIntent`. Enums: `TopicStatus` (new/researching/ready/error), `FeedMode` (auto/manual/exa), `KnowledgeRevisionSource` (init/update). Each model has `from_row()` and `to_insert_dict()` for SQLite interop; datetime cells are coerced defensively. |
 | `crud.py` | All SQL (parameterized), grouped by model: CRUD, feed-health upserts, notification + webhook retry queues, check-intent admission/claim/apply/release, dashboard aggregation, article retention cleanup, stuck-topic recovery. |
-| `database.py` | SQLite connection factory (WAL mode, foreign keys, busy timeout). Schema init (`init_db`). `backup_database()` uses the sqlite3 backup API (not a file copy — safe under WAL) and runs `PRAGMA integrity_check`, discarding and raising `BackupVerificationError` on a bad backup. Migration runner (`run_migrations`) backs up the DB first, validates `schema_version` is an exact contiguous prefix of the registry (else `SchemaLedgerError`), then applies each pending migration's `up()` plus its ledger row inside one `BEGIN IMMEDIATE` per version. |
-| `migrations/` | 30 sequential migrations (`m001`–`m030`) registered in `__init__.py` as `(version, description, up_function)` tuples. Tracked in `schema_version`. Append-only. |
+| `database.py` | SQLite connection factory (WAL mode, foreign keys, busy timeout). Schema init (`init_db`). `backup_database()` uses the sqlite3 backup API (not a file copy — safe under WAL) and runs `PRAGMA integrity_check`, discarding and raising `BackupVerificationError` on a bad backup. Backups land in `backups/` beside the database under a prefix per kind: `topic_watch.*` before migrations (newest 5 kept), `weekly.*` (newest 2 kept), `manual.*` from `topic-watch backup` (never pruned). Migration runner (`run_migrations`) backs up the DB first, validates `schema_version` is an exact contiguous prefix of the registry (else `SchemaLedgerError`), then applies each pending migration's `up()` plus its ledger row inside one `BEGIN IMMEDIATE` per version. |
+| `migrations/` | 31 sequential migrations (`m001`–`m031`) registered in `__init__.py` as `(version, description, up_function)` tuples. Tracked in `schema_version`. Append-only. |
 | `interval.py` | Human-readable interval parsing/formatting (`m`/`h`/`d`/`w`/`M`, combined syntax like `"1w 3d 2h"`). Enforces min/max interval bounds. |
 | `opml.py` | OPML import/export. Parses feeds from RSS readers (FreshRSS, Miniflux, TT-RSS), validates feed URLs, and exports topics as OPML. |
 
@@ -137,11 +137,11 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 | `log_redaction.py` | Log-hygiene helper. `redact_url` strips userinfo, query strings, fragments, and long (likely-secret) path segments from notification/webhook URLs, keeping scheme + host + a short path prefix for diagnostics. |
 | `webhooks.py` | JSON POST to configured webhook endpoints. `build_webhook_intents()` creates one durable per-target intent inside the check's C3 transaction; `deliver_webhook_intents()` claims, sends and applies the outcome for each, concurrently. `retry_pending_webhooks()` drains due intents alongside each check cycle's due topics. |
 | `heartbeat.py` | Silence Heartbeat decision logic. `evaluate_heartbeat()` counts the leading run of failing `stage_error`s for a topic and returns a pure `HeartbeatAction` (alert, recovery, or nothing) with the formatted message. No DB writes, no sends — the checker owns the latch and the delivery. |
-| `cli.py` | Argparse CLI: `list`, `check`, `check-all`, `init`, `doctor` (secret-safe diagnostic report for bug reports). |
+| `cli.py` | Argparse CLI: `list`, `check`, `check-all`, `init`, `backup`, `doctor` (secret-safe diagnostic report for bug reports). |
 
 ### Frontend
 
-- `templates/` - 19 Jinja2 templates. Pico CSS + HTMX base layout; partials for dynamic updates.
+- `templates/` - 21 Jinja2 templates. Pico CSS + HTMX base layout; partials for dynamic updates.
 - `static/themes.css` - Color themes (Nord, Dracula, Solarized, High Contrast, Tokyo Night).
 - `static/components.css` - Component styles (cards, badges, tables) layered on Pico.
 - `static/theme.js` - Theme switcher with localStorage persistence.
@@ -353,6 +353,8 @@ Environment-only settings (no YAML equivalent):
 |----------|---------|-------------|
 | `TOPIC_WATCH_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `TOPIC_WATCH_LOG_FORMAT` | `text` | `text` or `json` |
+| `TOPIC_WATCH_ALLOWED_HOSTS` | - | Hostnames the web UI may be reached under, comma-separated, besides IP addresses and the built-in local names. `*.example.com` matches subdomains, `*` disables the check |
+| `TOPIC_WATCH_CONFIG_PATH` | `config.yml` in the state directory | Path of the config file. Its directory also becomes the state root |
 
 ## HTTP API
 

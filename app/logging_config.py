@@ -72,6 +72,20 @@ class JSONFormatter(logging.Formatter):
         return json.dumps(log_entry, default=str)
 
 
+def _drop_successful_health_probe(record: logging.LogRecord) -> bool:
+    """Reject uvicorn access lines for a ``/health`` request that succeeded.
+
+    The container healthcheck probes every 30 seconds, so these lines outnumbered
+    everything else in ``docker compose logs``. A failing probe is still logged.
+    uvicorn passes ``(client, method, path, http_version, status)`` as the args.
+    """
+    args = record.args
+    if not isinstance(args, tuple) or len(args) != 5:
+        return True
+    path, status = args[2], args[4]
+    return not (str(path).split("?", 1)[0] == "/health" and status == 200)
+
+
 def setup_logging() -> None:
     """Configure logging based on TOPIC_WATCH_LOG_FORMAT env var.
 
@@ -81,6 +95,14 @@ def setup_logging() -> None:
     log_format = os.environ.get("TOPIC_WATCH_LOG_FORMAT", "text").lower()
     log_level = os.environ.get("TOPIC_WATCH_LOG_LEVEL", "INFO").upper()
     check_id_filter = CheckIdFilter()
+
+    # httpx logs every request at INFO with its full URL, and webhook URLs carry
+    # their token in the path. Importing litellm happens to raise this logger too,
+    # but nothing here should depend on that side effect.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    # On the logger, not a handler, so it holds for uvicorn's own handler (text
+    # mode) and for the root one (JSON mode). addFilter ignores a repeat.
+    logging.getLogger("uvicorn.access").addFilter(_drop_successful_health_probe)
 
     if log_format == "json":
         handler = logging.StreamHandler()

@@ -860,6 +860,20 @@ class TestMigrations:
         assert entry is not None, "migration 30 is not registered"
         assert "check_intents" in entry[1]
 
+    def test_migration_031_indexes_check_results_by_time(self, db_conn: sqlite3.Connection) -> None:
+        """m031 serves the 24-hour dashboard counts; re-running it is a no-op."""
+        from app.migrations import MIGRATIONS
+        from app.migrations.m031_check_results_index import up as m031_up
+
+        assert next(m for m in MIGRATIONS if m[0] == 31)[2] is m031_up
+        m031_up(db_conn)
+
+        plan = db_conn.execute(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM check_results WHERE has_new_info = 1 AND checked_at >= ?",
+            ("2026-01-01T00:00:00+00:00",),
+        ).fetchall()
+        assert "SEARCH check_results USING COVERING INDEX idx_check_results_checked_at" in plan[0]["detail"]
+
     def test_topic_novelty_instruction_column_exists(self, db_conn: sqlite3.Connection) -> None:
         """Migration m022 adds the nullable novelty_instruction column."""
         columns = {row[1] for row in db_conn.execute("PRAGMA table_info(topics)").fetchall()}
@@ -1565,6 +1579,66 @@ class TestOnlineBackup:
         assert stat.S_IMODE(dest.stat().st_mode) == 0o600
         assert stat.S_IMODE(dest.parent.stat().st_mode) == 0o700
 
+    def test_existing_destination_directory_keeps_its_mode(self, tmp_path) -> None:
+        """D-I2: ``topic-watch backup ~/x.db`` must not lock down the user's home."""
+        import stat
+
+        from app.database import create_manual_backup, init_db
+
+        db_path = tmp_path / "live" / "topic_watch.db"
+        init_db(db_path)
+        theirs = tmp_path / "theirs"
+        theirs.mkdir()
+        theirs.chmod(0o755)
+
+        created = create_manual_backup(db_path, theirs / "copy.db")
+
+        assert created == theirs / "copy.db"
+        assert stat.S_IMODE(created.stat().st_mode) == 0o600
+        assert stat.S_IMODE(theirs.stat().st_mode) == 0o755
+
+    def test_backup_cut_short_leaves_no_file_behind(self, tmp_path) -> None:
+        """A half-written copy must not sit on disk looking like a usable backup."""
+        from unittest.mock import MagicMock
+
+        from app.database import backup_database
+
+        def fill_then_fail(dest_conn: sqlite3.Connection) -> None:
+            dest_conn.execute("CREATE TABLE partial (id INTEGER)")
+            raise sqlite3.OperationalError("database or disk is full")
+
+        source = MagicMock()
+        source.backup.side_effect = fill_then_fail
+        dest = tmp_path / "backups" / "partial.db"
+
+        with pytest.raises(sqlite3.OperationalError):
+            backup_database(source, dest)
+        assert list(dest.parent.iterdir()) == []
+
+    def test_weekly_backups_keep_two_and_never_evict_migration_backups(self, tmp_path) -> None:
+        from app.database import create_weekly_backup, get_connection, init_db
+
+        db_path = tmp_path / "topic_watch.db"
+        init_db(db_path)
+        backup_dir = tmp_path / "backups"
+        for old in backup_dir.iterdir():
+            old.unlink()
+        migration = [backup_dir / f"topic_watch.2020010{n}T000000Z.db" for n in range(1, 6)]
+        weekly = [backup_dir / f"weekly.2020010{n}T000000Z.db" for n in range(1, 4)]
+        manual = backup_dir / "manual.20200101T000000Z.db"
+        for path in (*migration, *weekly, manual):
+            path.touch()
+
+        conn = get_connection(db_path)
+        try:
+            created = create_weekly_backup(conn, db_path)
+        finally:
+            conn.close()
+
+        assert set(backup_dir.iterdir()) == {*migration, manual, weekly[-1], created}
+        with sqlite3.connect(created) as copy:
+            assert copy.execute("SELECT COUNT(*) FROM topics").fetchone()[0] == 0
+
     def test_migration_backup_is_readable_and_pruned(self, tmp_path, monkeypatch) -> None:
         """The pre-migration backup is a real, openable database."""
         import app.migrations as migrations_mod
@@ -2074,6 +2148,67 @@ class TestGetAllTopicNames:
         assert get_all_topic_names(db_conn) == set()
 
 
+class TestHistoryRetention:
+    """D-I7 / F-I6: old bulk is dropped, the history itself is not."""
+
+    def test_only_old_quiet_model_answers_are_cleared(self, db_conn: sqlite3.Connection) -> None:
+        from app.crud import clear_old_quiet_llm_responses
+
+        topic = create_topic(db_conn, Topic(name="T", description="d"))
+        now = datetime.now(UTC)
+
+        def check(age_days: int, *, new_info: bool) -> int:
+            result = create_check_result(
+                db_conn,
+                CheckResult(
+                    topic_id=topic.id,
+                    checked_at=now - timedelta(days=age_days),
+                    has_new_info=new_info,
+                    llm_response='{"confidence": 0.9}',
+                    prompt_tokens=7,
+                ),
+            )
+            assert result.id is not None
+            return result.id
+
+        old_quiet, old_finding, recent_quiet = (
+            check(91, new_info=False),
+            check(91, new_info=True),
+            check(89, new_info=False),
+        )
+
+        assert clear_old_quiet_llm_responses(db_conn, 90) == 1
+        assert clear_old_quiet_llm_responses(db_conn, 90) == 0
+
+        rows = {r["id"]: r for r in db_conn.execute("SELECT * FROM check_results")}
+        assert rows[old_quiet]["llm_response"] is None
+        assert rows[old_quiet]["prompt_tokens"] == 7
+        assert rows[old_finding]["llm_response"] is not None
+        assert rows[recent_quiet]["llm_response"] is not None
+
+    def test_only_idle_unowned_feed_health_is_removed(self, db_conn: sqlite3.Connection) -> None:
+        from app.crud import delete_orphaned_feed_health, list_all_feed_health
+        from app.models import to_db_utc
+
+        old = to_db_utc(datetime.now(UTC) - timedelta(days=31))
+        recent = to_db_utc(datetime.now(UTC) - timedelta(days=29))
+        db_conn.executemany(
+            "INSERT INTO feed_health (feed_url, last_success_at, last_error_at) VALUES (?, ?, ?)",
+            [
+                ("https://owned.example/feed", old, None),
+                ("https://gone.example/feed", old, old),
+                ("https://gone-failing.example/feed", None, old),
+                ("https://removed-recently.example/feed", old, recent),
+            ],
+        )
+
+        assert delete_orphaned_feed_health(db_conn, {"https://owned.example/feed"}, 30) == 2
+        assert {f.feed_url for f in list_all_feed_health(db_conn)} == {
+            "https://owned.example/feed",
+            "https://removed-recently.example/feed",
+        }
+
+
 class TestGetDashboardStats:
     """Tests for get_dashboard_stats."""
 
@@ -2140,8 +2275,8 @@ class TestGetDashboardStats:
 
         ``checked_at`` is stored as timezone-aware ISO (``T``/``+00:00``); a raw
         string compare against SQLite's space-separated ``datetime('now', ...)``
-        over-counts rows beyond the intended window. Wrapping the column in
-        ``datetime()`` makes the boundary correct.
+        over-counts rows beyond the intended window. The bound has to be spelled
+        the way the column is.
         """
         from app.crud import get_dashboard_stats
 

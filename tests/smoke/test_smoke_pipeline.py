@@ -12,10 +12,9 @@ queueing). Only the outermost boundaries are stubbed:
 
 Hermeticity notes:
     * Uses the ``db_conn`` fixture (tmp_path SQLite) -- never touches real data/.
-    * Uses MANUAL feed mode with explicit feed_urls, so the module-global
-      ``app.scraping.routing.router`` singleton is never consulted or mutated.
-      A belt-and-suspenders ``_reset_provider_router`` fixture snapshots and
-      restores that singleton's health state regardless.
+    * Uses MANUAL feed mode with explicit feed_urls, except for the one AUTO case.
+      The ``_reset_provider_router`` fixture clears and restores the health state of
+      the module-global ``app.scraping.routing.router`` singleton AUTO mode reads.
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -35,13 +34,16 @@ from app.checker import check_topic, initialize_new_topic
 from app.config import LLMSettings, NotificationSettings, Settings
 from app.crud import (
     create_topic,
+    get_dashboard_stats,
     get_knowledge_state,
+    get_topic,
     list_articles_for_topic,
     list_check_results,
     list_pending_notifications,
     list_pending_webhooks,
 )
 from app.models import CheckResult, FeedMode, NotificationDelivery, Topic, TopicStatus
+from app.scheduler import _scheduled_check
 from app.url_validation import _Destination
 from tests.helpers import RssEntry, build_rss_transport, build_rss_xml, conn_db_path, stub_llm_boundary
 
@@ -94,13 +96,14 @@ def _inject_transport(transport: httpx.MockTransport) -> Iterator[None]:
 def _reset_provider_router() -> Iterator[None]:
     """Snapshot + restore the module-global ProviderRouter health state.
 
-    The smoke test uses MANUAL mode and never touches the router, but resetting
-    it unconditionally guarantees this module can never pollute the shared
-    singleton that other tests (test_routing, test_scraping) rely on.
+    The AUTO case goes through the router, which other tests (test_routing,
+    test_scraping) share. It also starts empty, so a provider another test marked
+    unhealthy cannot decide which feed this module fetches.
     """
     from app.scraping import routing
 
     saved = dict(routing.router._health)
+    routing.router._health.clear()
     try:
         yield
     finally:
@@ -482,6 +485,92 @@ async def test_delivery_failure_queues_pending_notification_end_to_end(
     assert queued.check_result_id == result.id
     assert queued.last_error == "boom"
     assert queued.retry_count == 1
+
+
+def _fresh_entry(number: int, link: str) -> RssEntry:
+    """An entry published an hour ago, as a live feed would list it."""
+    return RssEntry(
+        title=f"Article {number}",
+        link=link,
+        summary=f"Summary of article {number}.",
+        published=datetime.now(UTC) - timedelta(hours=1),
+    )
+
+
+async def test_successful_delivery_is_claimed_and_recorded_end_to_end(
+    db_conn: sqlite3.Connection, db_path: Path
+) -> None:
+    """O-I9: a delivered alert leaves a 'sent' ledger row and a notified check.
+
+    Every other success case here replaces the whole delivery step. Only the Apprise
+    call is stubbed in this one, so the intent, its claim and the applied outcome are
+    the production code.
+    """
+    settings = _settings()
+    topic = await _init_ready_topic(db_conn, settings)
+    send = AsyncMock(return_value=NotificationDelivery(url="json://localhost", ok=True))
+
+    with (
+        _inject_transport(_build_transport([_fresh_entry(2, _ARTICLE_2)])),
+        stub_llm_boundary(),
+        patch("app.checker.send_single_notification", new=send),
+    ):
+        result = await check_topic(topic, settings, db_path=db_path)
+
+    send.assert_awaited_once()
+    assert result.notification_sent is True
+    assert result.notification_error is None
+    persisted = list_check_results(db_conn, topic.id)[0]
+    assert persisted.notification_sent is True
+
+    row = db_conn.execute("SELECT * FROM pending_notifications").fetchone()
+    assert row["status"] == "sent"
+    assert row["delivered_at"] is not None
+    assert row["check_result_id"] == result.id
+    assert list_pending_notifications(db_conn) == []
+    assert get_dashboard_stats(db_conn).last_notification_at is not None
+
+
+async def test_auto_topic_through_scheduler_ticks(db_conn: sqlite3.Connection, db_path: Path) -> None:
+    """O-I9: the default kind of topic, driven the way the server drives it.
+
+    Tick one initializes the NEW topic, tick two finds it due, checks it and delivers.
+    """
+    settings = _settings()
+    topic = create_topic(db_conn, Topic(name="Smoke Topic", description="smoke-test news", status=TopicStatus.NEW))
+    db_conn.commit()
+    assert topic.feed_mode is FeedMode.AUTO
+    assert topic.id is not None
+    send = AsyncMock(return_value=NotificationDelivery(url="json://localhost", ok=True))
+
+    def news_search(entries: list[RssEntry]) -> httpx.MockTransport:
+        return build_rss_transport(
+            feeds={"bing.com/news/search": entries},
+            articles={
+                _ARTICLE_1: _ARTICLE_HTML.format(title="Article One"),
+                _ARTICLE_2: _ARTICLE_HTML.format(title="Article Two"),
+            },
+        )
+
+    first, second = _fresh_entry(1, _ARTICLE_1), _fresh_entry(2, _ARTICLE_2)
+    with stub_llm_boundary(), patch("app.checker.send_single_notification", new=send):
+        with _inject_transport(news_search([first])):
+            await _scheduled_check(settings, db_path)
+        initialized = get_topic(db_conn, topic.id)
+        assert initialized is not None
+        assert initialized.status == TopicStatus.READY
+        assert list_check_results(db_conn, topic.id) == []
+        send.assert_not_awaited()
+
+        with _inject_transport(news_search([first, second])):
+            await _scheduled_check(settings, db_path)
+
+    (check,) = list_check_results(db_conn, topic.id)
+    assert check.stage_error is None
+    assert check.articles_new == 1
+    assert check.notification_sent is True
+    send.assert_awaited_once()
+    assert {a.source_provider for a in list_articles_for_topic(db_conn, topic.id)} == {"bing_news"}
 
 
 async def test_compression_path_runs_offline_end_to_end(db_conn: sqlite3.Connection, db_path: Path) -> None:

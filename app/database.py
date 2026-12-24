@@ -23,6 +23,13 @@ logger = logging.getLogger(__name__)
 _DB_FILE_MODE = 0o600
 _BACKUP_DIR_MODE = 0o700
 _MAX_BACKUPS = 5
+_MAX_WEEKLY_BACKUPS = 2
+
+# Each kind of backup has its own filename prefix, so pruning one kind can never
+# evict another. ``manual`` backups are the user's own and are never pruned.
+_MIGRATION_BACKUP_PREFIX = "topic_watch"
+_WEEKLY_BACKUP_PREFIX = "weekly"
+_MANUAL_BACKUP_PREFIX = "manual"
 
 # Sidecars SQLite creates beside the main database file in WAL mode.
 _DB_SIDECAR_SUFFIXES = ("-wal", "-shm")
@@ -223,53 +230,99 @@ def backup_database(src_conn: sqlite3.Connection, dest_path: Path) -> None:
     The result is verified with ``PRAGMA integrity_check`` before it is offered as
     a backup, and written owner-only (AUG-149). A backup that fails verification is
     deleted and ``BackupVerificationError`` raised — an unusable backup must not sit
-    on disk looking like a usable one.
-    """
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        dest_path.parent.chmod(_BACKUP_DIR_MODE)
-    except OSError as exc:  # pragma: no cover - platform/filesystem dependent
-        logger.debug("Could not set owner-only mode on %s: %s", dest_path.parent, exc)
+    on disk looking like a usable one. The same goes for one cut short by an error,
+    such as a full disk.
 
+    A missing parent directory is created owner-only; an existing one is left as it
+    is, because ``topic-watch backup PATH`` can name a directory this app does not own.
+    """
+    dest_path.parent.mkdir(mode=_BACKUP_DIR_MODE, parents=True, exist_ok=True)
     dest_path.unlink(missing_ok=True)
     _create_owner_only(dest_path)
 
-    dest_conn = sqlite3.connect(str(dest_path))
     try:
-        src_conn.backup(dest_conn)
-        integrity = dest_conn.execute("PRAGMA integrity_check").fetchone()
-    finally:
-        dest_conn.close()
+        dest_conn = sqlite3.connect(str(dest_path))
+        try:
+            src_conn.backup(dest_conn)
+            integrity = dest_conn.execute("PRAGMA integrity_check").fetchone()
+        finally:
+            dest_conn.close()
+        if integrity is None or integrity[0] != "ok":
+            detail = "no result" if integrity is None else str(integrity[0])
+            raise BackupVerificationError(
+                f"Backup {dest_path.name} failed integrity_check ({detail}); it was discarded"
+            )
+    except BaseException:
+        for suffix in ("", *_DB_SIDECAR_SUFFIXES):
+            dest_path.with_name(dest_path.name + suffix).unlink(missing_ok=True)
+        raise
     _secure_db_file(dest_path)
 
-    if integrity is None or integrity[0] != "ok":
-        detail = "no result" if integrity is None else str(integrity[0])
-        dest_path.unlink(missing_ok=True)
-        for suffix in _DB_SIDECAR_SUFFIXES:
-            dest_path.with_name(dest_path.name + suffix).unlink(missing_ok=True)
-        raise BackupVerificationError(f"Backup {dest_path.name} failed integrity_check ({detail}); it was discarded")
+
+def _backup_beside(conn: sqlite3.Connection, db_path: Path, prefix: str, keep: int | None) -> Path:
+    """Write a timestamped backup into ``backups/`` beside the database.
+
+    ``keep`` bounds how many backups with this prefix remain, oldest removed first;
+    None keeps them all. Pruning runs only after the new backup is verified, so a
+    failing backup never costs a good one.
+    """
+    backup_dir = db_path.parent / "backups"
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    backup_path = backup_dir / f"{prefix}.{timestamp}.db"
+    backup_database(conn, backup_path)
+    try:
+        backup_dir.chmod(_BACKUP_DIR_MODE)
+    except OSError as exc:  # pragma: no cover - platform/filesystem dependent
+        logger.debug("Could not set owner-only mode on %s: %s", backup_dir, exc)
+    logger.info("Database backup created: %s", backup_path.name)
+
+    if keep is not None:
+        for old_backup in sorted(backup_dir.glob(f"{prefix}.*.db"))[:-keep]:
+            old_backup.unlink()
+    return backup_path
 
 
 def _backup_db(conn: sqlite3.Connection, db_path: Path) -> Path | None:
     """Create a timestamped backup of the database before running migrations.
 
-    Keeps at most ``_MAX_BACKUPS`` backups, removing the oldest when exceeded.
-    Returns the backup path, or None if the DB file doesn't exist yet.
+    Keeps at most ``_MAX_BACKUPS`` of them. Returns the backup path, or None if the
+    DB file doesn't exist yet.
     """
     if not db_path.exists():
         return None
+    return _backup_beside(conn, db_path, _MIGRATION_BACKUP_PREFIX, _MAX_BACKUPS)
 
-    backup_dir = db_path.parent / "backups"
-    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    backup_path = backup_dir / f"topic_watch.{timestamp}.db"
-    backup_database(conn, backup_path)
-    logger.info("Database backup created: %s", backup_path.name)
 
-    backups = sorted(backup_dir.glob("topic_watch.*.db"))
-    for old_backup in backups[:-_MAX_BACKUPS]:
-        old_backup.unlink()
+def create_weekly_backup(conn: sqlite3.Connection, db_path: Path | None = None) -> Path:
+    """Back the database up on the weekly maintenance tick, keeping the newest two.
 
-    return backup_path
+    Until this existed, backups were written only before a migration, so an install
+    that never upgraded had none.
+    """
+    return _backup_beside(conn, db_path or DEFAULT_DB_PATH, _WEEKLY_BACKUP_PREFIX, _MAX_WEEKLY_BACKUPS)
+
+
+def create_manual_backup(db_path: Path, dest: Path | None = None) -> Path:
+    """Back the database up on request, without migrating or otherwise changing it.
+
+    ``dest`` is a file to create or an existing directory to write into; by default
+    the backup joins the others beside the database. An existing file is refused:
+    ``backup_database`` replaces its destination, which could be the database itself.
+    The source is opened read-only, so this is safe beside a running server.
+    """
+    src_conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        if dest is None:
+            return _backup_beside(src_conn, db_path, _MANUAL_BACKUP_PREFIX, None)
+        if dest.is_dir():
+            timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            dest = dest / f"{_MANUAL_BACKUP_PREFIX}.{timestamp}.db"
+        if dest.exists():
+            raise FileExistsError(f"{dest} already exists")
+        backup_database(src_conn, dest)
+        return dest
+    finally:
+        src_conn.close()
 
 
 def _validate_ledger(applied: list[object], known: list[int]) -> None:

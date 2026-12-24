@@ -20,6 +20,9 @@ _TEST_ENV_DEFAULTS = {
     # the allowlist's own behavior is covered against purpose-built apps in
     # tests/test_host_allowlist.py.
     "TOPIC_WATCH_ALLOWED_HOSTS": "*",
+    # ``app/__init__.py`` only sets this as a default, so a shell that exports
+    # "False" would send the suite to the network for litellm's price map.
+    "LITELLM_LOCAL_MODEL_COST_MAP": "True",
 }
 
 
