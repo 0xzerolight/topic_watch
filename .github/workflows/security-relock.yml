@@ -4,6 +4,10 @@ name: Security Relock
 # "No files have changed!"), so a CVE in a pinned dependency stays open until someone relocks. This
 # audits the locks once a day and, when a pin is vulnerable, relocks just those packages and opens an
 # auto-merging PR. The merge still waits for main's required checks.
+#
+# Two jobs, because auditing and relocking run code from PyPI (pip-audit, pip-tools, and the build
+# backends pip-compile invokes) that must never share a runner with a token that can write. `relock`
+# has a read-only token and hands over files; `open-pr` can write and installs nothing.
 
 on:
   schedule:
@@ -11,9 +15,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
-  actions: write
+  contents: read
 
 concurrency:
   group: security-relock
@@ -21,8 +23,12 @@ concurrency:
 jobs:
   relock:
     runs-on: ubuntu-latest
+    outputs:
+      vulnerable: ${{ steps.audit.outputs.vulnerable }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -76,9 +82,43 @@ jobs:
           pip-compile "${upgrade_args[@]}" --strip-extras --generate-hashes --extra=dev --output-file=requirements-dev.txt pyproject.toml
           pip-compile "${upgrade_args[@]}" --strip-extras --generate-hashes --output-file=requirements-build.txt requirements-build.in
           git diff --stat
+          mkdir "$RUNNER_TEMP/relock"
+          cp requirements.txt requirements-dev.txt requirements-build.txt "$RUNNER_TEMP/advisories.txt" "$RUNNER_TEMP/relock/"
+
+      - name: Hand the locks to the PR job
+        if: steps.audit.outputs.vulnerable == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relock
+          path: ${{ runner.temp }}/relock/
+          if-no-files-found: error
+          retention-days: 7
+
+  open-pr:
+    needs: relock
+    if: needs.relock.outputs.vulnerable == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: relock
+          path: ${{ runner.temp }}/relock
+
+      - name: Apply the locks
+        # By name, so nothing else in the artifact can reach the commit.
+        run: |
+          set -euo pipefail
+          for lock in requirements.txt requirements-dev.txt requirements-build.txt; do
+            cp "$RUNNER_TEMP/relock/$lock" "$lock"
+          done
 
       - name: Open the relock PR
-        if: steps.audit.outputs.vulnerable == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -88,10 +128,10 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
-          git commit -am "$title" -m "$(cat "$RUNNER_TEMP/advisories.txt")"
+          git commit -am "$title" -m "$(cat "$RUNNER_TEMP/relock/advisories.txt")"
           git push --force origin "$branch"
           if [ -z "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
-            gh pr create --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/advisories.txt"
+            gh pr create --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/relock/advisories.txt"
           fi
           gh pr merge "$branch" --auto --squash
           # GitHub holds the pull_request CI run on a PR opened or pushed with GITHUB_TOKEN until it is
