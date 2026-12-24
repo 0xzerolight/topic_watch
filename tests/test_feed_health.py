@@ -1,6 +1,7 @@
 """Tests for per-feed health tracking."""
 
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -512,7 +513,15 @@ class TestSharedFeedNeverHidesNews:
         conn.commit()
         return topic
 
-    async def _fetch(self, server: _VersionedFeed, topic: Topic, db_path: Path, *, check: bool = True, cap: int = 10):
+    async def _fetch(
+        self,
+        server: Callable[[httpx.Request], httpx.Response],
+        topic: Topic,
+        db_path: Path,
+        *,
+        check: bool = True,
+        cap: int = 10,
+    ):
         original_init = httpx.AsyncClient.__init__
 
         def patched_init(self_client, **kwargs):
@@ -555,6 +564,42 @@ class TestSharedFeedNeverHidesNews:
 
         assert sorted(title for batch in seen for title in batch) == ["one", "three", "two"]
         assert server.statuses == [200, 200, 304]
+
+    async def test_a_revision_without_a_body_is_asked_for_again(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        """The entry is not stored, so a 304 would hide the revision for good."""
+        topic = self._topic(db_conn, "Revised")
+        version, readable, statuses = 1, True, []
+
+        def server(request: httpx.Request) -> httpx.Response:
+            if "feed.xml" not in str(request.url):
+                body = f"<html><body><article><p>Body text {version}.</p></article></body></html>"
+                return httpx.Response(200, text=body) if readable else httpx.Response(403)
+            etag = f'W/"v{version}"'
+            if request.headers.get("if-none-match") == etag:
+                statuses.append(304)
+                return httpx.Response(304)
+            statuses.append(200)
+            now = datetime.now(UTC)
+            published, updated = (
+                (now - timedelta(hours=5)).isoformat(),
+                (now - timedelta(hours=4 - version)).isoformat(),
+            )
+            feed = (
+                '<feed xmlns="http://www.w3.org/2005/Atom"><title>F</title><id>f</id><entry><id>one</id>'
+                f'<title>one</title><link href="https://shared.example/one"/><published>{published}</published>'
+                f"<updated>{updated}</updated></entry></feed>"
+            )
+            return httpx.Response(200, text=feed, headers={"ETag": etag})
+
+        assert await self._fetch(server, topic, db_path) == ["one"]
+        version, readable = 2, False
+        assert await self._fetch(server, topic, db_path) == []
+        readable = True
+        assert await self._fetch(server, topic, db_path) == ["one"]
+        assert await self._fetch(server, topic, db_path) == []
+        assert statuses == [200, 200, 200, 304]
 
     async def test_a_quiet_200_still_earns_its_validators(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
         """Both early returns record them, or an unchanged feed is refetched in full forever."""

@@ -190,7 +190,7 @@ def parse_opml(
     """Parse OPML content and return extracted feed entries.
 
     Orchestrates a pure structural walk followed by a separate validation/dedup
-    pass: walk -> dedup (URL) -> validate (SSRF) -> dedup (name collision) -> cap.
+    pass: walk -> dedup (URL, name collision) -> URL budget -> validate (SSRF) -> cap.
     Network I/O is confined to ``validate_feed_url`` in the second pass.
 
     Args:
@@ -251,6 +251,12 @@ def parse_opml(
         survivors.append(candidate)
         seen_urls.add(candidate.url)
 
+    # Name collision with an existing DB topic — skip (counted once per name).
+    # Before the budget, or re-importing a large file spends it on topics that are
+    # already here and never reaches the new ones.
+    result.skipped_name_dupes = len({c.name for c in survivors if c.name in existing_names})
+    survivors = [c for c in survivors if c.name not in existing_names]
+
     # 2a-bis. Hard URL budget BEFORE any resolver work (AUG-012). The topic cap
     # further down counts topics, and same-named outlines merge without limit, so
     # it never bounded the number of lookups this import performs — or the number
@@ -270,8 +276,7 @@ def parse_opml(
     errors_by_url = _validate_urls_concurrently(list(dict.fromkeys(c.url for c in survivors)))
 
     # 2c. Apply pass (no network): consume validation results in document order,
-    # preserving the original merge / name-collision accounting.
-    name_dupes_seen: set[str] = set()
+    # preserving the original merge accounting.
     by_group: dict[str, dict] = {}
     taken_names: set[str] = set()
     disambiguated = 0
@@ -291,13 +296,6 @@ def parse_opml(
                 group_topic["feed_urls"].append(candidate.url)
             else:
                 result.skipped_dupes += 1
-            continue
-
-        # Name collision with an existing DB topic — skip (counted once per name).
-        if candidate.name in existing_names:
-            if candidate.name not in name_dupes_seen:
-                name_dupes_seen.add(candidate.name)
-                result.skipped_name_dupes += 1
             continue
 
         # Two unmerged feeds sharing a name would collide on the UNIQUE topic

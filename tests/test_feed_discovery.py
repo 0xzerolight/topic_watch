@@ -2,6 +2,7 @@
 
 import re
 import socket
+import tracemalloc
 from collections.abc import AsyncGenerator, Iterator
 from html import unescape
 from unittest.mock import patch
@@ -11,7 +12,7 @@ import pytest
 
 from app.config import LLMSettings, Settings
 from app.main import app
-from app.scraping.discovery import discover_feeds, known_feed_url
+from app.scraping.discovery import _candidate_urls, discover_feeds, known_feed_url
 from app.web.dependencies import get_db_conn, get_settings
 from app.web.state import _rate_limit_store
 from tests.helpers.run_js import node_available, run_scenario
@@ -165,6 +166,35 @@ class TestDiscoverFeeds:
         # f1 is a 404, and f7 lies past the cap of five.
         assert await discover_feeds("https://site.example/") == ["https://site.example/f0", "https://site.example/f2"]
         assert len(site.requested) == 6
+
+    async def test_unusable_links_take_no_candidate_slot(self, site: _Site) -> None:
+        links = [f"javascript:void({i})" for i in range(6)] + ["/feed#a", "/feed#b", "/feed#c", "/feed#d", "/last"]
+        site.html("https://site.example/", _page(*links))
+        site.feed("https://site.example/last")
+        assert await discover_feeds("https://site.example/") == ["https://site.example/last"]
+        assert sorted(site.requested[1:]) == ["https://site.example/feed", "https://site.example/last"]
+
+    def test_a_page_full_of_links_stays_cheap(self) -> None:
+        base = f'<base href="https://site.example/{"b" * 100_000}/">'
+        page = _page(*(f"f{i}" for i in range(2000)), head=base)
+        response = httpx.Response(200, html=page, request=httpx.Request("GET", "https://site.example/"))
+        assert response.text
+        tracemalloc.start()
+        try:
+            urls = _candidate_urls(response)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        # The over-long base is ignored, so the links resolve against the page.
+        assert urls == [f"https://site.example/f{i}" for i in range(5)]
+        # Most of this is the feed sniff; joining every link to the base took 200 MB.
+        assert peak < 20_000_000
+
+    async def test_an_over_long_link_is_ignored(self, site: _Site) -> None:
+        site.html("https://site.example/", _page("/" + "a" * 3000, "/feed"))
+        site.feed("https://site.example/feed")
+        assert await discover_feeds("https://site.example/") == ["https://site.example/feed"]
+        assert site.requested == ["https://site.example/", "https://site.example/feed"]
 
     async def test_an_unreachable_page_yields_nothing(self, site: _Site) -> None:
         assert await discover_feeds("https://site.example/") == []

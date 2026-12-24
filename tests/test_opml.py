@@ -496,6 +496,22 @@ class TestImportUrlBudget:
         assert len(seen) == MAX_IMPORT_FEED_URLS
         assert any(str(MAX_IMPORT_FEED_URLS) in w for w in result.warnings)
 
+    def test_topics_that_already_exist_take_no_budget(self):
+        from app.opml import MAX_IMPORT_FEED_URLS
+
+        old = [
+            {"name": f"Old {i}", "feed_urls": [f"https://old{i}.example.com/feed"], "tags": []}
+            for i in range(MAX_IMPORT_FEED_URLS)
+        ]
+        new = {"name": "New", "feed_urls": ["https://new.example.com/feed"], "tags": []}
+        with patch("app.opml.validate_feed_url", return_value=None) as validate:
+            result = parse_opml(export_opml([*old, new]), set(), existing_topic_names={t["name"] for t in old})
+
+        assert [t["name"] for t in result.topics] == ["New"]
+        assert result.skipped_name_dupes == len(old)
+        assert result.warnings == []
+        assert validate.call_count == 1
+
 
 class TestEntityExpansion:
     """A DTD/entity declaration is refused before the tree is built (AUG-015)."""

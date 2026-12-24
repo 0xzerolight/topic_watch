@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 MAX_DISCOVERED_FEEDS = 5
 """Feed links taken from one page; each costs a request to confirm."""
 
+_MAX_HREF_CHARS = 2048
+"""Longest link or base address read from a page. A long base is repeated in every address joined to it."""
+
 _REQUEST_TIMEOUT = 10.0
 _DISCOVERY_BUDGET_SECONDS = 20.0
 
@@ -80,26 +83,32 @@ def known_feed_url(url: str) -> str | None:
 
 
 class _FeedLinkParser(HTMLParser):
-    """Collect the feed links and the first ``<base href>`` of an HTML page."""
+    """Collect the first few feed links and the first ``<base href>`` of an HTML page."""
 
-    def __init__(self) -> None:
+    def __init__(self, page_url: str) -> None:
         super().__init__(convert_charrefs=True)
+        self._page_url = page_url
         self.base: str | None = None
-        self.hrefs: list[str] = []
+        # Keyed by the address as far as it is known here: a base may still follow.
+        self.hrefs: dict[str, str] = {}
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag not in ("base", "link"):
             return
         values = {name: (value or "").strip() for name, value in reversed(attrs)}
         href = values.get("href")
-        if not href:
+        if not href or len(href) > _MAX_HREF_CHARS:
             return
         if tag == "base":
             self.base = self.base or href
             return
+        if len(self.hrefs) >= MAX_DISCOVERED_FEEDS:
+            return
         media_type = values.get("type", "").partition(";")[0].strip().lower()
         if "alternate" in values.get("rel", "").lower().split() and media_type in _FEED_TYPES:
-            self.hrefs.append(href)
+            url = _absolute(self._page_url, href)
+            if url:
+                self.hrefs.setdefault(url, href)
 
 
 def _absolute(base: str, href: str) -> str | None:
@@ -117,14 +126,14 @@ def _candidate_urls(response: httpx.Response) -> list[str]:
     page_url = str(response.url)
     if is_feed_document(response):
         return [page_url]
-    parser = _FeedLinkParser()
+    parser = _FeedLinkParser(page_url)
     try:
         parser.feed(response.text)
     except AssertionError:  # html.parser on some malformed declarations; keep what came before
         logger.debug("HTML parse stopped early: %s", redact_url(page_url), exc_info=True)
     base = (_absolute(page_url, parser.base) if parser.base else None) or page_url
-    urls = [url for href in parser.hrefs if (url := _absolute(base, href))]
-    return list(dict.fromkeys(urls))[:MAX_DISCOVERED_FEEDS]
+    urls = [url for href in parser.hrefs.values() if (url := _absolute(base, href))]
+    return list(dict.fromkeys(urls))
 
 
 async def discover_feeds(url: str) -> list[str]:
