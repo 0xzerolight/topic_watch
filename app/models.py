@@ -1052,4 +1052,7 @@ class PendingWebhook(SQLiteModel):
     claim_token: str | None = None
     next_attempt_at: str | None = None
     last_error: str | None = None
+    kind: NotificationKind = NotificationKind.NOVELTY
+    latch_value: str | None = None
+    """The heartbeat latch this intent belongs to; NULL for findings."""
     delivered_at: str | None = None

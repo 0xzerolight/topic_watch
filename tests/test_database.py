@@ -758,6 +758,26 @@ class TestMigrations:
         assert "idx_pending_notifications_due" in indexes
         assert "idx_pending_webhooks_due" in indexes
 
+    def test_migration_038_reads_queued_webhooks_as_findings(self, db_conn: sqlite3.Connection) -> None:
+        from app.migrations import MIGRATIONS
+        from app.migrations.m038_webhook_heartbeats import up as m038_up
+
+        assert 38 in [version for version, _, _ in MIGRATIONS]
+        topic = create_topic(db_conn, Topic(name="Hooked", description="d"))
+        db_conn.execute(
+            "INSERT INTO pending_webhooks (topic_id, url, payload, created_at) VALUES (?, 'https://h.example', '{}', '')",
+            (topic.id,),
+        )
+        db_conn.commit()
+        db_conn.execute("ALTER TABLE pending_webhooks DROP COLUMN kind")
+        db_conn.execute("ALTER TABLE pending_webhooks DROP COLUMN latch_value")
+
+        m038_up(db_conn)
+        m038_up(db_conn)
+
+        row = db_conn.execute("SELECT kind, latch_value FROM pending_webhooks").fetchone()
+        assert tuple(row) == ("novelty", None)
+
     def test_migration_026_is_idempotent_and_backfills_generation(self, db_conn: sqlite3.Connection) -> None:
         """Re-running m026 keeps data, and every topic row carries a distinct generation."""
         from app.migrations.m026_wave_a_durability import up as m026_up

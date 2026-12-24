@@ -1,7 +1,8 @@
 """Custom webhook delivery for Topic Watch.
 
 Sends structured JSON payloads to arbitrary HTTP endpoints when new information
-is found, complementing the Apprise notifications.
+is found, or when a topic's sources or analysis stop or resume working, complementing
+the Apprise notifications. ``event`` in the payload tells the two apart.
 
 Delivery is intent-based: a per-target row is committed inside the check's
 durable transaction before any POST is attempted, and the send is a separate
@@ -32,8 +33,9 @@ from app.crud import (
     release_stale_webhook_claims,
 )
 from app.database import short_conn
+from app.heartbeat import HeartbeatDecision
 from app.log_redaction import redact_url
-from app.models import PendingWebhook, next_attempt_at, to_db_utc
+from app.models import NotificationKind, PendingWebhook, next_attempt_at, to_db_utc
 from app.url_validation import ResolverSaturatedError, _classify_url, _Destination
 from app.web.state import live_claim, live_claim_tokens
 
@@ -111,6 +113,14 @@ def _parse_retry_after(value: str | None) -> float | None:
         when = when.replace(tzinfo=UTC)
     delta = (when - datetime.now(UTC)).total_seconds()
     return max(0.0, min(delta, _MAX_RETRY_AFTER_SECONDS))
+
+
+def _event_fields(event: NotificationKind, settings: Settings, topic_id: int, check_result_id: int | None) -> dict:
+    """What every payload carries besides its content: which event, and what it is about."""
+    fields: dict = {"event": event.value, "topic_id": topic_id, "check_result_id": check_result_id}
+    if topic_url := settings.topic_url(topic_id):
+        fields["topic_url"] = topic_url
+    return fields
 
 
 def _build_webhook_payload(topic_name: str, novelty_result: NoveltyResult) -> dict:
@@ -247,11 +257,43 @@ def build_webhook_intents(
 
     Pure so the caller can build the intents with nothing open and hand them to
     the durable transaction, which inserts them alongside the CheckResult that
-    justifies them.
+    justifies them. That transaction also fills in ``check_result_id``, on the row
+    and in the payload, when it is not known yet.
     """
-    payload = _build_webhook_payload(topic_name, novelty_result)
+    payload = _event_fields(NotificationKind.NOVELTY, settings, topic_id, check_result_id)
+    payload |= _build_webhook_payload(topic_name, novelty_result)
     return [
         PendingWebhook(topic_id=topic_id, check_result_id=check_result_id, url=url, payload=payload)
+        for url in settings.notifications.webhook_urls
+    ]
+
+
+def build_heartbeat_webhook_intents(
+    topic_name: str,
+    decision: HeartbeatDecision,
+    settings: Settings,
+    topic_id: int,
+    check_result_id: int | None,
+    *,
+    kind: NotificationKind,
+    latch_value: str | None,
+) -> list[PendingWebhook]:
+    """One unsaved delivery intent per webhook target for an outage message. Pure."""
+    payload = _event_fields(kind, settings, topic_id, check_result_id) | {
+        "topic": topic_name,
+        "outage": decision.outage.value,
+        "summary": decision.body,
+        "timestamp": datetime.now(UTC).isoformat(),
+    }
+    return [
+        PendingWebhook(
+            topic_id=topic_id,
+            check_result_id=check_result_id,
+            url=url,
+            payload=payload,
+            kind=kind,
+            latch_value=latch_value,
+        )
         for url in settings.notifications.webhook_urls
     ]
 

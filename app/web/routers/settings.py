@@ -853,6 +853,7 @@ async def test_notification(
         return _result(error_title="Nothing was sent.", error=str(exc))
 
     payload = {
+        "event": "test",
         "topic": "Topic Watch Test",
         "summary": "This is a test webhook from Topic Watch.",
         "test": True,

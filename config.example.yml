@@ -52,7 +52,10 @@ notifications:
 
   # Custom webhook URLs for JSON POST notifications
   # Each URL receives a POST with JSON body:
-  # {"topic": "name", "reasoning": "...", "summary": "...", "key_facts": [...], "source_urls": [...], "confidence": 0.85, "relevance": 0.88, "importance": 3, "timestamp": "..."}
+  # {"event": "novelty", "topic_id": 1, "check_result_id": 42, "topic": "name", "reasoning": "...", "summary": "...", "key_facts": [...], "source_urls": [...], "confidence": 0.85, "relevance": 0.88, "importance": 3, "timestamp": "..."}
+  # When a topic's sources or analysis stop or resume working, "event" is "heartbeat_alert" or
+  # "heartbeat_recovery" and the body is:
+  # {"event": "...", "topic_id": 1, "check_result_id": 42, "topic": "name", "outage": "sources" or "analysis", "summary": "...", "timestamp": "..."}
   webhook_urls: []
     # - "https://your-server.com/webhook/topic-watch"
     # - "https://hooks.example.com/trigger"

@@ -49,6 +49,7 @@ from app.crud import (
     list_due_check_intents,
     list_due_notification_intents,
     list_sent_heartbeat_alert_targets,
+    list_sent_heartbeat_alert_webhooks,
     mark_articles_alerted,
     mark_articles_processed,
     max_check_result_id,
@@ -84,7 +85,12 @@ from app.models import (
 from app.notifications import format_notification, redact_url, route_targets, send_single_notification, topic_link
 from app.scraping import FetchResult, all_sources_failed, fetch_new_articles_for_topic, published_cutoff
 from app.web.state import _checking_state, live_claim, live_claim_tokens
-from app.webhooks import build_webhook_intents, deliver_webhook_intents, retry_pending_webhooks
+from app.webhooks import (
+    build_heartbeat_webhook_intents,
+    build_webhook_intents,
+    deliver_webhook_intents,
+    retry_pending_webhooks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -373,6 +379,7 @@ def _commit_check_transition(
         intent.check_result_id = created.id
     for webhook_intent in outcome.webhook_intents:
         webhook_intent.check_result_id = created.id
+        webhook_intent.payload["check_result_id"] = created.id
     create_notification_intents(conn, outcome.intents)
     create_webhook_intents(conn, outcome.webhook_intents)
     mark_articles_alerted(conn, outcome.alerted_article_ids)
@@ -866,19 +873,19 @@ async def _run_heartbeat(
                 return
 
             # Targets are resolved BEFORE the latch is touched: with no configured
-            # Apprise URL the announcement cannot happen at all, and consuming the
+            # target the announcement cannot happen at all, and consuming the
             # one-shot latch for it would suppress the alert a target added during
             # the same outage should still receive (AUG-130).
             alerted_at = datetime.now(UTC)
-            intents = _heartbeat_intents(
+            intents, webhook_intents = _heartbeat_intents(
                 conn,
                 decision,
-                topic.id,
+                topic,
                 settings,
                 check_result_id,
                 alerted_at=alerted_at,
             )
-            if decision.kind == "alert" and not intents:
+            if decision.kind == "alert" and not intents and not webhook_intents:
                 logger.info(
                     "Silence Heartbeat: topic '%s' has no notification target; leaving the latch unclaimed",
                     topic.name,
@@ -923,6 +930,7 @@ async def _run_heartbeat(
             # never caught by it.
             revoke_heartbeat_intents(conn, topic.id, HEARTBEAT_INTENT_KINDS)
             create_notification_intents(conn, intents)
+            create_webhook_intents(conn, webhook_intents)
             conn.commit()
 
         deliveries = await deliver_notification_intents(intents, settings, db_path)
@@ -933,6 +941,7 @@ async def _run_heartbeat(
                 topic.name,
                 _summarize_delivery_failures(failed),
             )
+        await deliver_webhook_intents(webhook_intents, settings, db_path)
     except Exception:
         logger.warning("Silence Heartbeat failed for topic '%s'", topic.name, exc_info=True)
 
@@ -960,42 +969,45 @@ def _disable_heartbeat_for_topic(db_path: Path | None, topic: Topic) -> None:
 def _heartbeat_intents(
     conn: sqlite3.Connection,
     decision: HeartbeatDecision,
-    topic_id: int,
+    topic: Topic,
     settings: Settings,
     check_result_id: int | None,
     *,
     alerted_at: datetime,
-) -> list[PendingNotification]:
-    """The messages this transition owes.
+) -> tuple[list[PendingNotification], list[PendingWebhook]]:
+    """The messages this transition owes, to notification targets and to webhooks.
 
-    An alert goes to every configured target, stamped with the latch value it is
+    An alert goes to every configured target, whatever the topic's ``notify_rules``
+    say (they rank findings), stamped with the latch value it is
     about to claim — the same spelling ``claim_heartbeat_alert`` stores, so the
     recovery can find this outage's deliveries later. A recovery goes only to the
     targets that actually received that outage's alert: an all-clear to somebody
     who was never told about the outage is noise, not reassurance.
     """
-    latch_value: str | None
-    if decision.kind == "alert":
-        latch_value = to_db_utc(alerted_at)
-        kind = NotificationKind.HEARTBEAT_ALERT
-        targets: set[str] | None = None
-    else:
-        latch_value = decision.latch_value
-        kind = NotificationKind.HEARTBEAT_RECOVERY
-        targets = list_sent_heartbeat_alert_targets(conn, topic_id, latch_value)
+    if topic.id is None:
+        return [], []
+    is_alert = decision.kind == "alert"
+    latch_value = to_db_utc(alerted_at) if is_alert else decision.latch_value
+    kind = NotificationKind.HEARTBEAT_ALERT if is_alert else NotificationKind.HEARTBEAT_RECOVERY
 
     intents = build_notification_intents(
         decision.title,
-        decision.body + topic_link(settings.topic_url(topic_id)),
+        decision.body + topic_link(settings.topic_url(topic.id)),
         settings,
-        topic_id,
+        topic.id,
         kind=kind,
         latch_value=latch_value,
         check_result_id=check_result_id,
     )
-    if targets is not None:
-        intents = [intent for intent in intents if intent.url in targets]
-    return intents
+    webhook_intents = build_heartbeat_webhook_intents(
+        topic.name, decision, settings, topic.id, check_result_id, kind=kind, latch_value=latch_value
+    )
+    if not is_alert:
+        told = list_sent_heartbeat_alert_targets(conn, topic.id, latch_value)
+        intents = [intent for intent in intents if intent.url in told]
+        told = list_sent_heartbeat_alert_webhooks(conn, topic.id, latch_value)
+        webhook_intents = [intent for intent in webhook_intents if intent.url in told]
+    return intents, webhook_intents
 
 
 def _summarize_delivery_failures(failed: list[NotificationDelivery]) -> str:

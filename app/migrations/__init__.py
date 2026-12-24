@@ -48,6 +48,7 @@ from app.migrations.m033_article_alerted_at import up as m033_up
 from app.migrations.m034_revision_thin_baseline import up as m034_up
 from app.migrations.m035_seen_backfill import up as m035_up
 from app.migrations.m036_topic_feature_columns import up as m036_up
+from app.migrations.m038_webhook_heartbeats import up as m038_up
 
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "baseline schema version", m001_up),
@@ -86,4 +87,5 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (34, "add thin_baseline to knowledge_revisions and heartbeat_kind to topics", m034_up),
     (35, "acknowledge findings that predate the unseen count", m035_up),
     (36, "add topics mute_terms, search_query, notify_frequency, notify_rules, feed_token", m036_up),
+    (38, "add kind and latch_value columns to pending_webhooks", m038_up),
 ]

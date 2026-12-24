@@ -454,6 +454,23 @@ class TestWebhookIntents:
         assert payload["confidence"] == pytest.approx(0.9)
         assert "timestamp" in payload
 
+    def test_the_payload_identifies_the_event_and_links_to_the_topic(self) -> None:
+        settings = _make_settings(
+            public_url="https://watch.example.com",
+            notifications=NotificationSettings(urls=[], webhook_urls=["https://hook.example.com"]),
+        )
+        payload = build_webhook_intents("My Topic", _make_novelty(), settings, 7, 42)[0].payload
+        assert {key: payload[key] for key in ("event", "topic_id", "check_result_id", "topic_url")} == {
+            "event": "novelty",
+            "topic_id": 7,
+            "check_result_id": 42,
+            "topic_url": "https://watch.example.com/topics/7",
+        }
+
+    def test_no_topic_url_without_a_public_url(self) -> None:
+        settings = _make_settings(notifications=NotificationSettings(urls=[], webhook_urls=["https://h.example"]))
+        assert "topic_url" not in build_webhook_intents("T", _make_novelty(), settings, 7)[0].payload
+
     async def test_returns_count_of_successful_deliveries(self, db_conn: sqlite3.Connection) -> None:
         topic = _make_topic(db_conn)
         settings = _make_settings(

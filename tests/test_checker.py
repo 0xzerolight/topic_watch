@@ -36,6 +36,7 @@ from app.crud import (
     create_knowledge_state,
     create_pending_notification,
     create_topic,
+    get_check_result,
     get_knowledge_revision,
     get_topic,
     get_topics_due_for_check,
@@ -63,6 +64,7 @@ from app.models import (
     to_db_utc,
 )
 from app.scraping import FetchResult
+from app.webhooks import WebhookOutcome
 from tests.helpers import conn_db_path
 
 
@@ -2993,6 +2995,76 @@ class TestSilenceHeartbeatPipeline:
             await check_topic(topic, _make_settings(silence_heartbeat_checks=3), db_path=conn_db_path(db_conn))
         assert send.await_count == 1
         assert get_topic(db_conn, topic.id).heartbeat_alerted_at is not None
+
+
+class TestWebhookHeartbeat:
+    """Webhooks hear about an outage and its end, with an event of their own."""
+
+    HOOK = "https://hook.example.com"
+
+    def _settings(self, *, urls: tuple[str, ...] = (), hooks: tuple[str, ...] = (HOOK,)) -> Settings:
+        return _make_settings(
+            silence_heartbeat_checks=3,
+            public_url="https://watch.example.com",
+            notifications=NotificationSettings(urls=list(urls), webhook_urls=list(hooks)),
+        )
+
+    async def _run(self, conn: sqlite3.Connection, topic: Topic, settings: Settings, hook, *checks: str) -> None:
+        pipeline = TestSilenceHeartbeatPipeline()
+        steps = {"fail": pipeline._failing_check, "ok": pipeline._healthy_empty_check}
+        with patch("app.webhooks.send_webhook", hook):
+            for check in checks:
+                await steps[check](conn, topic, _heartbeat_sender(), settings=settings)
+
+    async def test_alert_and_recovery_of_a_webhook_only_setup(self, db_conn: sqlite3.Connection) -> None:
+        topic = _make_topic(db_conn)
+        hook = AsyncMock(return_value=WebhookOutcome(ok=True, status=200))
+        await self._run(db_conn, topic, self._settings(), hook, "fail", "fail", "fail", "fail", "ok", "ok")
+
+        alert, recovery = (call.args[1] for call in hook.await_args_list)
+        assert (alert["event"], recovery["event"]) == ("heartbeat_alert", "heartbeat_recovery")
+        assert "No source returned results" in alert["summary"]
+        assert "returning results again" in recovery["summary"]
+        for payload in (alert, recovery):
+            assert payload["outage"] == "sources"
+            assert (payload["topic"], payload["topic_id"]) == (topic.name, topic.id)
+            assert payload["topic_url"] == f"https://watch.example.com/topics/{topic.id}"
+            assert get_check_result(db_conn, payload["check_result_id"]) is not None
+        # The outage says nothing about the findings of the check that revealed it.
+        rows = db_conn.execute("SELECT notification_sent, notification_error FROM check_results").fetchall()
+        assert {tuple(row) for row in rows} == {(0, None)}
+
+    async def test_recovery_skips_an_endpoint_that_never_got_the_alert(self, db_conn: sqlite3.Connection) -> None:
+        topic = _make_topic(db_conn)
+        down = "https://down.example.com"
+        settings = self._settings(hooks=(self.HOOK, down))
+
+        async def _send(url: str, payload: dict) -> WebhookOutcome:
+            return WebhookOutcome(ok=url != down, status=404 if url == down else 200, retryable=False)
+
+        hook = AsyncMock(side_effect=_send)
+        await self._run(db_conn, topic, settings, hook, "fail", "fail", "fail", "ok")
+        assert [call.args[0] for call in hook.await_args_list if call.args[1]["event"] == "heartbeat_recovery"] == [
+            self.HOOK
+        ]
+
+    async def test_a_queued_alert_is_revoked_by_the_recovery(self, db_conn: sqlite3.Connection) -> None:
+        topic = _make_topic(db_conn)
+        hook = AsyncMock(return_value=WebhookOutcome(ok=False, status=503))
+        await self._run(db_conn, topic, self._settings(), hook, "fail", "fail", "fail", "ok")
+
+        rows = db_conn.execute("SELECT kind, status FROM pending_webhooks").fetchall()
+        assert [tuple(row) for row in rows] == [("heartbeat_alert", "revoked")]
+        assert get_topic(db_conn, topic.id).heartbeat_alerted_at is None
+
+    async def test_a_finding_carries_the_id_of_the_check_that_found_it(self, db_conn: sqlite3.Connection) -> None:
+        topic = _make_topic(db_conn)
+        novelty = NoveltyResult(has_new_info=True, summary="x", confidence=0.9, relevance=0.9)
+        result, *_ = await TestImportanceThreshold()._run(db_conn, topic, novelty, self._settings())
+
+        payload = json.loads(db_conn.execute("SELECT payload FROM pending_webhooks").fetchone()["payload"])
+        assert result.id is not None
+        assert (payload["event"], payload["check_result_id"]) == ("novelty", result.id)
 
 
 class TestAnalysisOutagePipeline:

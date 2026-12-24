@@ -1498,8 +1498,8 @@ class TestHeartbeatDisableResetsState:
     def _latched_topic(self, db_conn: sqlite3.Connection):
         from datetime import UTC, datetime
 
-        from app.crud import claim_heartbeat_alert, create_notification_intents, create_topic
-        from app.models import NotificationKind, PendingNotification, Topic, TopicStatus
+        from app.crud import claim_heartbeat_alert, create_notification_intents, create_topic, create_webhook_intents
+        from app.models import NotificationKind, PendingNotification, PendingWebhook, Topic, TopicStatus
 
         topic = create_topic(db_conn, Topic(name="Outage", description="d", status=TopicStatus.READY))
         claim_heartbeat_alert(db_conn, topic.id, datetime.now(UTC))
@@ -1516,6 +1516,8 @@ class TestHeartbeatDisableResetsState:
                 )
             ],
         )
+        hook = PendingWebhook(topic_id=topic.id, url="https://h.example", kind=NotificationKind.HEARTBEAT_ALERT)
+        create_webhook_intents(db_conn, [hook])
         db_conn.commit()
         return topic
 
@@ -1524,7 +1526,9 @@ class TestHeartbeatDisableResetsState:
         statuses = [
             row[0]
             for row in db_conn.execute(
-                "SELECT status FROM pending_notifications WHERE topic_id = ?", (topic_id,)
+                "SELECT status FROM pending_notifications WHERE topic_id = :id "
+                "UNION ALL SELECT status FROM pending_webhooks WHERE topic_id = :id",
+                {"id": topic_id},
             ).fetchall()
         ]
         return latch, statuses
@@ -1541,7 +1545,7 @@ class TestHeartbeatDisableResetsState:
 
         latch, statuses = self._state(db_conn, topic.id)
         assert latch is None
-        assert statuses == ["revoked"]
+        assert statuses == ["revoked", "revoked"]
 
     async def test_saving_a_positive_value_leaves_state_alone(
         self, client: httpx.AsyncClient, db_conn: sqlite3.Connection, tmp_path: Path
@@ -1555,4 +1559,4 @@ class TestHeartbeatDisableResetsState:
 
         latch, statuses = self._state(db_conn, topic.id)
         assert latch is not None
-        assert statuses == ["pending"]
+        assert statuses == ["pending", "pending"]
