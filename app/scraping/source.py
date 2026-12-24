@@ -39,6 +39,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import httpx
 from pydantic import BaseModel
 
+from app import __version__
 from app.feed_backoff import BACKOFF_BASE_MINUTES, BACKOFF_CAP_HOURS
 from app.models import FeedMode, Topic
 
@@ -50,6 +51,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+USER_AGENT = f"TopicWatch/{__version__}"
+"""Sent with every feed and article request, so a publisher can tell who is asking."""
 
 
 class FetchStatus(StrEnum):

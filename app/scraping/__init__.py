@@ -30,15 +30,13 @@ from app.crud import (
 from app.database import get_connection, get_db
 from app.log_redaction import redact_url
 from app.models import Article, FeedHealth, Topic
-from app.scraping.content import extract_article_content
+from app.scraping.content import _truncate, extract_article_content
 from app.scraping.exa import fetch_exa_source as fetch_exa_source
 from app.scraping.google_news import is_google_news_url, resolve_google_news_urls
 from app.scraping.rss import FeedEntry, fetch_feeds_for_topic
 from app.scraping.rss import FeedResponse as FeedResponse
-from app.scraping.source import Deadline as Deadline
-from app.scraping.source import FeedHealthOutcome as FeedHealthOutcome
-from app.scraping.source import FetchStatus as FetchStatus
 from app.scraping.source import (
+    USER_AGENT,
     article_identity,
     as_utc,
     assign_ranking_dates,
@@ -51,6 +49,9 @@ from app.scraping.source import (
     stored_story_keys,
     story_identity,
 )
+from app.scraping.source import Deadline as Deadline
+from app.scraping.source import FeedHealthOutcome as FeedHealthOutcome
+from app.scraping.source import FetchStatus as FetchStatus
 
 if TYPE_CHECKING:
     from app.config import ExaSettings
@@ -498,7 +499,9 @@ async def _extract_contents(
     if not fetch_batch:
         return []
     semaphore = asyncio.Semaphore(concurrency)
-    async with httpx.AsyncClient(timeout=article_fetch_timeout, follow_redirects=False) as fetch_client:
+    async with httpx.AsyncClient(
+        headers={"User-Agent": USER_AGENT}, timeout=article_fetch_timeout, follow_redirects=False
+    ) as fetch_client:
 
         async def _extract(entry: FeedEntry) -> str:
             async with semaphore:
@@ -632,7 +635,7 @@ def _store_articles(
     for (entry, content_hash), content in zip(fetch_batch, contents, strict=False):
         if isinstance(content, BaseException):
             logger.warning("Content extraction failed for %s: %s", redact_url(entry.url), fetch_error_label(content))
-            content = entry.summary
+            content = _truncate(entry.summary)
         resolved_content = content if isinstance(content, str) and content else None
         pending.append((entry, content_hash, resolved_content, None))
 

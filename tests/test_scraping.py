@@ -3755,3 +3755,108 @@ class TestArticleUrlsAreRedactedInLogs:
         self._assert_clean(
             caplog, "Content extraction failed", "Story unchanged since it was stored", "Dropped duplicate article"
         )
+
+
+class TestFeedFullText:
+    """F-I2: when the feed carries more of the article than the page gives up, use it."""
+
+    _FULL = "The feed itself carries the whole article text. " * 6
+
+    def test_the_longer_of_summary_and_content_is_kept(self) -> None:
+        raw = {
+            "title": "Post",
+            "link": "https://example.com/post",
+            "summary": "A teaser",
+            "content": [{"value": "plain"}, {"value": f"<p>{self._FULL}</p>"}],
+        }
+        entry = _parse_entry(raw, "feed")
+        assert entry is not None and entry.summary == self._FULL.strip()
+
+    def test_markup_does_not_count_as_length(self) -> None:
+        raw = {
+            "title": "Post",
+            "link": "https://example.com/post",
+            "summary": "A teaser with some words",
+            "content": [{"value": '<img src="https://example.com/a-very-long-image-name.png" alt="">Short'}],
+        }
+        entry = _parse_entry(raw, "feed")
+        assert entry is not None and entry.summary == "A teaser with some words"
+
+    async def test_the_feed_text_wins_over_a_shorter_extraction(self) -> None:
+        transport = _mock_transport({"example.com": (200, "<html><body><p>Subscribe to read.</p></body></html>")})
+        async with httpx.AsyncClient(transport=transport) as client:
+            with patch("app.scraping.content.trafilatura.extract", return_value="Subscribe to read."):
+                full = await extract_article_content("https://example.com/a", self._FULL, client=client)
+                teaser = await extract_article_content("https://example.com/a", "Teaser", client=client)
+
+        assert full == self._FULL
+        assert teaser == "Subscribe to read."
+
+    async def test_a_crashed_extraction_stores_a_capped_body(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        topic = create_topic(db_conn, Topic(name="Capped", description="d"))
+        db_conn.commit()
+        entry = FeedEntry(title="A", url="https://example.com/a", summary="word " * 20_000, source_feed="feed")
+        with (
+            patch("app.scraping.fetch_feeds_for_topic", return_value=FeedResponse(entries=[entry])),
+            patch("app.scraping.extract_article_content", AsyncMock(side_effect=RuntimeError("boom"))),
+        ):
+            result = await fetch_new_articles_for_topic(topic, db_path=db_path)
+
+        assert len(result.articles[0].raw_content or "") <= 5003
+
+
+class TestSourceHttpClients:
+    """F-I3/F-I4: one honest User-Agent, and no parsing on the event loop."""
+
+    async def test_feed_and_article_requests_identify_the_app(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        from app import __version__
+
+        agents: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            agents[request.url.path] = request.headers["user-agent"]
+            body = _SAMPLE_RSS if request.url.path == "/feed" else _SAMPLE_HTML
+            return httpx.Response(200, text=body)
+
+        original_init = httpx.AsyncClient.__init__
+
+        def patched_init(self_client, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            original_init(self_client, **kwargs)
+
+        topic = create_topic(
+            db_conn,
+            Topic(name="UA", description="d", feed_mode=FeedMode.MANUAL, feed_urls=["https://example.com/feed"]),
+        )
+        db_conn.commit()
+        with patch.object(httpx.AsyncClient, "__init__", patched_init):
+            await fetch_new_articles_for_topic(topic, db_path=db_path)
+            await extract_article_content("https://example.com/standalone")
+
+        assert set(agents) == {"/feed", "/article-1", "/article-2", "/standalone"}
+        assert set(agents.values()) == {f"TopicWatch/{__version__}"}
+
+    async def test_parsing_leaves_the_event_loop_free(self) -> None:
+        import threading
+
+        on_the_loop: list[str] = []
+        real_parse, real_extract = feedparser.parse, trafilatura.extract
+
+        def record(name: str, real):
+            def wrapper(*args, **kwargs):
+                if threading.current_thread() is threading.main_thread():
+                    on_the_loop.append(name)
+                return real(*args, **kwargs)
+
+            return wrapper
+
+        transport = _mock_transport({"/feed": (200, _SAMPLE_RSS), "/a": (200, _SAMPLE_HTML)})
+        with (
+            patch("app.scraping.rss.feedparser.parse", record("feed", real_parse)),
+            patch("app.scraping.content.trafilatura.extract", record("article", real_extract)),
+        ):
+            async with httpx.AsyncClient(transport=transport) as client:
+                assert len(await fetch_feed("https://example.com/feed", client)) == 2
+                assert await extract_article_content("https://example.com/a", client=client)
+
+        assert on_the_loop == []
