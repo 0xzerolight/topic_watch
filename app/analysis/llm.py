@@ -222,6 +222,11 @@ class NoveltyResult(BaseModel):
     # success path builds the result from ``NoveltyResponse``, which has no such
     # field, so the model cannot populate it.
     error: str | None = None
+    # True when ``error`` came from the provider being unreachable or refusing
+    # the account (bad key, exhausted quota, rate limit, gateway down), not from
+    # this batch. The checker must not count such a failure against the batch's
+    # analysis attempts: an outage would otherwise discard unread articles.
+    provider_failure: bool = Field(default=False, exclude=True)
     # The provider text behind ``error``, when there was one: a response that
     # failed the live contract is the only place the model's own (possibly
     # POSITIVE) finding still exists, so it is kept for inspection instead of
