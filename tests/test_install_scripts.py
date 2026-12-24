@@ -553,6 +553,17 @@ def test_install_of_a_commit_with_a_hardcoded_image_still_works(host: Sandbox) -
     assert host.running == _NEW
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="autostart is Linux only")
+@pytest.mark.parametrize("directory", ["topic-watch", "./topic-watch", "../home/topic-watch"])
+def test_install_into_a_relative_directory(host: Sandbox, directory: str) -> None:
+    """O8: the script changes directory, and systemd needs a plain absolute path."""
+    result = host.sh("install.sh", TOPIC_WATCH_DIR=directory, TOPIC_WATCH_AUTOSTART="yes")
+    assert result.returncode == 0, _output(result)
+    assert host.dotenv()["TOPIC_WATCH_IMAGE"] == _NEW
+    unit = (host.home / ".config" / "systemd" / "user" / "topic-watch.service").read_text()
+    assert f"WorkingDirectory={host.install}\n" in unit
+
+
 # --- update.sh ---
 
 
@@ -736,6 +747,18 @@ def test_failed_update_shows_the_logs_before_rolling_back(host: Sandbox) -> None
     assert result.returncode == 1
     assert f"logs of {_NEW}" in _output(result)
     assert host.calls.index("docker compose logs --tail 50") < host.calls.index("docker compose stop")
+
+
+@pytest.mark.parametrize("directory", ["topic-watch", "../home/topic-watch"])
+def test_update_of_a_relative_directory(host: Sandbox, directory: str) -> None:
+    """O8: .env is written after a `cd`, and the unit names the absolute path."""
+    host.seed_install()
+    (host.state / "unit").write_text(str(host.install))
+    result = host.sh("update.sh", TOPIC_WATCH_DIR=directory, FAKE_UNHEALTHY="new")
+    assert result.returncode == 1
+    assert host.running == _OLD
+    assert host.dotenv()["TOPIC_WATCH_IMAGE"] == _OLD
+    assert "systemctl --user stop topic-watch" in host.calls
 
 
 # --- install.ps1 ---

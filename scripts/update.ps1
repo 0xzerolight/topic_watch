@@ -10,6 +10,8 @@ $ErrorActionPreference = 'Stop'
 
 $ImageRepo = "ghcr.io/0xzerolight/topic_watch"
 $InstallDir = if ($env:TOPIC_WATCH_DIR) { $env:TOPIC_WATCH_DIR } else { Join-Path $env:LOCALAPPDATA "TopicWatch" }
+# This script changes directory, which would move a relative path.
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 $EnvFile = Join-Path $InstallDir ".env"
 $ComposeFile = Join-Path $InstallDir "docker-compose.yml"
 $DataDir = Join-Path $InstallDir "data"

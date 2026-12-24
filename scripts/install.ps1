@@ -28,6 +28,8 @@ $Branch = if ($env:TOPIC_WATCH_REF) { $env:TOPIC_WATCH_REF } else { "main" }
 # Image tags carry no "v": git tag v1.5.3 published image 1.5.3.
 $ImageTag = if ($Branch -match '^v\d+\.\d+\.\d+$') { $Branch.Substring(1) } else { "latest" }
 $InstallDir = if ($env:TOPIC_WATCH_DIR) { $env:TOPIC_WATCH_DIR } else { Join-Path $env:LOCALAPPDATA "TopicWatch" }
+# This script changes directory, which would move a relative path.
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 $EnvFile = Join-Path $InstallDir ".env"
 
 # Read a key's value out of .env, or $null if absent. Quotes and an inline

@@ -6,6 +6,8 @@ set -euo pipefail
 REPO="0xzerolight/topic_watch"
 IMAGE_REPO="ghcr.io/${REPO}"
 INSTALL_DIR="${TOPIC_WATCH_DIR:-$HOME/topic-watch}"
+# This script changes directory, which would move a relative path.
+case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;; esac
 ENV_FILE="$INSTALL_DIR/.env"
 
 # --- Colors (degrade gracefully) ---
@@ -131,6 +133,8 @@ if [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
 fi
 
 cd "$INSTALL_DIR"
+# Without any "." or "..", as install.sh wrote it into the systemd unit.
+INSTALL_DIR="$PWD"
 
 # AUG-060: derive the effective port from the persisted .env, the same
 # source docker-compose.yml itself reads, not just the process environment —

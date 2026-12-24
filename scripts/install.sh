@@ -31,6 +31,8 @@ if [[ "$BRANCH" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     IMAGE_TAG="${BRANCH#v}"
 fi
 INSTALL_DIR="${TOPIC_WATCH_DIR:-$HOME/topic-watch}"
+# This script changes directory, which would move a relative path.
+case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;; esac
 ENV_FILE="$INSTALL_DIR/.env"
 
 # Read a KEY's value out of .env, or print nothing if absent/missing (mirrors
@@ -229,6 +231,8 @@ fi
 # --- Create install directory ---
 info "Installing to ${BOLD}${INSTALL_DIR}${RESET}"
 mkdir -p "$INSTALL_DIR/data"
+# Without any "." or "..", which systemd refuses in a WorkingDirectory.
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
 
 # --- Download production compose file ---
 COMPOSE_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/docker-compose.prod.yml"
