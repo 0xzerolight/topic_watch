@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import litellm
 import pytest
 
 from app.analysis.knowledge import KnowledgeUpdatePlan
@@ -3101,8 +3102,9 @@ class TestAnalysisFailureIsResumable:
         db_path: Path,
         topic: Topic,
         articles: list[Article],
+        failed: NoveltyResult | None = None,
     ):
-        failed = NoveltyResult(has_new_info=False, confidence=0.0, error="LLM analysis failed")
+        failed = failed or NoveltyResult(has_new_info=False, confidence=0.0, error="LLM analysis failed")
         with (
             patch(
                 "app.checker.fetch_new_articles_for_topic",
@@ -3146,6 +3148,64 @@ class TestAnalysisFailureIsResumable:
         ).fetchone()
         assert row["analysis_attempts"] == MAX_ANALYSIS_ATTEMPTS
         assert row["processed"] == 1
+
+    async def test_a_provider_outage_never_uses_up_the_articles_attempts(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        """An outage says nothing about the batch, so it must not discard unread news."""
+        topic = _make_topic(db_conn, name="Outage")
+        article = create_article(db_conn, _make_article(id=None, topic_id=topic.id))
+        db_conn.commit()
+        down = NoveltyResult(
+            has_new_info=False,
+            confidence=0.0,
+            error="AuthenticationError: bad key",
+            provider_failure=True,
+            prompt_tokens=11,
+            completion_tokens=3,
+        )
+
+        for _ in range(MAX_ANALYSIS_ATTEMPTS + 2):
+            result = await self._failing_analysis_check(db_conn, db_path, topic, [article], failed=down)
+
+        row = db_conn.execute(
+            "SELECT processed, analysis_attempts FROM articles WHERE id = ?", (article.id,)
+        ).fetchone()
+        assert (row["processed"], row["analysis_attempts"]) == (0, 0)
+        # What the failed call did consume is still on the check.
+        assert (result.prompt_tokens, result.completion_tokens) == (11, 3)
+
+    @pytest.mark.parametrize(
+        ("exc", "attempts"),
+        [
+            (litellm.RateLimitError("quota", llm_provider="openai", model="gpt-4o-mini"), 0),
+            (litellm.Timeout("slow", model="gpt-4o-mini", llm_provider="openai"), 1),
+        ],
+    )
+    async def test_a_merge_lost_to_an_outage_is_not_counted_either(
+        self, db_conn: sqlite3.Connection, db_path: Path, exc: Exception, attempts: int
+    ) -> None:
+        topic = _make_topic(db_conn, name="MergeOutage")
+        article = create_article(db_conn, _make_article(id=None, topic_id=topic.id))
+        db_conn.commit()
+        novelty = NoveltyResult(has_new_info=True, summary="New", confidence=0.9, relevance=0.9)
+
+        with (
+            patch(
+                "app.checker.fetch_new_articles_for_topic",
+                new_callable=AsyncMock,
+                return_value=FetchResult(articles=[article], total_feed_entries=1),
+            ),
+            patch("app.checker.analyze_articles", new_callable=AsyncMock, return_value=novelty),
+            patch("app.checker.prepare_knowledge_update", new_callable=AsyncMock, side_effect=exc),
+            patch("app.checker.deliver_notification_intents", _per_url_mock(ok=True)),
+        ):
+            await check_topic(topic, _make_settings(), db_path=db_path)
+
+        row = db_conn.execute(
+            "SELECT processed, analysis_attempts FROM articles WHERE id = ?", (article.id,)
+        ).fetchone()
+        assert (row["processed"], row["analysis_attempts"]) == (0, attempts)
 
     async def test_unprocessed_articles_are_re_analyzed_on_a_later_cycle(
         self, db_conn: sqlite3.Connection, db_path: Path

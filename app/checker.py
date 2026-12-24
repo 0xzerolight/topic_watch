@@ -21,7 +21,7 @@ from app.analysis.knowledge import (
     prepare_knowledge_update,
     reported_article_ids,
 )
-from app.analysis.llm import analyze_articles
+from app.analysis.llm import analyze_articles, is_provider_failure
 from app.check_context import check_id_var, cycle_id_var, generate_check_id
 from app.config import Settings
 from app.crud import (
@@ -580,6 +580,9 @@ async def _check_topic_inner(
     # or the model refused it as insufficient. Both leave the stored baseline
     # behind the evidence, so both leave the articles unfinished.
     knowledge_stale = False
+    # True when what failed was the provider (down, throttling, refusing the
+    # account), in the analysis or in the merge, rather than anything about this batch.
+    provider_outage = novelty.provider_failure
     should_notify = False
     notification: tuple[str, str] | None = None
     knowledge_plan: KnowledgeUpdatePlan | None = None
@@ -647,6 +650,7 @@ async def _check_topic_inner(
                 # new-info-bearing articles processed, so the next cycle
                 # re-attempts the knowledge update (no silent drift).
                 knowledge_stale = True
+                provider_outage = is_provider_failure(exc)
                 result.stage_error = f"knowledge_update_failed: {_summarize_exc(exc)}"
             if should_notify:
                 notification = format_notification(topic.name, novelty)
@@ -668,10 +672,17 @@ async def _check_topic_inner(
     # Articles dropped to fit the model's context window are in the same position:
     # they were paid for and stored, but never read. Marking them processed with
     # the rest is how they used to disappear unanalyzed.
+    #
+    # A provider outage carries no attempt at all: the cap exists to retire a batch
+    # that cannot be analyzed, and an outage longer than three checks would spend it
+    # on articles nobody has read. ``is_provider_failure`` keeps that narrow, so a
+    # batch that breaks the provider by its own content still gets abandoned.
     analyzed_ids, dropped_ids = _split_batch(articles, reported_article_ids(novelty))
     unfinished = bool(novelty.error) or knowledge_stale
     article_ids = [] if unfinished else analyzed_ids
     failed_article_ids = (analyzed_ids + dropped_ids) if unfinished else dropped_ids
+    if provider_outage:
+        failed_article_ids = []
 
     # --- C3: THE durable transition. Knowledge + revision + article disposition
     # + CheckResult in one commit, fenced by the P0 generation and knowledge
