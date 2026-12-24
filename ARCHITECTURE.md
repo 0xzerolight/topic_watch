@@ -2,7 +2,7 @@
 
 ## System Overview
 
-Topic Watch monitors user-defined topics by fetching articles — from RSS feeds (an auto-generated news search, or manually configured URLs) or, per-topic, the optional Exa AI search API — then uses an LLM to determine whether the articles contain genuinely new information compared to what is already known. Notifications are sent only when something novel clears the topic's confidence, relevance and importance gates. Silence is the default.
+Topic Watch monitors user-defined topics by fetching articles — from RSS feeds (an auto-generated news search, manually configured URLs, or both) or, per-topic, the optional Exa AI search API — then uses an LLM to determine whether the articles contain genuinely new information compared to what is already known. Notifications are sent only when something novel clears the topic's confidence, relevance and importance gates. Silence is the default.
 
 ```
                     ┌──────────────────────────┐
@@ -62,14 +62,14 @@ All application code lives under `app/`.
 
 | Module | Responsibility |
 |--------|---------------|
-| `checker.py` | Orchestrates the full check pipeline in phases that never hold a database connection across a network or LLM call: snapshot (P0) → fetch (P1) → analyze (P2) → generate the knowledge update (P3) → one durable transaction committing knowledge + article state + `CheckResult` + delivery intents (C3) → notification/webhook sends (P4) → record the delivery outcome (C4) → Silence Heartbeat (P5). `check_topic()` is the primary entry point. `check_all_topics()` iterates due topics. `retry_pending_notifications()` drains queued delivery intents; `retry_pending_check_intents()` resumes accepted manual checks a dead process left behind. `initialize_new_topic()` builds initial knowledge for NEW topics through the same snapshot/offline-work/durable-commit shape. |
-| `scheduler.py` | APScheduler 3.x `AsyncIOScheduler`, four jobs: every-minute tick (`_scheduled_check` — runs the check cycle, then initializes one NEW topic), stuck-topic recovery (every 5 min, 15-min timeout), weekly verified backup then VACUUM (Sun 3 AM; a failed backup skips the VACUUM), daily cleanup (4 AM: articles, delivery/check-intent ledgers, model answers of old quiet checks, health rows of feeds no topic uses). Only the minute tick has jitter; all jobs coalesce and are single-instance. One process at a time runs a scheduler: `start_scheduler()` takes an advisory lock on `scheduler.lock` beside the database and returns `None` without one, so extra web workers serve requests only. Per-job outcomes (last success/error, consecutive failures, missed runs) are recorded and reported by `/health`. The check cycle (`_run_check_cycle`) snapshots due topics, then drains pending notification/webhook retries and resumes accepted check intents *alongside* the per-topic checks in one `asyncio.gather()` rather than ahead of them, so a retry backlog cannot delay a tick's due-topic work. The lease is `fcntl.flock`, so it is enforced on POSIX only; on a platform without `fcntl` the acquire is a no-op and the documented one-worker rule is all there is. Each due topic runs under `CHECK_TIMEOUT_SECONDS` (540 s, under the 600 s guard-eviction threshold); there is no whole-cycle deadline — the scheduler tick relies on that bound plus APScheduler `max_instances=1` / `coalesce=True`, the web UI and the CLI on the per-topic bound alone. |
+| `checker.py` | Orchestrates the full check pipeline in phases that never hold a database connection across a network or LLM call: snapshot (P0) → fetch (P1) → analyze (P2) → generate the knowledge update (P3) → one durable transaction committing knowledge + article state + `CheckResult` + delivery intents (C3) → notification/webhook sends (P4) → record the delivery outcome (C4) → Silence Heartbeat (P5). `check_topic()` is the primary entry point; callers go through `run_bounded_check()`, which applies the time limit and records a check that timed out or raised. `admit_checks()` durably accepts a check for each topic of a batch. `check_all_topics()` iterates due topics. `retry_pending_notifications()` drains queued delivery intents; `retry_pending_check_intents()` resumes accepted manual checks a dead process left behind. `initialize_new_topic()` builds initial knowledge for NEW topics through the same snapshot/offline-work/durable-commit shape. |
+| `scheduler.py` | APScheduler 3.x `AsyncIOScheduler`, four jobs: every-minute tick (`_scheduled_check` — runs the check cycle, then initializes one NEW topic), stuck-topic recovery (every 5 min, 15-min timeout), weekly verified backup then VACUUM (Sun 3 AM; a failed backup skips the VACUUM), daily cleanup (4 AM: articles, delivery/check-intent ledgers, model answers of old quiet checks, health rows of feeds no topic uses). Only the minute tick has jitter; all jobs coalesce and are single-instance. One process at a time runs a scheduler: `start_scheduler()` takes an advisory lock on `scheduler.lock` beside the database and returns `None` without one, so extra web workers serve requests only. Per-job outcomes (last success/error, consecutive failures, missed runs) are recorded and reported by `/health`. The check cycle (`_run_check_cycle`) snapshots due topics, then queues due digests, drains pending notification/webhook retries and resumes accepted check intents *alongside* the per-topic checks in one `asyncio.gather()` rather than ahead of them, so a retry backlog cannot delay a tick's due-topic work. Over the monthly token limit a scheduled cycle runs only the drains, and no NEW topic is initialized. The lease is `fcntl.flock`, so it is enforced on POSIX only; on a platform without `fcntl` the acquire is a no-op and the documented one-worker rule is all there is. Each due topic runs under `CHECK_TIMEOUT_SECONDS` (540 s, under the 600 s guard-eviction threshold); there is no whole-cycle deadline — the scheduler tick relies on that bound plus APScheduler `max_instances=1` / `coalesce=True`, the web UI and the CLI on the per-topic bound alone. |
 
 ### LLM Analysis
 
 | Module | Responsibility |
 |--------|---------------|
-| `analysis/llm.py` | LiteLLM + Instructor wrappers. `NoveltyResponse` is the strict live provider contract (`relevance`/`importance` required, no defaults); `analyze_articles` decodes into it and converts to `NoveltyResult`, the permissive internal/stored shape every scoring field defaults on (so pre-existing `llm_response` blobs still re-parse). Also defines `KnowledgeStateUpdate` and `TokenUsage`. Token counting, rate limit backoff with exponential delay. Returns safe default (`has_new_info=False`, `confidence=0.0`) on analysis failure. |
+| `analysis/llm.py` | LiteLLM + Instructor wrappers. `NoveltyResponse` is the strict live provider contract (`relevance`/`importance` required, no defaults); `analyze_articles` decodes into it and converts to `NoveltyResult`, the permissive internal/stored shape every scoring field defaults on (so pre-existing `llm_response` blobs still re-parse). Also defines `KnowledgeStateUpdate` and `TokenUsage`. Token counting, rate limit backoff with exponential delay. Returns safe default (`has_new_info=False`, `confidence=0.0`) on analysis failure. `is_provider_failure()` tells a provider outage from a batch that cannot be analyzed. |
 | `analysis/prompts.py` | System and user prompt builders for novelty detection and knowledge init/update/compress. Articles truncated to 1500 chars in prompts. |
 | `analysis/knowledge.py` | Knowledge state initialization and updates with DB persistence. Token budget enforcement via summary compression. |
 | `analysis/restatement.py` | Pure phrase-matching filter (`filter_restated_key_facts`, re-exported by `llm.py`). Drops a key fact only when it is a clear restatement of the existing knowledge summary (normalized verbatim or long contiguous n-gram match), so already-known facts aren't re-flagged as new. Conservative by design. |
@@ -80,23 +80,24 @@ All application code lives under `app/`.
 
 | Module | Responsibility |
 |--------|---------------|
-| `scraping/__init__.py` | `fetch_new_articles_for_topic()` - orchestrates feed fetch, dedup against DB, cross-topic content reuse, concurrent content extraction (semaphore-limited), and article storage. |
+| `scraping/__init__.py` | `fetch_new_articles_for_topic()` - orchestrates feed fetch, mute terms, publication cutoff (`published_cutoff()`), dedup against DB, cross-topic content reuse, concurrent content extraction (semaphore-limited), and article storage. |
 | `scraping/source.py` | Neutral source layer shared by every fetcher (RSS/Exa alike): `FeedEntry`/`FeedResponse` DTOs, `FetchStatus`, article/story identity and dedup helpers, a monotonic per-attempt `Deadline`, and the `register_source`/`fetch_feeds_for_topic` mode-to-fetcher registry. Sources register themselves at import; this module imports no source. |
-| `scraping/rss.py` | RSS/Atom feed fetching via httpx + feedparser. Converts entries to `FeedEntry` models. Retry on timeouts and 5xx. Feed health callbacks. |
-| `scraping/content.py` | Article HTML fetch + trafilatura content extraction. Falls back to RSS summary on failure. Content truncated to 5000 chars at word boundary. |
-| `scraping/providers.py` | News search provider definitions. `NewsProvider` Protocol plus `GoogleNewsProvider` / `BingNewsProvider` concrete classes that build keyword-search feed URLs from topic name + description (auto feed mode). |
+| `scraping/rss.py` | RSS/Atom feed fetching via httpx + feedparser, and the auto, manual and hybrid fetchers. Hybrid runs the other two at once and keeps a story both carry from the topic's own feeds. Converts entries to `FeedEntry` models. Retry on timeouts and 5xx. Feed health callbacks. |
+| `scraping/content.py` | Article HTML fetch + trafilatura content extraction. The feed's own text is used when extraction fails or when it is the longer of the two. Content truncated to 5000 chars at word boundary. |
+| `scraping/providers.py` | News search provider definitions. `NewsProvider` Protocol plus `GoogleNewsProvider` / `BingNewsProvider` concrete classes that build keyword-search feed URLs from the topic's `search_query`, or its name + description when unset (auto and hybrid feed modes). |
 | `scraping/routing.py` | Health-based provider cascade. Tracks per-provider health in-memory and selects the first healthy provider per cycle (Bing first, Google second). Separate from the per-URL `feed_health` table. |
-| `scraping/exa.py` | Exa AI search source for EXA-mode topics. `fetch_exa_entries()` queries the Exa `/search` API and maps results straight to `FeedEntry`, bypassing feedparser. Same hardening as `webhooks.send_webhook` (scheme allowlist, offloaded SSRF check, no redirects, redacted logging, never raises). Exa returns page text, carried through as prefetched `FeedEntry.content` so the pipeline skips a second fetch. |
+| `scraping/discovery.py` | Finds the feed behind a web page: `known_feed_url()` rewrites addresses of well-known sites, `discover_feeds()` reads the page's `<link rel="alternate">` tags. Returns only URLs that were fetched and parsed as a feed. |
+| `scraping/exa.py` | Exa AI search source for EXA-mode topics. `fetch_exa_entries()` queries the Exa `/search` API (with the topic's `search_query` when set) and maps results straight to `FeedEntry`, bypassing feedparser. Same hardening as `webhooks.send_webhook` (scheme allowlist, offloaded SSRF check, no redirects, redacted logging, never raises). Exa returns page text, carried through as prefetched `FeedEntry.content` so the pipeline skips a second fetch. |
 | `scraping/google_news.py` | Resolves opaque Google News redirect URLs (`news.google.com/rss/articles/...`) to real article URLs via Google's `batchexecute` endpoint. |
 
 ### Data Layer
 
 | Module | Responsibility |
 |--------|---------------|
-| `models.py` | Pydantic models: `Topic`, `Article`, `KnowledgeState`, `KnowledgeRevision`, `CheckResult`, `FeedHealth`, `DashboardStats`, `PendingNotification`, `PendingWebhook`, `CheckIntent`. Enums: `TopicStatus` (new/researching/ready/error), `FeedMode` (auto/manual/exa), `KnowledgeRevisionSource` (init/update). Each model has `from_row()` and `to_insert_dict()` for SQLite interop; datetime cells are coerced defensively. |
-| `crud.py` | All SQL (parameterized), grouped by model: CRUD, feed-health upserts, notification + webhook retry queues, check-intent admission/claim/apply/release, dashboard aggregation, article retention cleanup, stuck-topic recovery. |
+| `models.py` | Pydantic models: `Topic`, `Article`, `KnowledgeState`, `KnowledgeRevision`, `CheckResult`, `FeedHealth`, `DashboardStats`, `PendingNotification`, `PendingWebhook`, `CheckIntent`. Enums: `TopicStatus` (new/researching/ready/error), `FeedMode` (auto/manual/exa/hybrid), `KnowledgeRevisionSource` (init/update, plus unknown for an unrecognized stored value), `NotifyFrequency` (instant/daily/weekly), `NotifyDisposition`, `NotificationKind`, `HeartbeatKind`, `DeliveryStatus`, `CheckIntentStatus`. Each persisted model has `from_row()` and `to_insert_dict()` for SQLite interop; datetime cells are coerced defensively. |
+| `crud.py` | All SQL (parameterized), grouped by model: CRUD, feed-health upserts, per-topic feed validators, notification + webhook retry queues, digest queue, check-intent admission/claim/apply/release, monthly LLM usage, dashboard aggregation, article retention cleanup, stuck-topic recovery. |
 | `database.py` | SQLite connection factory (WAL mode, foreign keys, busy timeout). Schema init (`init_db`). `backup_database()` uses the sqlite3 backup API (not a file copy — safe under WAL) and runs `PRAGMA integrity_check`, discarding and raising `BackupVerificationError` on a bad backup. Backups land in `backups/` beside the database under a prefix per kind: `topic_watch.*` before migrations (newest 5 kept), `weekly.*` (newest 2 kept), `manual.*` from `topic-watch backup` (never pruned). Migration runner (`run_migrations`) backs up the DB first, validates `schema_version` is an exact contiguous prefix of the registry (else `SchemaLedgerError`), then applies each pending migration's `up()` plus its ledger row inside one `BEGIN IMMEDIATE` per version. |
-| `migrations/` | 31 sequential migrations (`m001`–`m031`) registered in `__init__.py` as `(version, description, up_function)` tuples. Tracked in `schema_version`. Append-only. |
+| `migrations/` | 39 sequential migrations (`m001`–`m039`) registered in `__init__.py` as `(version, description, up_function)` tuples. Tracked in `schema_version`. Append-only. |
 | `interval.py` | Human-readable interval parsing/formatting (`m`/`h`/`d`/`w`/`M`, combined syntax like `"1w 3d 2h"`). Enforces min/max interval bounds. |
 | `opml.py` | OPML import/export. Parses feeds from RSS readers (FreshRSS, Miniflux, TT-RSS), validates feed URLs, and exports topics as OPML. |
 
@@ -108,20 +109,23 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 |--------|---------------|
 | `web/routers/__init__.py` | Aggregate router. Includes the per-domain routers in include-order so static topic paths (`/topics/search`, `/topics/new`) register before the dynamic `/topics/{topic_id}` route. |
 | `web/routers/dashboard.py` | Dashboard page, `/health` check (liveness plus a `scheduler` block reporting background-monitoring freshness; the status code reflects liveness only), and topic search. Computes dashboard stats directly on each request via `get_dashboard_stats()` — no cache; a TTL cache here used to lag every stat card for up to 60s after a mutation. |
-| `web/routers/topics.py` | Topic CRUD, detail/articles pages, manual check + init triggers, and the knowledge revision timeline — `GET /topics/{topic_id}/knowledge-diff/{revision_id}` returns one revision's diff against its predecessor as an HTMX partial. `GET /topics/{topic_id}/check-progress` is what the detail page polls while a check is accepted or running. |
+| `web/routers/topics.py` | Topic CRUD, detail/articles pages, manual check + init triggers, re-sending a past finding, and the knowledge revision timeline — `GET /topics/{topic_id}/knowledge-diff/{revision_id}` returns one revision's diff against its predecessor as an HTMX partial. `GET /topics/{topic_id}/check-progress` is what the detail page polls while a check is accepted or running. |
+| `web/routers/_topic_create.py` | `create_topic_from_form()`: validates a submission, stores the topic and queues its research. Shared by the form and `POST /api/v1/topics`. |
+| `web/routers/atom.py` | Per-topic Atom feed (`GET /atom/{token}.xml`) and the POST that enables, rotates or disables its link. |
 | `web/routers/exports.py` | Data export endpoints: all-topics JSON (`/export/topics/json`) and per-topic JSON/CSV (`/topics/{id}/export/json`, `/topics/{id}/export/csv`). |
-| `web/routers/settings.py` | Setup wizard, settings editor, and notification-test endpoint (tests the URLs in the form, saved or not). Reads/writes config via `load_settings()` / `save_settings_to_yaml()`. |
-| `web/routers/feed_health.py` | Global feed-health dashboard and feed-URL validation endpoint (rate-limited). |
+| `web/routers/settings.py` | Setup wizard, settings editor, and the LLM-test and notification-test endpoints (they test the values in the form, saved or not). Reads/writes config via `load_settings()` / `save_settings_to_yaml()`. |
+| `web/routers/feed_health.py` | Global feed-health dashboard, `POST /feeds/retry` (ends a feed's backoff), and the feed-URL validation endpoint (rate-limited), which suggests the feeds of a URL that is a web page. |
 | `web/routers/opml.py` | OPML import/export. Bulk topics-JSON export lives in `exports.py`, not here. |
 | `web/routers/background.py` | Background-task helpers (`_run_init`, admitted checks) that run after the request connection closes, each opening its own DB connection. Coordinates via the shared `_checking_state`. |
 | `web/routers/templates.py` | Shared `Jinja2Templates` instance and template filters (`timeago`, `localtime`, `sanitize_error`, `mask_url`, `confidence_badge`). Filters are module-level for unit testing. |
-| `web/routers/_validation.py` | Shared topic-form validation (`validate_topic_form`) used by create and edit handlers. |
-| `web/api.py` | JSON API v1 (`/api/v1`). Read-only endpoints (list/get topics, checks, knowledge, findings) plus one CSRF-protected mutation to trigger a check. Reuses CRUD and Pydantic models. |
-| `web/findings.py` | `stored_findings()`: reads a check's recorded novelty findings back for the pages and the API. |
-| `web/state.py` | Process-global web state: `CheckingState` (in-progress check tracking with stale-lock detection) and the in-memory feed-validation rate limiter. No cache — dashboard stats are queried at render time. |
-| `web/csrf.py` | Signed double-submit cookie CSRF middleware + `verify_csrf` dependency. Sets an HMAC-signed token cookie on responses (an unsigned legacy cookie is adopted and upgraded in place), validates POST/PUT/DELETE via `Sec-Fetch-Site` first, then the `X-CSRF-Token` header (HTMX) or `csrf_token` form field. |
+| `web/routers/_validation.py` | Shared topic-form validation (`validate_topic_form` and the per-field `parse_*` helpers) used by topic creation and the edit handler. |
+| `web/api.py` | JSON API v1 (`/api/v1`). Read endpoints (topics, checks, knowledge, findings) plus three mutations behind `verify_api_csrf`: create a topic, enable or disable one, trigger a check. Reuses CRUD and Pydantic models. |
+| `web/findings.py` | `stored_findings()`: reads a check's recorded novelty findings back for the pages, the API and the Atom feed. |
+| `web/state.py` | Process-global web state: `CheckingState` (in-progress check tracking with stale-lock detection), the claim tokens of sends in flight, and the in-memory feed-validation rate limiter. No cache — dashboard stats are queried at render time. |
+| `web/csrf.py` | Signed double-submit cookie CSRF middleware + `verify_csrf` dependency. Sets an HMAC-signed token cookie on responses other than `/static/` and `/atom/` (an unsigned legacy cookie is adopted and upgraded in place), validates POST/PUT/DELETE via `Sec-Fetch-Site` first, then the `X-CSRF-Token` header (HTMX) or `csrf_token` form field. `verify_api_csrf`, for the JSON API, also admits a script that sends `X-Topic-Watch: 1` and nothing only a browser would send. |
 | `web/dependencies.py` | FastAPI dependency injection: `get_db_conn` (per-request connection with auto-commit/rollback), `get_settings` (from `app.state`). |
-| `web/setup_middleware.py` | ASGI middleware that redirects all routes to `/setup` while `app.state.setup_required` is set (exempts `/setup`, `/health`, `/static`). |
+| `web/setup_middleware.py` | ASGI middleware that redirects all routes to `/setup` while `app.state.setup_required` is set (exempts `/setup`, `/health`, `/static`, `/atom`; API paths get a JSON 503). |
+| `web/host_allowlist.py` | `HostAllowlistMiddleware`: rejects a `Host` header that is not a local name, an IP literal or listed in `TOPIC_WATCH_ALLOWED_HOSTS`. |
 
 ### Infrastructure
 
@@ -129,25 +133,27 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 |--------|---------------|
 | `main.py` | FastAPI app + lifespan. Runs migrations, starts/stops the scheduler, mounts the web routers, JSON API, and static files. Middleware stack (outermost first): `RequestIdMiddleware` (per-HTTP-request correlation id, distinct from a check's own correlation id — see `check_context.py` below) → `HostAllowlistMiddleware` (rejects an untrusted `Host` header before routing) → `SetupRedirectMiddleware` → `CSRFMiddleware`. |
 | `config.py` | Pydantic `BaseSettings` with YAML source. Priority: env > YAML > defaults. `load_settings()` / `save_settings_to_yaml()`; `CLOUD_PROVIDERS` / `LOCAL_PROVIDER_DEFAULTS` provider lists. |
-| `logging_config.py` | Plain text or JSON structured logging. Controlled by `TOPIC_WATCH_LOG_FORMAT` and `TOPIC_WATCH_LOG_LEVEL` env vars. |
+| `logging_config.py` | Plain text or JSON structured logging. Controlled by `TOPIC_WATCH_LOG_FORMAT` and `TOPIC_WATCH_LOG_LEVEL` env vars. Access lines drop successful `/health` probes and mask Atom feed tokens. |
 | `check_context.py` | Correlation IDs via `contextvars.ContextVar`. `check_id_var` (per topic-check/init run) and `cycle_id_var` (per scheduler tick) are distinct from `main.py`'s `request_id_var` (per HTTP request) — a request that triggers a synchronous check carries both ids. `CheckIdFilter` injects whichever is set into all log records. |
 | `clock.py` | The process's monotonic clock as one seam: `monotonic_now()`. In-process liveness — how long a check guard has been held, how much of a provider cooldown is left, how old a rate-limit window entry is, how fresh a scheduler job's last run is — is measured on it, never by differencing wall-clock readings, so a host clock step cannot expire or extend it. Consumers: `web/state.py`, `scraping/routing.py`, `scheduler.py`; other monotonic timers (`scraping/google_news.py`'s rate-limit cooldown, `analysis/llm.py`'s retry budget and mode-hint TTL, `scraping/source.py`'s `Deadline`) still read `time.monotonic()` directly. Durable due-times (`feed_backoff.py`, delivery-claim leases) deliberately stay wall clock: a monotonic reading means nothing across processes. Tests patch `app.clock.monotonic_now` once. |
 | `url_validation.py` | SSRF protection. Blocks private/reserved IPs (localhost, 10.x, 172.16-31.x, 192.168.x, link-local, CGNAT 100.64.0.0/10, IPv6 ULA). |
-| `feed_backoff.py` | `feed_backoff_until()` — stateless exponential backoff for persistently-failing feeds, computed from `feed_health` consecutive failures. Bounded by `feed_backoff_base_minutes` / `feed_backoff_cap_hours`. |
-| `notifications.py` | Apprise wrapper. `format_notification()` formats a `NoveltyResult` into title/body. `send_single_notification()` delivers one per-target intent (sync Apprise call wrapped in `asyncio.to_thread()`). Re-exports `redact_url` from `log_redaction.py`. |
-| `log_redaction.py` | Log-hygiene helper. `redact_url` strips userinfo, query strings, fragments, and long (likely-secret) path segments from notification/webhook URLs, keeping scheme + host + a short path prefix for diagnostics. |
-| `webhooks.py` | JSON POST to configured webhook endpoints. `build_webhook_intents()` creates one durable per-target intent inside the check's C3 transaction; `deliver_webhook_intents()` claims, sends and applies the outcome for each, concurrently. `retry_pending_webhooks()` drains due intents alongside each check cycle's due topics. |
-| `heartbeat.py` | Silence Heartbeat decision logic. `evaluate_heartbeat()` counts the leading run of failing `stage_error`s for a topic and returns a pure `HeartbeatAction` (alert, recovery, or nothing) with the formatted message. No DB writes, no sends — the checker owns the latch and the delivery. |
+| `feed_backoff.py` | `feed_backoff_until()` — stateless exponential backoff for a topic's own persistently-failing feeds, computed from `feed_health` consecutive failures. Bounded by `feed_backoff_base_minutes` / `feed_backoff_cap_hours`. |
+| `notifications.py` | Apprise wrapper. `split_target()` separates a target line's optional `tag=` prefix from its URL; `route_targets()` picks the targets a finding goes to under the topic's `notify_rules`. `format_notification()` and `format_digest()` build a title/body bounded to channel limits; `topic_link()` ends it with the topic's address when `public_url` is set. `send_single_notification()` delivers one per-target intent (sync Apprise call wrapped in `asyncio.to_thread()`). Re-exports `redact_url` from `log_redaction.py`. |
+| `digest.py` | Digest Mode. `send_due_digests()` turns the queued findings of a daily or weekly topic into one message per target once the latest 08:00 (Monday's for weekly, in the server's time zone) has passed; the notification drain sends it. |
+| `log_redaction.py` | Log-hygiene helper. `redact_url` strips userinfo, query strings, fragments, and long (likely-secret) path segments from notification/webhook URLs, keeping scheme + host + a short path prefix for diagnostics; a non-HTTP scheme gets a fingerprint instead. `redact_feed_path` masks the token in an Atom feed path. |
+| `webhooks.py` | JSON POST to configured webhook endpoints. `build_webhook_intents()` creates one durable per-target intent inside the check's C3 transaction, and `build_heartbeat_webhook_intents()` does it for outage messages; `deliver_webhook_intents()` claims, sends and applies the outcome for each, concurrently. `retry_pending_webhooks()` drains due intents alongside each check cycle's due topics. |
+| `heartbeat.py` | Silence Heartbeat decision logic. `evaluate_heartbeat()` counts a topic's leading run of checks with failing sources or failing analysis and returns a pure `HeartbeatDecision` (alert or recovery, with the formatted message) or `None`. No DB writes, no sends — the checker owns the latch and the delivery. |
 | `cli.py` | Argparse CLI: `list`, `check`, `check-all`, `init`, `backup`, `doctor` (secret-safe diagnostic report for bug reports). |
 
 ### Frontend
 
-- `templates/` - 21 Jinja2 templates. Pico CSS + HTMX base layout; partials for dynamic updates.
+- `templates/` - 25 Jinja2 templates. Pico CSS + HTMX base layout; partials for dynamic updates.
 - `static/themes.css` - Color themes (Nord, Dracula, Solarized, High Contrast, Tokyo Night).
 - `static/components.css` - Component styles (cards, badges, tables) layered on Pico.
 - `static/theme.js` - Theme switcher with localStorage persistence.
 - `static/notifications.js` - Browser notifications: polls `/api/v1/findings` from any open tab. Also the htmx error toast.
 - `static/localtime.js` - Shows server-rendered UTC times in the browser's time zone.
+- `static/feed_source.js` - Feed Source fieldset of the topic forms: shows the feed URL box, applies a discovered feed.
 - `static/vendor/` - Vendored Pico CSS + HTMX. No build tooling.
 
 ## Key Design Decisions
@@ -184,15 +190,18 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 
 | Table | Purpose |
 |-------|---------|
-| `topics` | Core entity. Name, description, `feed_urls` (JSON array), `feed_mode` (auto/manual/exa), `status`, `is_active`, `status_changed_at`, `check_interval_minutes`, `tags` (JSON array), per-topic `confidence_threshold` / `relevance_threshold` (m011, nullable overrides), `init_attempts` (m013), `novelty_instruction` (m022, nullable, ≤500 chars, injected into the novelty prompt), `importance_threshold` (m023, nullable 1-5; NULL = notify on any importance), `heartbeat_alerted_at` (m024, nullable Silence Heartbeat latch — stamped when a "sources failing" alert is sent, cleared on recovery), `generation` (m026, opaque per-incarnation id; fences a stale in-flight writer from a delete+recreate that recycled the rowid). |
-| `articles` | Fetched articles linked to a topic. Deduped by `content_hash` (unique per topic) — a digest of canonical URL, title and the source's revision marker, not just URL+title, so a same-URL correction or update is treated as new instead of silently skipped (AUG-320). `source_provider` records the news provider (m009), `published_at` the feed entry's date (m018), `analysis_attempts` (m026, caps retries on a persistently-failing article at `MAX_ANALYSIS_ATTEMPTS`). `processed` flag tracks analysis completion. |
+| `topics` | Core entity. Name, description, `feed_urls` (JSON array), `feed_mode` (auto/manual/exa/hybrid), `status`, `is_active`, `status_changed_at`, `check_interval_minutes`, `tags` (JSON array), per-topic `confidence_threshold` / `relevance_threshold` (m011, nullable overrides), `init_attempts` (m013), `novelty_instruction` (m022, nullable, ≤500 chars, injected into the novelty prompt), `importance_threshold` (m023, nullable 1-5; NULL = notify on any importance), `heartbeat_alerted_at` (m024, nullable Silence Heartbeat latch — stamped when an outage alert is recorded, cleared on recovery), `heartbeat_kind` (m034, what that alert is about: `sources` or `analysis`), `generation` (m026, opaque per-incarnation id; fences a stale in-flight writer from a delete+recreate that recycled the rowid). m036 adds `mute_terms` (JSON array of title keywords), `search_query` (nullable, replaces the built news-search query), `notify_frequency` (instant/daily/weekly), `notify_rules` (JSON object, notification tag → minimum importance) and `feed_token` (nullable secret of the Atom feed; NULL = off, never exported or returned by the API). |
+| `articles` | Fetched articles linked to a topic. Deduped by `content_hash` (unique per topic) — a digest of canonical URL, title and the source's revision marker, not just URL+title, so a same-URL correction or update is treated as new instead of silently skipped (AUG-320). `source_provider` records the news provider (m009), `published_at` the feed entry's date (m018), `analysis_attempts` (m026, caps retries on a persistently-failing article at `MAX_ANALYSIS_ATTEMPTS`; a provider outage does not count), `alerted_at` (m033, when an alert about the article was first owed, so retrying a failed knowledge merge does not alert again). `processed` flag tracks analysis completion. |
 | `knowledge_states` | One per topic. Rolling LLM-generated summary. `token_count` tracks budget usage. `version` (m026) is a CAS counter: a write is rejected if the row moved since it was read, so two overlapping checks can never interleave a lost update. |
-| `knowledge_revisions` | History of knowledge-state writes (m025), one row per init/update: `summary_text` (full copy), `token_count`, `source` (init/update), `change_note`, `created_at`, `model` / `basis_hash` (m029, nullable provenance — the LLM that wrote the summary and a fingerprint of the topic scope it was derived from, so the diff timeline can tell a real edit from a token-count unit change or a since-edited scope). Append-only, pruned oldest-first per topic to `knowledge_revision_limit` on each write and once at startup for quiet topics. |
-| `check_results` | Audit log of every check cycle. Stores articles found/new, `has_new_info`, full LLM response JSON, `prompt_tokens` / `completion_tokens` (m012), `stage_error` recording which pipeline stage failed (m015), and `notify_disposition` (m026: `sent` / `pending` / `pending_knowledge_stale` / `suppressed_importance` / `below_confidence` / `below_relevance` / `no_new_info` / `analysis_failed` — why this check did or did not notify, distinct from a delivery failure). |
-| `pending_notifications` | Durable per-target notification delivery intents (m026 lifecycle columns): `pending` → `sending` (claimed) → `sent` / `abandoned` / `revoked`. Created inside the check's durable transaction, before any send. Retried with backoff (`next_attempt_at`) up to `max_retries`, then `abandoned` and kept — sent/abandoned rows are the delivery ledger the dashboard reads, pruned by age on the daily maintenance tick. |
-| `pending_webhooks` | The webhook half of the same thing (m010, plus m026's intent-lifecycle columns): `url`, `payload`, `retry_count`/`max_retries`, the same claim/retry/abandon lifecycle. |
+| `knowledge_revisions` | History of knowledge-state writes (m025), one row per init/update: `summary_text` (full copy), `token_count`, `source` (init/update), `change_note`, `created_at`, `model` / `basis_hash` (m029, nullable provenance — the LLM that wrote the summary and a fingerprint of the topic scope it was derived from, so the diff timeline can tell a real edit from a token-count unit change or a since-edited scope), `thin_baseline` (m034, 1 on an init revision built from too little material). Append-only, pruned oldest-first per topic to `knowledge_revision_limit` on each write and once at startup for quiet topics. |
+| `check_results` | Audit log of every check cycle. Stores articles found/new, `has_new_info`, full LLM response JSON, `prompt_tokens` / `completion_tokens` (m012), `stage_error` recording which pipeline stage failed (m015; two failures of one check are joined with `; `), `seen_at` (m020, NULL = an unopened finding), and `notify_disposition` (m026: `sent` / `pending` / `pending_knowledge_stale` / `suppressed_importance` / `below_confidence` / `below_relevance` / `no_new_info` / `analysis_failed` / `already_alerted` / `digest_queued` / `digested` — why this check did or did not notify, distinct from a delivery failure). `notification_sent` / `notification_error` are a copy of the check's delivery intents, rewritten whenever one changes. |
+| `pending_notifications` | Durable per-target notification delivery intents (m026 lifecycle columns): `pending` → `sending` (claimed) → `sent` / `abandoned` / `revoked`. `kind` is `novelty`, `heartbeat_alert`, `heartbeat_recovery`, `digest` or `llm_budget`; `latch_value` names the outage a heartbeat message belongs to. Created in the transaction that records what it announces, before any send. Retried with backoff (`next_attempt_at`) up to `max_retries`, then `abandoned` and kept — sent/abandoned rows are the delivery ledger the dashboard reads, pruned by age on the daily maintenance tick. |
+| `pending_webhooks` | The webhook half of the same thing (m010, plus m026's intent-lifecycle columns): `url`, `payload`, `retry_count`/`max_retries`, `kind` / `latch_value` (m038), the same claim/retry/abandon lifecycle. |
+| `digest_findings` | Which checks a digest covers (m037): `notification_id`, `check_result_id`. A digest's intent has no `check_result_id`, so this is how its delivery outcome reaches them. |
 | `check_intents` | Durable admission for an accepted manual check (m030): `request_id` (correlation only, not unique), `topic_id`, `baseline_check_id` (`MAX(check_results.id)` at admission — any newer row satisfies the intent), `status` (`pending` → `running` → `done` / `abandoned`), `attempts`/`max_attempts`, `next_attempt_at`, `claimed_at`/`claim_token`, `check_result_id`, `last_error`. One row per accepted topic is committed **before** the response, so a crash after it cannot lose the command. `attempts` counts claims, not completions, so a check that takes the process down is bounded too. A row a dead process left behind is re-armed and run by the scheduler's check cycle; terminal rows are pruned by age on the same daily tick as the delivery ledger. |
-| `feed_health` | Per-feed-URL health. Consecutive failures, total fetches/failures, last success/error timestamps, and `etag` / `last_modified` for HTTP conditional requests (m019). |
+| `feed_health` | Per-feed-URL health. Consecutive failures, total fetches/failures, last success/error timestamps. `etag` / `last_modified` (m019) are unused since m032. |
+| `topic_feed_validators` | `etag` / `last_modified` for HTTP conditional requests, per topic and feed URL (m032). Written in the transaction that stores the articles, and left empty when the article cap cut the feed short, so a 304 never hides an article the topic was not given. |
+| `llm_usage` | LLM tokens per UTC month (m039): `month` (`YYYY-MM`), `prompt_tokens`, `completion_tokens`, `cap_alerted_at` (latch for the month's one limit alert). Counts initializations and failed runs too, which leave no check row. |
 | `schema_version` | Migration tracking. Single `version` column. |
 
 ### Topic Lifecycle
@@ -210,7 +219,7 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
                                  └──────────────┘
 ```
 
-Topics created through the UI start in **RESEARCHING**: articles are fetched and an initial knowledge state is built via the LLM. OPML imports instead create topics in **NEW**; the every-minute scheduler tick promotes one NEW topic at a time through initialization (gradual processing to avoid hammering the LLM API). On success, the topic moves to **READY** and enters the normal check cycle. On failure — including an interrupted (Ctrl-C/cancelled) run — it moves to **ERROR** with a user-visible message. Users can retry from the dashboard.
+Topics created through the UI or the API start in **RESEARCHING**: articles are fetched and an initial knowledge state is built via the LLM. OPML imports instead create topics in **NEW**; the every-minute scheduler tick promotes one NEW topic at a time through initialization (gradual processing to avoid hammering the LLM API). On success, the topic moves to **READY** and enters the normal check cycle. On failure — including an interrupted (Ctrl-C/cancelled) run — it moves to **ERROR** with a user-visible message. Users can retry from the dashboard.
 
 **READY is a stable state.** A routine check's LLM or knowledge-update failure is recorded as that check's `stage_error` and does not move the topic out of READY — it keeps checking on schedule, and the next successful check clears the streak. Only two things move a topic to ERROR: initialization failure (above), and stuck-topic recovery for a RESEARCHING topic that outlives its timeout (see Error Handling below) — neither is a routine check outcome.
 
@@ -219,32 +228,41 @@ Topics created through the UI start in **RESEARCHING**: articles are fetched and
 ### Scheduled Check Cycle
 
 1. APScheduler calls `_scheduled_check()` every 1 minute (with jitter), which runs `_run_check_cycle()` then initializes one NEW topic.
-2. `_run_check_cycle()` snapshots the due topics on one short connection, then runs the notification/webhook/check-intent retry drain and every due topic's check *concurrently* in one `asyncio.gather()` — the drain no longer runs ahead of due-topic work, so a retry backlog cannot delay a whole tick. `retry_pending_notifications()` / `retry_pending_webhooks()` / `retry_pending_check_intents()` each manage their own short-lived connections and commit per item.
+2. `_run_check_cycle()` snapshots the due topics on one short connection, then runs the retry drain (due digests, notifications, webhooks, check intents, in that order) and every due topic's check *concurrently* in one `asyncio.gather()` — the drain no longer runs ahead of due-topic work, so a retry backlog cannot delay a whole tick. `retry_pending_notifications()` / `retry_pending_webhooks()` / `retry_pending_check_intents()` each manage their own short-lived connections and commit per item. When `llm_monthly_token_limit` is reached, a scheduled cycle queues one alert for the month and runs only the drain; checks someone asked for still run.
 3. `get_topics_due_for_check()` finds active READY topics whose last check exceeds their interval. It anchors each topic on its newest check that is not stamped in the future (more than `FUTURE_ANCHOR_SKEW_MINUTES` ahead of now); a future-stamped row is skipped and logged, so one impossible timestamp cannot park a topic until that time passes (AUG-278).
 4. For each due topic, `check_topic()` runs with a unique correlation ID, in phases that never hold a database connection across a network or LLM call:
    - **P0 — snapshot.** Re-read the topic and its knowledge state on a short connection; a paused or deleted topic is caught here.
-   - **P1 — fetch.** `fetch_new_articles_for_topic()`: fetch feeds/Exa results, dedup against the DB, extract content. Connection-free.
+   - **P1 — fetch.** `fetch_new_articles_for_topic()`: fetch feeds/Exa results, drop entries whose title contains a mute term, drop entries last published or revised before the cutoff (48 hours before the topic was created, or the article retention window, whichever is later), dedup against the DB, apply the article cap, extract content. On a hybrid topic the topic's own feeds are guaranteed half the cap. No connection is held across a network call.
    - **P2 — analyze.** `analyze_articles()`: the LLM compares the batch (this cycle's fetch plus any article an earlier cycle stored but never finished analyzing) against the snapshotted knowledge state. Connection-free; never raises.
    - **P3 — knowledge plan.** If `has_new_info` and confidence/relevance clear their thresholds, generate the knowledge update. Still connection-free — nothing durable exists yet.
-   - **C3 — the durable transaction.** One `BEGIN IMMEDIATE` commit applies the knowledge write, its revision, article disposition and the `CheckResult` together, fenced by the topic's generation and the knowledge version snapshotted at P0. Per-target notification and webhook delivery *intents* are created in this same commit, before any send is attempted — record always precedes notify, and a crash between "decided to notify" and "message sent" cannot lose the alert.
+   - **C3 — the durable transaction.** One `BEGIN IMMEDIATE` commit applies the knowledge write, its revision, article disposition and the `CheckResult` together, fenced by the topic's generation and the knowledge version snapshotted at P0. Per-target notification and webhook delivery *intents* are created in this same commit, before any send is attempted — record always precedes notify, and a crash between "decided to notify" and "message sent" cannot lose the alert. The topic's `notify_rules` pick the targets. On a daily or weekly topic the finding is recorded as `digest_queued` and gets no notification intent; its webhooks still go out at once.
    - **P4 — send.** Only after C3 commits: each intent is claimed, sent, and its outcome applied. A finding below the topic's `importance_threshold` never reaches this step — the knowledge state already absorbed it in C3, so the same minor fact never re-flags as new.
-   - **C4 — delivery outcome.** The `CheckResult` C3 committed is updated with the aggregate send outcome.
+   - **C4 — delivery outcome.** Every transaction that applies a send outcome, here or in a later retry, also rewrites the delivery columns of the checks it covers (`refresh_check_delivery()`, `refresh_notification_delivery()`).
    - **P5 — Silence Heartbeat.** Runs last, over the row C3 just committed (see below).
 5. Each topic is independent. Errors in one do not affect others.
 
-**Silence Heartbeat (P5).** Each recorded check is classified by its `stage_error`:
-`sources_failed`, `scrape_failed` and `sources_unavailable` all mean no source
-produced usable results. `app/heartbeat.py` counts the leading run of those for a
-topic; once it reaches `silence_heartbeat_checks`, the checker claims the
-`topics.heartbeat_alerted_at` latch with a conditional UPDATE and sends one
-alert. The latch is what makes it one alert per outage rather than one per check,
-and the conditional UPDATE keeps it exactly-once even when a CLI `check-all` runs
-alongside the server. The first check that sees a working source again clears the
-latch and sends a recovery notice, only to the targets that actually received
-the outage alert. Both messages go through the same per-target delivery-intent
-path as a novelty notification and share the `pending_notifications` ledger;
-webhooks are not fired for heartbeat events. Setting `silence_heartbeat_checks`
-to 0 clears any outstanding latch on the next check, silently. The
+**Silence Heartbeat (P5).** Two kinds of outage are announced. *Sources*: the
+check's `stage_error` starts with `sources_failed`, `scrape_failed` or
+`sources_unavailable`, so no source produced usable results. *Analysis*: the
+check's `notify_disposition` is `analysis_failed`. `app/heartbeat.py` counts the
+leading run of each; checks that broke inside the pipeline (`pipeline_failed`)
+are left out of the sources run, and checks that never called the LLM are left
+out of the analysis run. Once a run reaches `silence_heartbeat_checks`, the
+checker claims the `topics.heartbeat_alerted_at` latch with a conditional UPDATE
+and sends one alert. The latch is what makes it one alert per outage rather than
+one per check, and the conditional UPDATE keeps it exactly-once even when a CLI
+`check-all` runs alongside the server. With no target configured the latch stays
+unclaimed.
+
+A topic has one latch, and `heartbeat_kind` says which outage holds it. A sources
+outage takes it over from an analysis outage and sends its own alert; never the
+reverse. The first check that sees a working source again, or for an analysis
+outage the first that is analyzed successfully, clears the latch and sends a
+recovery notice, only to the targets that actually received the outage alert.
+Both messages go to every notification target, whatever the topic's
+`notify_rules` say, and to webhooks, through the same per-target delivery-intent
+path as a finding. Setting `silence_heartbeat_checks` to 0 clears any outstanding
+latch and queued message, silently, when it is saved or at startup. The
 dashboard/detail badge is derived from the newest check's `stage_error`, never
 from the latch, so it always reflects the last check's real outcome.
 
@@ -257,9 +275,9 @@ from the latch, so it always reflects the last check's real outcome.
 
 ### Topic Creation
 
-1. User submits topic form (name, description, feed URLs or auto mode).
+1. User submits the topic form, or a script calls `POST /api/v1/topics`; both go through `create_topic_from_form()`.
 2. Topic created in DB with `status=RESEARCHING` — an already-won claim, so `initialize_new_topic()` runs with `claimed=True`.
-3. Background task: fetch articles (connection-free) → `prepare_initial_knowledge()` builds the LLM baseline (connection-free) → one durable transaction commits the knowledge state, its revision, article disposition and `status=READY` together.
+3. Background task: fetch articles (in full: no publication cutoff, no conditional requests) → `prepare_initial_knowledge()` builds the LLM baseline (connection-free) → one durable transaction commits the knowledge state, its revision, article disposition and `status=READY` together.
 4. On LLM/knowledge failure, or an interrupted (Ctrl-C/cancelled) run: `status=ERROR` with an error message. User can retry.
 
 ## Configuration
@@ -321,8 +339,9 @@ save path strips must not present itself as editable.
 | `exa.enabled` | bool | `false` | Enable the [Exa](https://exa.ai) AI search source for EXA-mode topics |
 | `exa.api_key` | string | `""` | Exa API key. Also settable via `TOPIC_WATCH_EXA__API_KEY`, in which case the Settings page shows it read-only and never writes it to YAML |
 | `exa.base_url` | string | - | Exa endpoint override (advanced/proxy). Defaults to `https://api.exa.ai` |
-| `notifications.urls` | list | `[]` | [Apprise](https://github.com/caronc/apprise/wiki) notification URLs |
+| `notifications.urls` | list | `[]` | [Apprise](https://github.com/caronc/apprise/wiki) notification URLs. An optional `tag=` in front (`phone=ntfy://…`) names the target for a topic's notification rules |
 | `notifications.webhook_urls` | list | `[]` | Webhook endpoints for JSON POST (see [HTTP API](#http-api)) |
+| `public_url` | string | `""` | Address the app is opened at. When set, notifications and webhooks link to the topic's page |
 | `check_interval` | string | `"6h"` | Default check interval. Units: m, h, d, w, M. Combine: `1w 3d`, `2h 30m`. Min 10m, max 6M. |
 | `max_articles_per_check` | int | `10` | Articles to process per check per topic (1-100) |
 | `knowledge_state_max_tokens` | int | `2000` | Token budget for knowledge state (500-10,000) |
@@ -346,7 +365,8 @@ save path strips must not present itself as editable.
 | `llm_temperature` | float | `0.2` | LLM sampling temperature (0.0-2.0, lower = more factual) |
 | `min_confidence_threshold` | float | `0.7` | Minimum LLM confidence to send notifications (0.0-1.0) |
 | `min_relevance_threshold` | float | `0.5` | Minimum relevance to topic description to send notifications (0.0-1.0) |
-| `silence_heartbeat_checks` | int | `3` | Consecutive checks with no usable source before a Silence Heartbeat alert (0-50, 0 disables) |
+| `silence_heartbeat_checks` | int | `3` | Consecutive checks with no usable source, or with a failed LLM analysis, before a Silence Heartbeat alert (0-50, 0 disables) |
+| `llm_monthly_token_limit` | int | `0` | LLM tokens (prompt + completion) per UTC month after which scheduled checks, and research of imported topics, pause until the next month (0 = no limit) |
 | `secure_cookies` | bool | `false` | Set the Secure flag on cookies (enable when TLS terminates at a reverse proxy) |
 
 Environment-only settings (no YAML equivalent):
@@ -357,30 +377,37 @@ Environment-only settings (no YAML equivalent):
 | `TOPIC_WATCH_LOG_FORMAT` | `text` | `text` or `json` |
 | `TOPIC_WATCH_ALLOWED_HOSTS` | - | Hostnames the web UI may be reached under, comma-separated, besides IP addresses and the built-in local names. `*.example.com` matches subdomains, `*` disables the check |
 | `TOPIC_WATCH_CONFIG_PATH` | `config.yml` in the state directory | Path of the config file. Its directory also becomes the state root |
+| `LITELLM_LOCAL_MODEL_COST_MAP` | `True` | LiteLLM's own variable: use its bundled model-price map instead of downloading one at startup |
 
 ## HTTP API
 
 ### JSON API v1
 
-A read-only JSON API lives under `/api/v1`, plus one endpoint to trigger a check. Interactive docs are at `/docs` (OpenAPI/Swagger).
+A JSON API lives under `/api/v1`. Interactive docs are at `/docs` (OpenAPI/Swagger). `POST` requests need the `X-CSRF-Token` header or, from a script, `X-Topic-Watch: 1` (see [SECURITY.md](SECURITY.md#json-api)).
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/api/v1/topics` | List topics. Optional query params: `active` (bool), `tag` (string) |
+| `GET` | `/api/v1/topics` | List topics, each with its `last_check` and `unseen_count`. Optional query params: `active` (bool), `tag` (string) |
+| `POST` | `/api/v1/topics` | Create a topic and start its research. `name` and `description` are required; the rest are the Add Topic form's fields. Returns `201`, `422` with the list of problems, or `409` when the name is taken |
 | `GET` | `/api/v1/topics/{id}` | One topic plus its knowledge state |
-| `GET` | `/api/v1/topics/{id}/checks` | Check history, paginated (`page`, `per_page`; `per_page` capped at 100) |
+| `GET` | `/api/v1/topics/{id}/checks` | Check history, paginated (`page`, `per_page`; `per_page` capped at 100). Pass the returned `cutoff_id` back to keep pages stable while new checks land |
 | `GET` | `/api/v1/topics/{id}/knowledge` | Current knowledge state |
-| `GET` | `/api/v1/findings` | New findings across all topics, oldest first. `after_id` returns only those after a check id (pass back `last_id`); `limit` is capped at 100 |
-| `POST` | `/api/v1/topics/{id}/check` | Trigger a check. Runs synchronously; requires `X-CSRF-Token`. Returns `409` unless the topic status is `ready` |
+| `GET` | `/api/v1/findings` | Findings across all topics, oldest first, without those a threshold muted or a digest still holds. `after_id` returns only those after a check id (pass back `last_id`); `limit` is capped at 100 |
+| `POST` | `/api/v1/topics/{id}/active` | Enable or disable a topic: `{"active": true}` |
+| `POST` | `/api/v1/topics/{id}/check` | Trigger a check. Runs synchronously. Returns `409` unless the topic status is `ready` and no check of it is running, `504` when it exceeds the 540-second limit |
 
 The check endpoint returns the recorded outcome: `status`, `check_result_id`, `has_new_info`, `articles_found`, `articles_new`, `stage_error`, `notification_sent`, `notification_error`, `notify_disposition` (AUG-203) — the pipeline is fail-safe, so an unreachable source or a failed delivery still returns `200` with `has_new_info=false`, and these fields are what let a caller tell that apart from a clean quiet run.
+
+### Atom Feed
+
+`GET /atom/{token}.xml` serves a topic's newest 50 findings as an Atom feed. It is off until enabled on the topic page, and `POST /topics/{id}/feed/{action}` (`enable`, `rotate`, `disable`) changes the link. The token is the only protection: see [SECURITY.md](SECURITY.md#atom-feeds).
 
 ### Data Export & OPML
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/export/topics/json` | All topics as JSON |
-| `GET` | `/export/opml` | All topics as OPML XML |
+| `GET` | `/export/opml` | Topics with feed URLs of their own as OPML XML; a comment counts the ones left out |
 | `GET` | `/topics/{id}/export/json` | Single topic with articles, checks, knowledge state |
 | `GET` | `/topics/{id}/export/csv` | Check history as CSV |
 
@@ -390,12 +417,12 @@ changed, not part of the data contract.
 
 Move feeds in and out of RSS readers (FreshRSS, Miniflux, Tiny Tiny RSS) via OPML:
 
-- **Export:** `GET /export/opml` downloads all topics as an OPML file.
-- **Import:** `POST /import/opml` accepts an OPML upload (`opml_file` form field, 1 MB max, UTF-8). Imported topics start as `new` and initialize gradually (~1/min). Same-named topics are skipped.
+- **Export:** `GET /export/opml` downloads an OPML file. A `topicWatchMode` attribute on each feed names the topic's mode, so a hybrid topic is still hybrid after a re-import; any other feed imports as manual.
+- **Import:** `POST /import/opml` accepts an OPML upload (`opml_file` form field, 1 MB max, UTF-8). Imported topics start as `new` and initialize gradually (~1/min). Same-named topics are skipped, and so are feeds another topic already uses unless the file is Topic Watch's own export.
 
 ### Webhook Payload
 
-POST a JSON payload to any endpoint when new info is found:
+POST a JSON payload to any endpoint when new info is found, or when a topic's sources or analysis stop or resume working:
 
 ```yaml
 notifications:
@@ -407,6 +434,10 @@ Payload:
 
 ```json
 {
+  "event": "novelty",
+  "topic_id": 1,
+  "check_result_id": 42,
+  "topic_url": "https://watch.example.com/topics/1",
   "topic": "Topic Name",
   "reasoning": "Brief explanation of why this was flagged as new...",
   "summary": "...",
@@ -419,11 +450,18 @@ Payload:
 }
 ```
 
+`topic_url` is present only when `public_url` is set.
+
 `importance` is the model's 1-5 significance rating (1 = trivial, 5 = major). A
 topic with an `importance_threshold` set only delivers findings that meet it;
 below-threshold findings still update the knowledge state, they just do not send.
 
-10-second timeout per endpoint, concurrent delivery, failures logged but non-blocking.
+An outage or recovery message has `event` set to `heartbeat_alert` or
+`heartbeat_recovery`, the same id and `topic_url` fields, and `topic`, `outage`
+(`sources` or `analysis`), `summary` and `timestamp`. The settings page's test
+sends `event: "test"`.
+
+10-second timeout per endpoint, concurrent delivery, failures retried without blocking the check.
 
 ## Error Handling
 
@@ -433,7 +471,9 @@ below-threshold findings still update the knowledge state, they just do not send
 
 **Independent topic checks.** One topic's failure doesn't affect other topics in the same check cycle.
 
-**Durable notification/webhook delivery intents.** Every intended send becomes a durable per-target row inside the check's C3 transaction, before any network call — a crash between deciding to notify and the message leaving cannot lose it. The retry drain claims due rows (backed off via `next_attempt_at`) alongside each check cycle's due topics, up to `max_retries` (default 3) attempts, after which a row is marked `abandoned` and kept as the delivery ledger rather than deleted.
+**No lost checks.** `run_bounded_check()` stops a check after `CHECK_TIMEOUT_SECONDS` and records one that timed out or raised as `pipeline_failed`, so the topic waits for its next interval instead of coming due every minute. A check cut off after its C3 commit keeps its committed result.
+
+**Durable notification/webhook delivery intents.** Every intended send becomes a durable per-target row in the transaction that decides it (C3, for a finding), before any network call — a crash between deciding to notify and the message leaving cannot lose it. The retry drain claims due rows (backed off via `next_attempt_at`) alongside each check cycle's due topics, up to `max_retries` (8) attempts, about two hours, after which a row is marked `abandoned` and kept as the delivery ledger rather than deleted. A failure that cannot change, such as an invalid URL or an HTTP 404, is abandoned at once. An Apprise send that times out may still have been delivered, so it stays claimed for 10 minutes before another try, and at most 3 such sends are made.
 
 **Feed resilience.** Timeouts and 5xx errors get configurable retries. Feed health is tracked per-URL. Empty feeds are not errors.
 
@@ -443,7 +483,9 @@ below-threshold findings still update the knowledge state, they just do not send
 
 **No authentication.** Intentional for a single-user self-hosted tool. Remote deployments must use a reverse proxy with external auth (Authelia, Caddy, Nginx).
 
-**CSRF.** Signed double-submit cookie on all POST/PUT/DELETE endpoints, plus a `Sec-Fetch-Site` check that refuses cross-site submissions outright. HTMX sends the token via `X-CSRF-Token` header. Regular forms use a hidden field. Timing-safe HMAC comparison.
+**CSRF.** Signed double-submit cookie on all POST/PUT/DELETE endpoints, plus a `Sec-Fetch-Site` check that refuses cross-site submissions outright. HTMX sends the token via `X-CSRF-Token` header. Regular forms use a hidden field. Timing-safe HMAC comparison. JSON API mutations also accept `X-Topic-Watch: 1` from a client that sends no `csrf_token` cookie, `Origin` or `Sec-Fetch-Site`.
+
+**Atom feeds.** Capability URLs: off by default, per topic, read-only, revoked by rotating or disabling. The token is masked in the app's logs and left out of exports and the JSON API.
 
 **Host allowlist.** `HostAllowlistMiddleware` rejects any request whose `Host` header is not `localhost`/`*.localhost`/`*.local`, an IP literal, or listed in `TOPIC_WATCH_ALLOWED_HOSTS` — closes the DNS-rebinding path where a hostile site re-points its own domain at this machine to drive the console same-origin.
 
