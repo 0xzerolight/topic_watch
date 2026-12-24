@@ -13,6 +13,7 @@ from app.crud import (
 from app.models import normalize_tag
 from app.scheduler import scheduler_health
 from app.web.dependencies import get_db_conn
+from app.web.routers import background
 from app.web.routers.templates import templates
 
 router = APIRouter()
@@ -80,6 +81,7 @@ async def dashboard(
         "dashboard.html",
         {
             "topic_data": topic_data,
+            "topics_in_progress": await background.topic_ids_in_progress(conn),
             "status_counts": status_counts,
             "all_tags": all_tags,
             "active_tag": tag,
@@ -115,5 +117,5 @@ async def search_topics(
     return templates.TemplateResponse(
         request,
         "_topic_list.html",
-        {"topic_data": topic_data},
+        {"topic_data": topic_data, "topics_in_progress": await background.topic_ids_in_progress(conn)},
     )

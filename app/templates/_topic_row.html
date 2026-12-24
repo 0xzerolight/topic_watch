@@ -19,12 +19,12 @@
     hx-trigger="every {{ '3s' if topic.status.value == 'researching' else '30s' }}"
     hx-swap="outerHTML"
     {% elif checking %}
-    {#- A just-queued manual check (AUG-217): status stays "ready" throughout,
+    {#- A check accepted or running (AUG-217): status stays "ready" throughout,
         so completion is detected by a newer check_results row, not a status
         transition. Same self-terminating shape as the researching/new poll
-        above — the re-rendered row carries no ``checking`` context, so this
+        above — the finished row is rendered with ``checking`` false, so this
         block is absent and the poll stops itself. -#}
-    hx-get="/topics/{{ topic.id }}/row?since_check_id={{ baseline_check_id or 0 }}"
+    hx-get="/topics/{{ topic.id }}/row?since_check_id={{ last_check.id if last_check else 0 }}"
     hx-trigger="every 2s"
     hx-swap="outerHTML"
     {% endif %}>
@@ -83,7 +83,7 @@
         >
             Check Now <span class="htmx-indicator spinner"></span>
         </button>
-        {% elif checking %}
+        {% elif checking and topic.status.value == "ready" %}
         <button class="btn-sm" disabled>
             Checking&hellip; <span class="spinner" style="display:inline-block"></span>
         </button>

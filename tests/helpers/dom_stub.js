@@ -113,18 +113,22 @@ function createHarness(opts) {
     opts = opts || {};
     const document = new FakeDocument();
 
-    const storageBacking = {};
-    const localStorage = {
-        getItem(key) {
-            return Object.prototype.hasOwnProperty.call(storageBacking, key) ? storageBacking[key] : null;
-        },
-        setItem(key, val) {
-            storageBacking[key] = String(val);
-        },
-        removeItem(key) {
-            delete storageBacking[key];
-        },
-    };
+    function fakeStorage() {
+        const backing = {};
+        return {
+            getItem(key) {
+                return Object.prototype.hasOwnProperty.call(backing, key) ? backing[key] : null;
+            },
+            setItem(key, val) {
+                backing[key] = String(val);
+            },
+            removeItem(key) {
+                delete backing[key];
+            },
+        };
+    }
+    const localStorage = fakeStorage();
+    const sessionStorage = fakeStorage();
     if (opts.brokenStorage) {
         localStorage.getItem = () => {
             throw new Error("storage disabled");
@@ -161,9 +165,10 @@ function createHarness(opts) {
 
     const locationState = { href: "http://test/dashboard" };
     let reloadCalls = 0;
-    const window = {
+    const window = Object.assign(new FakeEventTarget(), {
         document,
         localStorage,
+        sessionStorage,
         htmx,
         location: {
             get href() {
@@ -177,7 +182,7 @@ function createHarness(opts) {
             },
         },
         focus() {},
-    };
+    });
 
     let permission = opts.permission || "default";
     const constructedNotifications = [];
@@ -216,6 +221,7 @@ function createHarness(opts) {
         window,
         document,
         localStorage,
+        sessionStorage,
         Notification,
         setTimeout: fakeSetTimeout,
         clearTimeout: fakeClearTimeout,
@@ -227,6 +233,7 @@ function createHarness(opts) {
         window,
         document,
         localStorage,
+        sessionStorage,
         ajaxCalls,
         get reloadCalls() {
             return reloadCalls;

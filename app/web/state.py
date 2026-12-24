@@ -63,6 +63,11 @@ class CheckingState:
         async with self._lock:
             return topic_id in self._topics
 
+    async def checking_ids(self) -> set[int]:
+        """Every topic currently being checked, for rendering a whole list at once."""
+        async with self._lock:
+            return set(self._topics)
+
     def start_check_all(self) -> str | None:
         """Claim the whole-cycle gate. Returns the owner token, or None if busy.
 

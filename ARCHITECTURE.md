@@ -113,7 +113,7 @@ The route handlers live in the `web/routers/` package. The HTMX/HTML routes are 
 | `web/routers/settings.py` | Setup wizard, settings editor, and notification-test endpoint. Reads/writes config via `load_settings()` / `save_settings_to_yaml()`. |
 | `web/routers/feed_health.py` | Global feed-health dashboard and feed-URL validation endpoint (rate-limited). |
 | `web/routers/opml.py` | OPML import/export. Bulk topics-JSON export lives in `exports.py`, not here. |
-| `web/routers/background.py` | Background-task helpers (`_run_init`, check-all) that run after the request connection closes, each opening its own DB connection. Coordinates via the shared `_checking_state`. |
+| `web/routers/background.py` | Background-task helpers (`_run_init`, admitted checks) that run after the request connection closes, each opening its own DB connection. Coordinates via the shared `_checking_state`. |
 | `web/routers/templates.py` | Shared `Jinja2Templates` instance and template filters (`timeago`, `sanitize_error`, `mask_url`, `confidence_badge`). Filters are module-level for unit testing. |
 | `web/routers/_validation.py` | Shared topic-form validation (`validate_topic_form`) used by create and edit handlers. |
 | `web/api.py` | JSON API v1 (`/api/v1`). Read-only endpoints (list/get topics, checks, knowledge) plus one CSRF-protected mutation to trigger a check. Reuses CRUD and Pydantic models. |
@@ -251,7 +251,7 @@ from the latch, so it always reflects the last check's real outcome.
 1. User clicks "Check Now" on the topic detail page.
 2. POST to `/topics/{id}/check` with CSRF token.
 3. One `check_intents` row per topic is committed before the response (AUG-286); a topic already being checked, or not READY, admits nothing.
-4. The background task claims it and runs `check_topic()`; a row a dead process left behind is re-armed and run by the next scheduler check cycle (after the 10-minute claim lease when the process died mid-check) — the page's poll may have ended by then, so the result shows on the next load. Check All Now is not admitted this way: it runs one scheduler cycle, and the next minute tick is its resume.
+4. The background task claims it and runs `check_topic()`; a row a dead process left behind is re-armed and run by the next scheduler check cycle (after the 10-minute claim lease when the process died mid-check) — the page's poll may have ended by then, so the result shows on the next load. Check Selected and Check All go through the same admission (`admit_checks()`): one row per topic, committed together. Check All covers every active READY topic, due or not, and starts a single drain; the drain is capped per run, so the minute ticks take what is left of a large batch.
 
 ### Topic Creation
 

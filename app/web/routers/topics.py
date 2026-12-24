@@ -18,7 +18,7 @@ from app.analysis.knowledge_diff import (
     diff_segments,
 )
 from app.analysis.llm import NoveltyResult
-from app.checker import build_notification_intents, deliver_notification_intents
+from app.checker import admit_checks, build_notification_intents, deliver_notification_intents
 from app.config import Settings
 from app.crud import (
     claim_topic_for_init,
@@ -40,6 +40,7 @@ from app.crud import (
     list_article_headers_for_topic,
     list_check_results,
     list_knowledge_revision_headers,
+    list_topics,
     mark_check_seen,
     max_check_result_id,
     sum_check_tokens,
@@ -298,6 +299,7 @@ async def topic_detail(
             "total_completion_tokens": total_completion_tokens,
             "global_confidence_threshold": settings.min_confidence_threshold,
             "global_relevance_threshold": settings.min_relevance_threshold,
+            "checking": topic.status is TopicStatus.READY and topic_id in await background.topic_ids_in_progress(conn),
             **_feed_source_context(conn, topic, topic_id),
         },
     )
@@ -398,6 +400,43 @@ async def topic_status(
     )
     if since is not None and topic.status.value != since:
         response.headers["HX-Refresh"] = "true"
+    return response
+
+
+@router.get("/topics/{topic_id}/check-progress", response_class=HTMLResponse)
+async def topic_check_progress(
+    request: Request,
+    topic_id: int,
+    since_check_id: int = 0,
+    conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
+):
+    """HTMX partial: polled from the detail page while a check is accepted or running.
+
+    204 while the check is in progress, so htmx swaps nothing. Once it is over the
+    response carries ``HX-Refresh`` like :func:`topic_status`: the history, the
+    latest finding and the Check Now button all live outside the polled element.
+    Waiting for the check to release its guard, not just for its result row, means
+    the one reload already shows the delivery outcome. The body names how the check
+    ended; htmx discards it, but the page reads it first and announces it after the
+    reload. GET only — no CSRF needed (web.md).
+    """
+    topic = get_topic(conn, topic_id)
+    if topic is None:
+        # Deleted mid-check: an empty 200 swaps the poll away instead of reloading
+        # onto a 404 page (OVH-048).
+        return HTMLResponse("")
+    if topic_id in await background.topic_ids_in_progress(conn):
+        return Response(status_code=204)
+
+    newest = list_check_results(conn, topic_id, limit=1)
+    if not newest or newest[0].id == since_check_id:
+        finished = "check-none"
+    elif newest[0].has_new_info:
+        finished = "check-new"
+    else:
+        finished = "check-error" if newest[0].stage_error else "check-quiet"
+    response = templates.TemplateResponse(request, "_check_progress.html", {"topic": topic, "finished": finished})
+    response.headers["HX-Refresh"] = "true"
     return response
 
 
@@ -548,16 +587,16 @@ async def topic_feed_source(
     )
 
 
-def _topic_row_context(conn: sqlite3.Connection, topic: Topic, topic_id: int) -> dict:
+async def _topic_row_context(conn: sqlite3.Connection, topic: Topic, topic_id: int) -> dict:
     """Build the shared ``_topic_row.html`` context (OVH-154).
 
     Single source for the topic-row partial's data: the topic, its most recent
-    check, and a COUNT-based article total. Used by both the check/redirect path
-    and toggle-active so the article-count source can no longer drift between
-    them. ``just_checked`` is intentionally NOT included here — callers add it
-    only where a fresh check just ran (see ``_topic_row_response``); omitting it
-    leaves the marker falsy so an unrelated re-render like toggle-active does not
-    re-fire a browser notification (OVH-119).
+    check, a COUNT-based article total, and whether a check is in progress. Used
+    by both the check/redirect path and toggle-active so the article-count source
+    can no longer drift between them. ``just_checked`` is intentionally NOT
+    included here — callers add it only where a fresh check just ran (see
+    ``_topic_row_response``); omitting it leaves the marker falsy so an unrelated
+    re-render like toggle-active does not re-fire a browser notification (OVH-119).
     """
     checks = list_check_results(conn, topic_id, limit=1)
     return {
@@ -565,42 +604,33 @@ def _topic_row_context(conn: sqlite3.Connection, topic: Topic, topic_id: int) ->
         "last_check": checks[0] if checks else None,
         "article_count": count_articles_for_topic(conn, topic_id),
         "unseen_count": count_unseen_findings(conn, topic_id),
+        "checking": topic_id in await background.topic_ids_in_progress(conn),
     }
 
 
-def _topic_row_response(
+async def _topic_row_response(
     request: Request,
     conn: sqlite3.Connection,
     topic: Topic,
     topic_id: int,
     *,
     just_checked: bool = False,
-    checking: bool = False,
-    baseline_check_id: int | None = None,
 ) -> Response:
     """Render the topic-row partial for HTMX, or redirect to the detail page for a full navigation.
 
     ``just_checked`` marks the row as the result of a fresh check (emits
     ``data-just-checked`` for the dashboard afterSwap handler) so unrelated
     re-renders like toggle-active don't re-fire a browser notification (OVH-119).
-
-    ``checking`` renders the row polling toward the completion of a just-queued
-    background check, keyed to ``baseline_check_id`` — the newest check result
-    that existed before the check was queued (AUG-217).
+    Its result is in, so the row is finished even while that check still holds the
+    guard to send its notifications.
     """
     if not request.headers.get("HX-Request"):
         return RedirectResponse(url=f"/topics/{topic_id}", status_code=303)
 
-    return templates.TemplateResponse(
-        request,
-        "_topic_row.html",
-        {
-            **_topic_row_context(conn, topic, topic_id),
-            "just_checked": just_checked,
-            "checking": checking,
-            "baseline_check_id": baseline_check_id,
-        },
-    )
+    context = await _topic_row_context(conn, topic, topic_id)
+    if just_checked:
+        context["checking"] = False
+    return templates.TemplateResponse(request, "_topic_row.html", {**context, "just_checked": just_checked})
 
 
 @router.get("/topics/{topic_id}/row", response_class=HTMLResponse)
@@ -612,23 +642,22 @@ async def topic_row(
     conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
 ):
     """HTMX partial: single dashboard row, polled while a topic is new/researching
-    or while a just-queued manual check is still in flight.
+    or while a check of it is accepted or running.
 
     ``since`` is the status the row was rendered with. While unchanged this
     returns 204 (htmx skips the swap, leaving checkbox/focus state untouched);
     on a transition the full row is re-rendered once and, being ready/error, no
     longer carries poll attributes — the poll terminates itself.
 
-    ``since_check_id`` is the newest check result that existed when a manual
-    check was queued (0 if none). A READY topic's status never changes across
-    a manual check, so completion is detected by a newer ``check_results`` row
-    appearing rather than by a status transition (AUG-217): while none exists
-    and the background task is still running, this returns 204; once one
-    exists, the row is re-rendered with ``data-just-checked`` set exactly once.
-    If the task is no longer running and still produced no newer row (e.g. it
-    crashed before ``check_topic``'s transaction committed), the row is
-    rendered as-is so the poll does not spin forever. GET only — no CSRF
-    needed (web.md).
+    ``since_check_id`` is the newest check result that existed when the row was
+    rendered as checking (0 if none). A READY topic's status never changes across
+    a check, so completion is detected by a newer ``check_results`` row appearing
+    rather than by a status transition (AUG-217): while none exists and the check
+    is still accepted or running, this returns 204; once one exists, the row is
+    re-rendered with ``data-just-checked`` set exactly once. If nothing is in
+    progress any more and still no newer row exists (e.g. the check was abandoned
+    before its transaction committed), the row is rendered as-is so the poll does
+    not spin forever. GET only — no CSRF needed (web.md).
     """
     topic = get_topic(conn, topic_id)
     if topic is None:
@@ -639,17 +668,17 @@ async def topic_row(
     if since_check_id is not None:
         latest = list_check_results(conn, topic_id, limit=1)
         if latest and latest[0].id != since_check_id:
-            return _topic_row_response(request, conn, topic, topic_id, just_checked=True)
-        if await _checking_state.is_checking(topic_id):
+            return await _topic_row_response(request, conn, topic, topic_id, just_checked=True)
+        if topic_id in await background.topic_ids_in_progress(conn):
             return Response(status_code=204)
-        return _topic_row_response(request, conn, topic, topic_id)
+        return await _topic_row_response(request, conn, topic, topic_id)
 
     if since is not None and topic.status.value == since:
         return Response(status_code=204)
 
     # just_checked stays False: a status-poll re-render must not re-fire the
     # dashboard's browser notification (OVH-119).
-    return _topic_row_response(request, conn, topic, topic_id)
+    return await _topic_row_response(request, conn, topic, topic_id)
 
 
 @router.post("/topics/{topic_id}/check", response_class=HTMLResponse, dependencies=[Depends(verify_csrf)])
@@ -680,17 +709,11 @@ async def check_topic_handler(
     if topic is None:
         raise HTTPException(status_code=404, detail="Topic not found")
 
-    baseline = list_check_results(conn, topic_id, limit=1)
-    baseline_check_id = baseline[0].id if baseline else None
-
-    if await _checking_state.is_checking(topic_id):
-        # Already checking — return current state without enqueueing a duplicate,
-        # still polling toward the in-flight check's completion.
-        return _topic_row_response(request, conn, topic, topic_id, checking=True, baseline_check_id=baseline_check_id)
-
-    if topic.status is not TopicStatus.READY:
-        # check_topic would only answer 'skipped: topic not ready'; nothing to admit.
-        return _topic_row_response(request, conn, topic, topic_id, checking=False, baseline_check_id=baseline_check_id)
+    # Already being checked: return the current state without enqueueing a duplicate,
+    # still polling toward the in-flight check's completion. Not ready: check_topic
+    # would only answer 'skipped: topic not ready', so there is nothing to admit.
+    if await _checking_state.is_checking(topic_id) or topic.status is not TopicStatus.READY:
+        return await _topic_row_response(request, conn, topic, topic_id)
 
     # Record the accepted command BEFORE answering (AUG-286): a crash after the
     # response used to lose it with nothing on disk to say it was ever asked for.
@@ -699,7 +722,7 @@ async def check_topic_handler(
     intent = CheckIntent(
         request_id=request.state.request_id,
         topic_id=topic_id,
-        # MAX(id), not the poll's checked_at-ordered baseline above: a future-stamped
+        # MAX(id), not the poll's checked_at-ordered baseline: a future-stamped
         # row would otherwise mark the intent satisfied before it ever ran.
         baseline_check_id=max_check_result_id(conn, topic_id),
     )
@@ -713,7 +736,7 @@ async def check_topic_handler(
     db_path = getattr(request.app.state, "db_path", None)
     background_tasks.add_task(background._run_single_check, intent, settings, db_path)
 
-    return _topic_row_response(request, conn, topic, topic_id, checking=True, baseline_check_id=baseline_check_id)
+    return await _topic_row_response(request, conn, topic, topic_id)
 
 
 @router.post("/topics/{topic_id}/toggle-active", dependencies=[Depends(verify_csrf)])
@@ -748,7 +771,7 @@ async def set_topic_active(
         return templates.TemplateResponse(
             request,
             "_topic_row.html",
-            _topic_row_context(conn, topic, topic_id),
+            await _topic_row_context(conn, topic, topic_id),
         )
 
     return RedirectResponse(url=f"/topics/{topic_id}", status_code=303)
@@ -992,71 +1015,24 @@ async def bulk_check_handler(
     conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
     settings: Settings = Depends(get_settings),
 ):
-    """Trigger checks for multiple topics.
-
-    Every accepted topic gets one durable intent row, all of them committed in a
-    single transaction before the redirect (AUG-286): a crash partway through the
-    batch used to leave an unknowable completed prefix.
-    """
+    """Trigger checks for the selected topics."""
     form = await request.form()
-    topic_ids = form.getlist("topic_ids")
-    db_path = getattr(request.app.state, "db_path", None)
     # Dedup so a duplicated checkbox id (crafted form or double-submit) cannot
-    # queue the same topic's check twice in one request (OVH-166). Preserve the
-    # first-seen order; the per-topic guard inside ``check_topic`` would make a
-    # same-process duplicate back off anyway, but dropping it here avoids the
-    # redundant intent and background task entirely.
-    queued: set[int] = set()
-    intents: list[CheckIntent] = []
-    for tid in topic_ids:
+    # queue the same topic's check twice in one request (OVH-166), preserving the
+    # first-seen order.
+    selected: dict[int, Topic] = {}
+    for tid in form.getlist("topic_ids"):
         try:
-            topic_id = int(str(tid))
-        except (TypeError, ValueError) as exc:
+            topic = get_topic(conn, int(str(tid)))
+        except (ValueError, OverflowError) as exc:
             logger.warning("Failed to queue check for topic %s: %s", tid, exc)
             continue
-        if topic_id in queued:
-            continue
-        try:
-            topic = get_topic(conn, topic_id)
-            if topic is None or topic.id is None or topic.status != TopicStatus.READY:
-                continue
-            if await _checking_state.is_checking(topic.id):
-                # That check already owes this answer; a second intent would only
-                # lose the guard and retry for nothing.
-                continue
-            intents.append(
-                CheckIntent(
-                    request_id=request.state.request_id,
-                    topic_id=topic.id,
-                    baseline_check_id=max_check_result_id(conn, topic.id),
-                )
-            )
-            queued.add(topic_id)
-        except Exception as exc:
-            logger.warning("Failed to queue check for topic %s: %s", tid, exc)
+        if topic is not None and topic.id is not None:
+            selected.setdefault(topic.id, topic)
 
-    if intents:
-        try:
-            create_check_intents(conn, intents)
-            conn.commit()
-        except Exception as exc:
-            # A topic deleted between its read above and this insert fails the
-            # whole batch on the topic FK, so nobody is admitted. Re-admit one at
-            # a time and drop only the row that cannot land.
-            conn.rollback()
-            logger.warning("Bulk check batch admission failed (%s); admitting the survivors one at a time", exc)
-            admitted: list[CheckIntent] = []
-            for intent in intents:
-                try:
-                    create_check_intents(conn, [intent])
-                    conn.commit()
-                    admitted.append(intent)
-                except Exception as inner:
-                    conn.rollback()
-                    logger.warning("Failed to admit check for topic %s: %s", intent.topic_id, inner)
-            intents = admitted
-        for intent in intents:
-            background_tasks.add_task(background._run_single_check, intent, settings, db_path)
+    db_path = getattr(request.app.state, "db_path", None)
+    for intent in await admit_checks(conn, list(selected.values()), request_id=request.state.request_id):
+        background_tasks.add_task(background._run_single_check, intent, settings, db_path)
     return RedirectResponse(url="/", status_code=303)
 
 
@@ -1064,13 +1040,20 @@ async def bulk_check_handler(
 async def check_all_handler(
     request: Request,
     background_tasks: BackgroundTasks,
+    conn: sqlite3.Connection = Depends(get_db_conn, scope="function"),
     settings: Settings = Depends(get_settings),
 ):
-    """Trigger a check of all ready topics in the background."""
-    owner = _checking_state.start_check_all()
-    if owner is not None:
+    """Check every active topic now, due or not.
+
+    This used to run one scheduler cycle, which checks only the topics whose
+    interval has elapsed — usually none, since the minute tick had just taken
+    them. Each topic is admitted as an accepted check instead, and one drain
+    starts on them.
+    """
+    topics = list_topics(conn, is_active=True)
+    if await admit_checks(conn, topics, request_id=request.state.request_id):
         db_path = getattr(request.app.state, "db_path", None)
-        background_tasks.add_task(background._run_check_all, settings, db_path, owner)
+        background_tasks.add_task(background._run_admitted_checks, settings, db_path)
     return RedirectResponse(url="/", status_code=303)
 
 

@@ -19,16 +19,19 @@ from app.analysis.llm import NoveltyResult
 from app.config import ExaSettings, LLMSettings, NotificationSettings, Settings
 from app.crud import (
     create_article,
+    create_check_intents,
     create_check_result,
     create_knowledge_state,
     create_topic,
     get_topic_by_name,
     list_article_headers_for_topic,
+    max_check_result_id,
 )
 from app.database import get_connection
 from app.main import REQUEST_ID_PATTERN, app
 from app.models import (
     Article,
+    CheckIntent,
     CheckResult,
     FeedMode,
     KnowledgeState,
@@ -3137,12 +3140,175 @@ class TestTopicEdit:
 class TestCheckAll:
     """Tests for POST /check-all."""
 
-    async def test_check_all_redirects(self, client: httpx.AsyncClient) -> None:
-        """Check all returns redirect to dashboard."""
-        with patch("app.web.routers.background._run_check_all", new_callable=AsyncMock):
+    async def test_checks_every_active_ready_topic_even_when_none_is_due(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        """W-B1: it used to run one scheduler cycle, which checks only due topics —
+        usually none, so the button did nothing."""
+        just_checked = _make_topic(db_conn, name="Just Checked")
+        also_ready = _make_topic(db_conn, name="Also Ready")
+        _make_topic(db_conn, name="Paused", is_active=False)
+        _make_topic(db_conn, name="Researching", status=TopicStatus.RESEARCHING)
+        baseline = create_check_result(db_conn, CheckResult(topic_id=just_checked.id))
+        db_conn.commit()
+
+        with patch("app.web.routers.background.retry_pending_check_intents", new_callable=AsyncMock) as drain:
             response = await client.post("/check-all", follow_redirects=False)
+
         assert response.status_code == 303
         assert response.headers["location"] == "/"
+        rows = db_conn.execute("SELECT topic_id, baseline_check_id, status FROM check_intents").fetchall()
+        assert {(r["topic_id"], r["baseline_check_id"], r["status"]) for r in rows} == {
+            (just_checked.id, baseline.id, "pending"),
+            (also_ready.id, None, "pending"),
+        }
+        # One drain for the batch, never one task per topic.
+        drain.assert_awaited_once()
+
+    async def test_admitted_checks_actually_run(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        topic = _make_topic(db_conn, name="Not Due")
+        create_check_result(db_conn, CheckResult(topic_id=topic.id))
+        db_conn.commit()
+        app.state.db_path = db_path
+
+        async def _check(checked: Topic, settings: Settings, **_kwargs) -> CheckResult:
+            result = create_check_result(db_conn, CheckResult(topic_id=checked.id))
+            db_conn.commit()
+            return result
+
+        with patch("app.checker.check_topic", side_effect=_check) as mock_check:
+            await client.post("/check-all", follow_redirects=False)
+
+        mock_check.assert_awaited_once()
+        assert db_conn.execute("SELECT status FROM check_intents").fetchone()["status"] == "done"
+
+    async def test_a_second_click_admits_nothing_twice(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        _make_topic(db_conn, name="Clicked Twice")
+        with patch("app.web.routers.background.retry_pending_check_intents", new_callable=AsyncMock):
+            await client.post("/check-all", follow_redirects=False)
+            await client.post("/check-all", follow_redirects=False)
+        assert db_conn.execute("SELECT COUNT(*) FROM check_intents").fetchone()[0] == 1
+
+
+class TestCheckProgress:
+    """W-I2: an accepted check is visible wherever the user lands after asking for it."""
+
+    @staticmethod
+    def _accept(conn: sqlite3.Connection, topic: Topic) -> None:
+        create_check_intents(
+            conn,
+            [CheckIntent(request_id="r", topic_id=topic.id, baseline_check_id=max_check_result_id(conn, topic.id))],
+        )
+        conn.commit()
+
+    async def test_dashboard_rows_poll_while_a_check_is_accepted(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn, name="Accepted")
+        _make_topic(db_conn, name="Idle")
+        baseline = create_check_result(db_conn, CheckResult(topic_id=topic.id))
+        self._accept(db_conn, topic)
+
+        for url in ("/", "/topics/search"):
+            text = (await client.get(url)).text
+            assert text.count("since_check_id=") == 1, url
+            assert f"/topics/{topic.id}/row?since_check_id={baseline.id}" in text, url
+
+    async def test_row_poll_waits_for_an_accepted_check_nobody_claimed_yet(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn, name="Queued")
+        self._accept(db_conn, topic)
+        url = f"/topics/{topic.id}/row?since_check_id=0"
+
+        assert (await client.get(url, headers={"HX-Request": "true"})).status_code == 204
+
+        create_check_result(db_conn, CheckResult(topic_id=topic.id))
+        db_conn.commit()
+        done = await client.get(url, headers={"HX-Request": "true"})
+        assert 'data-just-checked="true"' in done.text
+        assert "hx-get=" not in done.text  # the poll ends itself
+
+    async def test_a_running_scheduled_check_shows_too(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        from app.web.state import _checking_state
+
+        topic = _make_topic(db_conn, name="Scheduled")
+        owner = await _checking_state.start_check(topic.id)
+        try:
+            assert "since_check_id=0" in (await client.get("/")).text
+            assert 'id="check-progress"' in (await client.get(f"/topics/{topic.id}")).text
+        finally:
+            await _checking_state.finish_check(topic.id, owner)
+        assert "since_check_id=" not in (await client.get("/")).text
+
+    async def test_detail_page_polls_beside_the_status_area(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        topic = _make_topic(db_conn, name="Detail Progress")
+        idle = (await client.get(f"/topics/{topic.id}")).text
+        assert "/check-progress" not in idle
+        self._accept(db_conn, topic)
+
+        busy = (await client.get(f"/topics/{topic.id}")).text
+        assert busy.index("/check-progress?since_check_id=0") < busy.index('id="status-area"')
+        assert "disabled>Checking&hellip;</button>" in busy
+
+    @pytest.mark.parametrize(
+        ("result", "outcome"),
+        [
+            ({"has_new_info": True}, "check-new"),
+            ({}, "check-quiet"),
+            ({"stage_error": "analysis_failed: boom"}, "check-error"),
+            (None, "check-none"),
+        ],
+    )
+    async def test_detail_poll_reloads_once_and_names_the_outcome(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection, result: dict | None, outcome: str
+    ) -> None:
+        topic = _make_topic(db_conn, name="Detail Outcome")
+        self._accept(db_conn, topic)
+        url = f"/topics/{topic.id}/check-progress?since_check_id=0"
+        assert (await client.get(url)).status_code == 204
+
+        if result is None:
+            db_conn.execute("UPDATE check_intents SET status = 'abandoned'")
+        else:
+            create_check_result(db_conn, CheckResult(topic_id=topic.id, **result))
+        db_conn.commit()
+
+        done = await client.get(url)
+        assert done.headers["HX-Refresh"] == "true"
+        assert f'data-status-terminal="{outcome}"' in done.text
+        # Every outcome the endpoint can name has a sentence on the page.
+        assert outcome in (await client.get(f"/topics/{topic.id}")).text
+
+    async def test_detail_poll_waits_for_the_sends_after_the_result(
+        self, client: httpx.AsyncClient, db_conn: sqlite3.Connection
+    ) -> None:
+        """The guard outlives the result row while notifications go out; reloading in
+        between would show the finding as not notified and then reload again."""
+        from app.web.state import _checking_state
+
+        topic = _make_topic(db_conn, name="Still Sending")
+        owner = await _checking_state.start_check(topic.id)
+        create_check_result(db_conn, CheckResult(topic_id=topic.id, has_new_info=True))
+        db_conn.commit()
+        url = f"/topics/{topic.id}/check-progress?since_check_id=0"
+        assert (await client.get(url)).status_code == 204
+        await _checking_state.finish_check(topic.id, owner)
+        assert (await client.get(url)).headers["HX-Refresh"] == "true"
+
+    async def test_detail_poll_ends_when_the_topic_is_deleted(self, client: httpx.AsyncClient) -> None:
+        response = await client.get("/topics/9999/check-progress")
+        assert response.status_code == 200
+        assert response.text == ""
+        assert "HX-Refresh" not in response.headers
 
 
 @asynccontextmanager

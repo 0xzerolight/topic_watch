@@ -1610,6 +1610,21 @@ def list_due_check_intents(conn: sqlite3.Connection, now_iso: str, limit: int) -
     return [CheckIntent.from_row(row) for row in rows]
 
 
+def topic_ids_awaiting_check(conn: sqlite3.Connection) -> set[int]:
+    """Topics with an accepted check that has not produced a result yet.
+
+    An intent whose topic already has a newer result than its baseline is
+    satisfied — the next drain only has to notice — so it does not count.
+    """
+    rows = conn.execute(
+        """SELECT DISTINCT i.topic_id FROM check_intents i
+           WHERE i.status IN ('pending', 'running')
+             AND NOT EXISTS (SELECT 1 FROM check_results r
+                              WHERE r.topic_id = i.topic_id AND r.id > COALESCE(i.baseline_check_id, 0))"""
+    ).fetchall()
+    return {int(row["topic_id"]) for row in rows}
+
+
 def claim_check_intent(conn: sqlite3.Connection, intent_id: int, claim_token: str, now_iso: str) -> bool:
     """Atomically take ownership of one intent; True only for the winner.
 

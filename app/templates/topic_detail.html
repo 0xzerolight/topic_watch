@@ -38,7 +38,7 @@
         {% if topic.is_active and topic.status.value == "ready" %}
         <form method="post" action="/topics/{{ topic.id }}/check" style="margin: 0;">
             <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
-            <button type="submit" style="margin: 0;">Check Now</button>
+            <button type="submit" style="margin: 0;"{% if checking %} disabled{% endif %}>{% if checking %}Checking&hellip;{% else %}Check Now{% endif %}</button>
         </form>
         {% endif %}
         <a href="/topics/{{ topic.id }}/edit" role="button" class="secondary" style="margin: 0;">Edit</a>
@@ -138,10 +138,14 @@
     </dl>
 </section>
 
+{# SIBLING of #status-area — never inside it. #}
+<div id="check-progress">
+    {% include "_check_progress.html" %}
+</div>
+
 {# AUG-236: visually hidden live region, SIBLING of #status-area (never nested —
-   see the CRITICAL note below). Announces the concise terminal outcome once the
-   researching poll lands on a data-status-terminal fragment; see the afterSwap
-   handler below. #}
+   see the CRITICAL note below). Announces how research or a check ended; see the
+   script below. #}
 <div id="status-announce" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
 {# CRITICAL: #status-area is a leaf. Its ONLY child is the status include — the
@@ -152,19 +156,51 @@
 </div>
 
 <script>
-document.body.addEventListener("htmx:afterSwap", function (event) {
-    var target = event.detail && event.detail.target;
-    if (!target || target.id !== "status-area") return;
-    var terminal = target.querySelector("[data-status-terminal]");
-    var announce = document.getElementById("status-announce");
-    if (!terminal || !announce) return;
+(function () {
+    var ANNOUNCE_KEY = "topic-watch-announce";
     var messages = {
         ready: "Research complete. Knowledge state updated.",
         error: "Research failed.",
-        removed: "Topic removed."
+        removed: "Topic removed.",
+        "check-new": "Check finished. New information found.",
+        "check-quiet": "Check finished. Nothing new.",
+        "check-error": "Check finished with an error.",
+        "check-none": "The check ended without a result."
     };
-    announce.textContent = messages[terminal.getAttribute("data-status-terminal")] || "";
-});
+
+    function announce(outcome) {
+        document.getElementById("status-announce").textContent = messages[outcome] || "";
+    }
+
+    // Research and checks both end with an HX-Refresh, which reloads the page
+    // before any swap: an announcement made now would be cut off. Carry it over.
+    document.body.addEventListener("htmx:beforeOnLoad", function (event) {
+        var xhr = event.detail.xhr;
+        if (xhr.getResponseHeader("HX-Refresh") !== "true") return;
+        var terminal = /data-status-terminal="([a-z-]+)"/.exec(xhr.responseText);
+        try {
+            if (terminal) sessionStorage.setItem(ANNOUNCE_KEY, terminal[1]);
+        } catch (e) {}
+    });
+
+    // The one end state that swaps instead of reloading: the topic is gone.
+    document.body.addEventListener("htmx:afterSwap", function (event) {
+        var target = event.detail && event.detail.target;
+        if (!target || target.id !== "status-area") return;
+        var terminal = target.querySelector("[data-status-terminal]");
+        if (terminal) announce(terminal.getAttribute("data-status-terminal"));
+    });
+
+    // Screen readers announce a change to a live region they already know, so the
+    // text goes in after the page has loaded rather than while it is parsed.
+    window.addEventListener("load", function () {
+        try {
+            var outcome = sessionStorage.getItem(ANNOUNCE_KEY);
+            sessionStorage.removeItem(ANNOUNCE_KEY);
+        } catch (e) {}
+        if (outcome) setTimeout(function () { announce(outcome); }, 200);
+    });
+})();
 </script>
 
 {% include "_knowledge_history.html" %}

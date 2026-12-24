@@ -1,0 +1,14 @@
+{# The detail page's "a check is running" line, polled every 3s. Swapped into
+   #check-progress, a SIBLING of #status-area. It ends itself: the endpoint answers
+   204 while the check is in progress and HX-Refresh once it is not, so the reloaded
+   page shows the new result and renders no poll. #}
+{% if finished %}
+<span data-status-terminal="{{ finished }}"></span>
+{% elif checking %}
+<p class="quiet" hx-get="/topics/{{ topic.id }}/check-progress?since_check_id={{ latest_check.id if latest_check else 0 }}"
+   hx-trigger="every 3s"
+   hx-target="#check-progress"
+   hx-swap="innerHTML">
+    <span class="spinner"></span> Checking for new information&hellip;
+</p>
+{% endif %}
