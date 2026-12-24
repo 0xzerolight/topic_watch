@@ -467,9 +467,16 @@ def _failed_call_usage(exc: BaseException) -> TokenUsage:
     A response the live contract rejects was still billed, once per re-prompt.
     Instructor sums those attempts on ``InstructorRetryException.total_usage``.
     """
-    for candidate in _iter_error_chain(exc):
+    chain = list(_iter_error_chain(exc))
+    for candidate in chain:
         if isinstance(candidate, InstructorRetryException):
             return _token_usage(candidate.total_usage)
+    # A reply cut off at the output limit is raised without the retry wrapper, and
+    # carries the billed completion itself.
+    for candidate in chain:
+        completion = getattr(candidate, "last_completion", None)
+        if completion is not None:
+            return _extract_usage(completion)
     return TokenUsage()
 
 
@@ -541,6 +548,9 @@ _PROVIDER_FAILURE_STATUS_CODES = frozenset({401, 402, 404, 429, 502, 503})
 # Anthropic answers an exhausted spend limit or credit balance with a plain 400,
 # the status of a bad request, so only the wording tells the two apart.
 _SPEND_LIMIT_PHRASES = ("usage limits", "credit balance is too low")
+# Anthropic's "Overloaded" is a 529, which LiteLLM passes on as a 500. Its error
+# type is the only thing that tells it from a crash on one particular prompt.
+_OVERLOADED_PHRASE = "overloaded_error"
 
 
 def is_provider_failure(exc: BaseException) -> bool:
@@ -556,12 +566,18 @@ def is_provider_failure(exc: BaseException) -> bool:
     # connection error with the httpx one as its cause.
     if any(isinstance(e, litellm.Timeout | httpx.TimeoutException) for e in chain):
         return False
-    # By type, before the status: LiteLLM stamps a connection error with 500.
-    if any(isinstance(e, litellm.APIConnectionError) for e in chain):
+    # By the transport's own error, not LiteLLM's type. A refused connection is an
+    # ``InternalServerError`` for Anthropic and OpenAI and a plain ``APIError`` for
+    # OpenRouter, while ``APIConnectionError`` is also what LiteLLM calls its own
+    # crash on a reply it could not read, which one batch can cause every time.
+    if any(isinstance(e, httpx.TransportError) for e in chain):
         return True
     if any(_has_status(e, 400) and any(p in str(e).lower() for p in _SPEND_LIMIT_PHRASES) for e in chain):
         return True
-    return _status_code(exc) in _PROVIDER_FAILURE_STATUS_CODES
+    status = _status_code(exc)
+    if status is not None and status >= 500 and any(_OVERLOADED_PHRASE in str(e).lower() for e in chain):
+        return True
+    return status in _PROVIDER_FAILURE_STATUS_CODES
 
 
 # Ordered structured-output fallback chain. TOOLS sends a forced named
@@ -1270,6 +1286,8 @@ async def analyze_articles(
             has_new_info=False,
             confidence=0.0,
             error="novelty summary was empty after citation/reliability cleanup",
+            prompt_tokens=usage.prompt_tokens,
+            completion_tokens=usage.completion_tokens,
         )
     return novelty
 

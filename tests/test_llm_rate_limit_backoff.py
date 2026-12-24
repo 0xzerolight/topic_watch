@@ -8,6 +8,7 @@ import httpx
 import instructor
 import litellm
 import pytest
+from instructor.core import IncompleteOutputException
 from litellm import ModelResponse
 from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Function, Message, Usage
 
@@ -1166,10 +1167,39 @@ class TestProviderFailure:
         assert is_provider_failure(_spend_limit_error(status=500)) is False
         assert is_provider_failure(ValueError(_USAGE_LIMIT_400)) is False
 
-    def test_connection_error_counts_although_litellm_stamps_it_500(self) -> None:
-        err = litellm.APIConnectionError(message="refused", llm_provider="x", model="m")
-        assert err.status_code == 500
-        assert is_provider_failure(err) is True
+    @pytest.mark.parametrize(
+        "outer",
+        [
+            # What LiteLLM raises for a refused connection: Gemini and Ollama, then
+            # Anthropic and OpenAI, then OpenRouter.
+            litellm.APIConnectionError(message="refused", llm_provider="x", model="m"),
+            litellm.InternalServerError(message="refused", llm_provider="x", model="m"),
+            litellm.APIError(status_code=500, message="refused", llm_provider="x", model="m"),
+        ],
+    )
+    def test_no_connection_counts_whatever_litellm_calls_it(self, outer: Exception) -> None:
+        outer.__cause__ = httpx.ConnectError("refused")
+        assert is_provider_failure(outer) is True
+
+    def test_reply_litellm_could_not_read_is_not_an_outage(self) -> None:
+        """LiteLLM reports its own crash on a malformed reply as a connection error.
+        A batch that draws one every time has to be given up on like any other."""
+        err = litellm.APIConnectionError(message="'NoneType' is not iterable", llm_provider="x", model="m")
+        err.__cause__ = TypeError("'NoneType' object is not iterable")
+        assert is_provider_failure(err) is False
+
+    @pytest.mark.parametrize("status", [500, 529])
+    def test_anthropic_overload_counts(self, status: int) -> None:
+        message = 'AnthropicException - {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
+        assert is_provider_failure(litellm.APIError(status, message, "anthropic", "m")) is True
+        assert is_provider_failure(litellm.APIError(400, message, "anthropic", "m")) is False
+
+    def test_truncated_reply_reports_its_tokens(self) -> None:
+        """Cut off at the output limit, the reply was billed but never retried."""
+        completion = ModelResponse(usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120))
+        usage = llm_module._failed_call_usage(IncompleteOutputException(last_completion=completion))
+        assert (usage.prompt_tokens, usage.completion_tokens) == (100, 20)
+        assert llm_module._failed_call_usage(ValueError("bug")) == llm_module.TokenUsage()
 
     def test_timeout_never_counts(self) -> None:
         err = litellm.Timeout(message="slow", model="m", llm_provider="x")

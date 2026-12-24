@@ -256,6 +256,21 @@ class TestCompressKnowledge:
         assert usage.prompt_tokens == 0
         assert usage.completion_tokens == 0
 
+    async def test_failed_compression_reports_the_tokens_it_was_billed(self) -> None:
+        from instructor.core import InstructorRetryException
+        from litellm.types.utils import Usage
+
+        billed = InstructorRetryException(
+            n_attempts=2, total_usage=Usage(prompt_tokens=300, completion_tokens=40, total_tokens=340)
+        )
+        with (
+            patch("app.analysis.knowledge.compress_knowledge_summary", new_callable=AsyncMock, side_effect=billed),
+            patch("app.analysis.knowledge.count_tokens", side_effect=_heavy_word_count),
+        ):
+            _, _, usage = await compress_knowledge("One here. Two here.", _make_topic(), _make_settings(max_tokens=500))
+
+        assert (usage.prompt_tokens, usage.completion_tokens) == (300, 40)
+
     async def test_truncates_when_compression_still_over_budget(self) -> None:
         """If the LLM's compression is itself over budget, truncate its output."""
         topic = _make_topic()

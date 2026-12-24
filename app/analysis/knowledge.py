@@ -16,6 +16,7 @@ from app.analysis.llm import (
     KnowledgeStateUpdate,
     NoveltyResult,
     TokenUsage,
+    _failed_call_usage,
     compress_knowledge_summary,
     count_tokens,
     generate_initial_knowledge,
@@ -186,9 +187,9 @@ async def compress_knowledge(
     Returns:
         ``(summary_text, token_count, usage)`` fitting the budget in the normal
         case. ``usage`` is the compression round-trip's ``TokenUsage`` so its
-        cost flows into the per-check totals instead of vanishing (OVH-129); it
-        is ``TokenUsage()`` (zero) on the truncation-fallback path, where no LLM
-        round-trip succeeded.
+        cost flows into the per-check totals instead of vanishing (OVH-129). On
+        the truncation-fallback path it is what the failed round-trip was billed,
+        zero when that is unknown.
 
         ``token_count`` is the authoritative ``count_tokens`` value. On the
         success path it reuses the count ``compress_knowledge_summary`` already
@@ -208,14 +209,14 @@ async def compress_knowledge(
     model = settings.llm.model
     try:
         result = await compress_knowledge_summary(text, topic, settings)
-    except Exception:
+    except Exception as exc:
         logger.warning(
             "Knowledge compression failed for topic '%s'; falling back to truncation",
             topic.name,
             exc_info=True,
         )
         text_out, count_out = _truncate_to_budget(text, max_tokens, model)
-        return text_out, count_out, TokenUsage()
+        return text_out, count_out, _failed_call_usage(exc)
 
     usage = TokenUsage(result.prompt_tokens, result.completion_tokens)
     compressed = result.compressed_summary
