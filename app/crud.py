@@ -45,11 +45,11 @@ def create_topic(conn: sqlite3.Connection, topic: Topic) -> Topic:
         """INSERT INTO topics (name, description, feed_urls, feed_mode,
            created_at, status_changed_at, is_active, status, error_message, check_interval_minutes, tags,
            confidence_threshold, relevance_threshold, novelty_instruction, importance_threshold, init_attempts,
-           generation)
+           generation, mute_terms, search_query, notify_frequency, notify_rules)
            VALUES (:name, :description, :feed_urls, :feed_mode,
            :created_at, :status_changed_at, :is_active, :status, :error_message, :check_interval_minutes, :tags,
            :confidence_threshold, :relevance_threshold, :novelty_instruction, :importance_threshold,
-           :init_attempts, :generation)""",
+           :init_attempts, :generation, :mute_terms, :search_query, :notify_frequency, :notify_rules)""",
         data,
     )
     topic.id = cursor.lastrowid
@@ -125,7 +125,9 @@ def update_topic(conn: sqlite3.Connection, topic: Topic) -> Topic:
            error_message=:error_message, check_interval_minutes=:check_interval_minutes,
            tags=:tags, confidence_threshold=:confidence_threshold,
            relevance_threshold=:relevance_threshold, novelty_instruction=:novelty_instruction,
-           importance_threshold=:importance_threshold, init_attempts=:init_attempts
+           importance_threshold=:importance_threshold, init_attempts=:init_attempts,
+           mute_terms=:mute_terms, search_query=:search_query,
+           notify_frequency=:notify_frequency, notify_rules=:notify_rules
            WHERE id=:id""",
         data,
     )
@@ -157,12 +159,32 @@ def update_topic_config(conn: sqlite3.Connection, topic: Topic) -> Topic:
            confidence_threshold=:confidence_threshold,
            relevance_threshold=:relevance_threshold,
            novelty_instruction=:novelty_instruction,
-           importance_threshold=:importance_threshold
+           importance_threshold=:importance_threshold,
+           mute_terms=:mute_terms, search_query=:search_query,
+           notify_frequency=:notify_frequency, notify_rules=:notify_rules
            WHERE id=:id""",
         data,
     )
     logger.info("Updated topic configuration: %s (id=%d)", topic.name, topic.id)
     return topic
+
+
+def set_topic_feed_token(conn: sqlite3.Connection, topic_id: int, token: str | None) -> bool:
+    """Set, rotate (a new token) or revoke (``None``) a topic's Atom feed token.
+
+    The only writer of ``topics.feed_token``. Does not commit. Returns True when
+    the topic exists.
+    """
+    cursor = conn.execute("UPDATE topics SET feed_token = ? WHERE id = ?", (token, topic_id))
+    return cursor.rowcount == 1
+
+
+def get_topic_by_feed_token(conn: sqlite3.Connection, token: str) -> Topic | None:
+    """Get the topic an Atom feed token names, or None for an unknown token."""
+    if not token:
+        return None
+    row = conn.execute("SELECT * FROM topics WHERE feed_token = ?", (token,)).fetchone()
+    return Topic.from_row(row) if row else None
 
 
 def update_topic_init_status(
