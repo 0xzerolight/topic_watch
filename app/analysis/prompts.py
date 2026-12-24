@@ -273,7 +273,11 @@ False negatives (missing an update) are much less harmful than false positives \
 In your reasoning field, briefly state where things stand today according to the \
 knowledge state and what the articles change in it or add to it. End it with a \
 one-word verdict on the most important thing they add, and set has_new_info by it:
-- CHANGED: today's status is different, corrected or confirmed -> true
+- CORRECTED: a definite fact on record was wrong, was withdrawn, or has been replaced \
+by a different value (a figure retracted, an announced date moved, a decision \
+overturned) -> true
+- CHANGED: today's status moved on: something awaited, rumored, planned or ongoing was \
+announced, confirmed, took place or ended -> true
 - EXTENDED: a new fact about how things stand now or what comes next -> true, however \
 small (importance rates its size)
 - HISTORY: something that was already over when the recorded status began, however \
@@ -293,12 +297,11 @@ and no fact is genuinely new, return an empty key_facts list. \
 When has_new_info is true, write a one-to-two sentence neutral summary of the new \
 development in `summary` (it is the lead-in the downstream knowledge update merges \
 from); set `summary` to null ONLY when has_new_info is false. \
-Set `corrects` ONLY when something the knowledge state gives as fact turns out to be \
-wrong or is reversed or replaced (a figure retracted, an announced date moved, a \
-decision overturned): write the OLD statement there in a few words, e.g. "47 people \
-were injured". Leave it null otherwise. A first value for something open or \
-unannounced, a rumor confirmed, a planned event that took place and a situation that \
-moved on (a strike that ended) correct nothing. \
+Set `corrects` ONLY when your verdict is CORRECTED: write the OLD fact there in a few \
+words, e.g. "47 people were injured". For every other verdict it is null. An OUTDATED \
+line is not a wrong one: "nothing decided yet" was right when written, so the decision \
+that ends the wait is CHANGED, and a negative line ("no ...", "not ... yet") never goes \
+in `corrects`. \
 List in source_articles the numbers of ALL articles that report the new development \
 (the [n] before each title); it is the only field where article numbers belong. \
 Set confidence using this scale:

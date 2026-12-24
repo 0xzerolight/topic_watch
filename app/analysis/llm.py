@@ -176,8 +176,9 @@ class NoveltyResponse(BaseModel):
     corrects: str | None = Field(
         default=None,
         description=(
-            "The OLD statement from the knowledge state that this development corrects or reverses; "
-            "null when it corrects nothing."
+            "Null unless the verdict is CORRECTED. Then the OLD fact from the knowledge state that was wrong or "
+            "got a different value. Never a line saying that something had not happened yet: that is outdated, "
+            "not wrong."
         ),
     )
     # Numbers, not URLs: a small model mangles a long URL it has to copy, and the
