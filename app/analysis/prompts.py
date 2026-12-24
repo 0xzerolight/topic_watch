@@ -278,9 +278,11 @@ by a different value (a figure retracted, an announced date moved, a decision \
 overturned) -> true
 - CHANGED: today's status moved on: something awaited, rumored, planned or ongoing was \
 announced, confirmed, took place or ended -> true
-- EXTENDED: a new fact about how things stand now or what comes next -> true, however \
-small (importance rates its size)
-- KNOWN: restated, already reported, or nothing concrete -> false
+- EXTENDED: a new fact about how things stand now or what comes next -> true, even one \
+as small as an updated total or one more party (importance rates its size)
+- KNOWN: restated, already reported, or nothing concrete -> false. So is a recorded \
+event told again as a later step ("announced", now "closed") unless the record calls \
+that step pending
 - HISTORY: something that was already over when the recorded status began, however \
 concrete, dated and previously unreported -> false
 If has_new_info is true, list ONLY the specific new facts in \
