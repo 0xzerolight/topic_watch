@@ -330,9 +330,10 @@
 
 <section class="card">
     <span class="card-kicker">Test Notifications</span>
-    <p>Send a test notification to verify your notification configuration works.</p>
+    <p>Send a test notification to every URL entered above, saved or not.</p>
     <button
         hx-post="/notifications/test"
+        hx-include="#notification_urls, #webhook_urls"
         hx-target="#notification-test-result"
         hx-swap="innerHTML"
         hx-indicator="#test-spinner"
