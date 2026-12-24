@@ -537,6 +537,10 @@ def _is_transient(exc: BaseException) -> bool:
 # failure is retried, and billed, on every check until it clears.
 _PROVIDER_FAILURE_STATUS_CODES = frozenset({401, 402, 404, 429, 502, 503})
 
+# Anthropic answers an exhausted spend limit or credit balance with a plain 400,
+# the status of a bad request, so only the wording tells the two apart.
+_SPEND_LIMIT_PHRASES = ("usage limits", "credit balance is too low")
+
 
 def is_provider_failure(exc: BaseException) -> bool:
     """True when ``exc`` is an outage or an account problem, not this request's fault.
@@ -553,6 +557,8 @@ def is_provider_failure(exc: BaseException) -> bool:
         return False
     # By type, before the status: LiteLLM stamps a connection error with 500.
     if any(isinstance(e, litellm.APIConnectionError) for e in chain):
+        return True
+    if any(_has_status(e, 400) and any(p in str(e).lower() for p in _SPEND_LIMIT_PHRASES) for e in chain):
         return True
     return _status_code(exc) in _PROVIDER_FAILURE_STATUS_CODES
 

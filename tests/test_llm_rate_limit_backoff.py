@@ -1132,6 +1132,18 @@ def _status_error(code: int) -> litellm.APIError:
     return litellm.APIError(status_code=code, message="nope", llm_provider="x", model="m")
 
 
+# Anthropic's answer once the account's own spend limit is reached, verbatim.
+_USAGE_LIMIT_400 = (
+    'AnthropicException - {"type":"error","error":{"type":"invalid_request_error","message":"You have reached '
+    'your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC."},'
+    '"request_id":"req_0"}'
+)
+
+
+def _spend_limit_error(status: int = 400, message: str = _USAGE_LIMIT_400) -> litellm.APIError:
+    return litellm.APIError(status_code=status, message=message, llm_provider="anthropic", model="m")
+
+
 class TestProviderFailure:
     """Which failed analyses the checker may retry without counting an attempt."""
 
@@ -1142,6 +1154,17 @@ class TestProviderFailure:
     @pytest.mark.parametrize("code", [400, 403, 408, 422, 500, 504])
     def test_statuses_one_prompt_can_cause(self, code: int) -> None:
         assert is_provider_failure(_status_error(code)) is False
+
+    @pytest.mark.parametrize(
+        "message", [_USAGE_LIMIT_400, "Your Credit Balance Is Too Low to access the Anthropic API."]
+    )
+    def test_spend_limit_reported_as_a_400(self, message: str) -> None:
+        assert is_provider_failure(_spend_limit_error(message=message)) is True
+        assert is_provider_failure(litellm.BadRequestError(message, "m", "anthropic")) is True
+
+    def test_spend_limit_wording_needs_the_400(self) -> None:
+        assert is_provider_failure(_spend_limit_error(status=500)) is False
+        assert is_provider_failure(ValueError(_USAGE_LIMIT_400)) is False
 
     def test_connection_error_counts_although_litellm_stamps_it_500(self) -> None:
         err = litellm.APIConnectionError(message="refused", llm_provider="x", model="m")
@@ -1162,7 +1185,11 @@ class TestProviderFailure:
         assert is_provider_failure(ValueError("bug")) is False
 
     async def test_analysis_reports_it_through_the_instructor_wrapper(self) -> None:
-        for error, expected in ((_make_rate_limit_error, True), (_make_bad_request_error, False)):
+        for error, expected in (
+            (_make_rate_limit_error, True),
+            (_spend_limit_error, True),
+            (_make_bad_request_error, False),
+        ):
             with (
                 _real_instructor_raising(error),
                 patch("app.analysis.llm.asyncio.sleep", new=AsyncMock()),
