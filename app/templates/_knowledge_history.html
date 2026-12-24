@@ -17,7 +17,7 @@
                    flex items, so flexing <summary> would strand the chevron. #}
                 <summary>
                     <span class="rev-summary-row">
-                        <span title="{{ revision.created_at.strftime('%Y-%m-%d %H:%M') }}">{{ revision.created_at | timeago }}</span>
+                        {{ revision.created_at | localtime(relative=true) }}
                         {% if revision.source.value == "init" %}
                         <span class="badge badge--signal"><span class="badge-dot"></span>Initial</span>
                         {% elif revision.source.value == "unknown" %}

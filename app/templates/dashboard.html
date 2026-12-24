@@ -47,7 +47,7 @@
     </div>
     <div class="stat-card">
         <span class="card-kicker">Last notified</span>
-        <span class="stat-value">{% if stats.last_notification_at %}{{ stats.last_notification_at | timeago }}{% else %}&mdash;{% endif %}</span>
+        <span class="stat-value">{% if stats.last_notification_at %}{{ stats.last_notification_at | localtime(relative=true) }}{% else %}&mdash;{% endif %}</span>
         <span class="stat-sub">most recent alert</span>
     </div>
 </div>

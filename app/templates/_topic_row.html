@@ -65,7 +65,7 @@
     </td>
     <td class="cell-stack" data-label="Last Check">
         {% if last_check %}
-            <span class="num" title="{{ last_check.checked_at.strftime('%Y-%m-%d %H:%M') }}">{{ last_check.checked_at | timeago }}</span>
+            <span class="num">{{ last_check.checked_at | localtime(relative=true) }}</span>
             {{ last_check.confidence | confidence_value }}
         {% else %}
             Never

@@ -57,7 +57,7 @@
         <strong>Knowledge State</strong>
         <small style="margin-left: 0.5em; font-weight: normal;">
             {{ knowledge.token_count }} / {{ knowledge_state_max_tokens }} tokens used
-            | Updated {{ knowledge.updated_at | timeago }}
+            | Updated {{ knowledge.updated_at | localtime(relative=true) }}
         </small>
     </summary>
     <article>
