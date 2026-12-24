@@ -105,6 +105,29 @@ class TestScriptAuth:
         assert await self._status(client, topic, browser) == 200
         assert await self._status(client, topic, {**browser, **SCRIPT}) == 200
 
+    async def test_a_cookie_jar_does_not_lock_the_script_out(self, client: httpx.AsyncClient, topic: Topic) -> None:
+        """A stored CSRF cookie would make the next call look like a browser's."""
+        assert (await client.get("/api/v1/topics", headers=SCRIPT)).status_code == 200
+        assert not client.cookies
+        assert await self._status(client, topic, SCRIPT) == 200
+        assert await self._status(client, topic, SCRIPT) == 200
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {},
+            {"X-Topic-Watch": "0"},
+            {**SCRIPT, "Origin": "http://test"},
+            {**SCRIPT, "Sec-Fetch-Site": "same-origin"},
+            {**SCRIPT, "Cookie": f"csrf_token={issue_token()}"},
+        ],
+    )
+    async def test_everyone_else_still_gets_the_cookie(
+        self, client: httpx.AsyncClient, headers: dict[str, str]
+    ) -> None:
+        response = await client.get("/api/v1/topics", headers=headers)
+        assert "csrf_token" in response.cookies
+
     async def test_header_does_nothing_outside_the_api(self, client: httpx.AsyncClient, topic: Topic) -> None:
         response = await client.post(f"/topics/{topic.id}/toggle-active", data={"active": "false"}, headers=SCRIPT)
         assert response.status_code == 403
