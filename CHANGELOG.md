@@ -20,10 +20,11 @@ reliable signal of change scope; historical tags are not renumbered.
 - Mute Filter. Per-topic title keywords; a matching feed entry is dropped before it is stored or analyzed
 - Per-topic search query that replaces the one built from the topic name and description, for Bing News, Google News and Exa
 - Per-topic Atom feed of findings behind a secret link, off by default. Turn it on from the topic page; Rotate and Disable revoke the old link
+- Corrections are labeled. When a finding replaces a fact Topic Watch had recorded, the notification title ends in "(correction)", the body has a "Previously:" line, webhooks carry `corrects`, and the check history shows a Correction badge
 - `public_url` setting. Notifications and digests end with a link to the topic page, and webhooks carry it as `topic_url`
 - Webhook payloads include `event`, `topic_id` and `check_result_id`
 - The Silence Heartbeat also alerts when the LLM analysis of a topic keeps failing, and says when it works again
-- Scripts can call the JSON API's POST endpoints with `X-Topic-Watch: 1` instead of a CSRF token. `POST /api/v1/topics` creates a topic and `POST /api/v1/topics/{id}/active` enables or disables one. `GET /api/v1/topics` includes `last_check` and `unseen_count`, and `GET /api/v1/findings` lists new findings across topics with an `after_id` cursor
+- Scripts can call the JSON API's POST endpoints with `X-Topic-Watch: 1` instead of a CSRF token. `POST /api/v1/topics` creates a topic and `POST /api/v1/topics/{id}/active` enables or disables one. `GET /api/v1/topics` includes `last_check` and `unseen_count`, and `GET /api/v1/findings` lists new findings across topics with an `after_id` cursor, marking those a digest will report with `digest: true`
 - Browser notifications also announce scheduled checks while any Topic Watch tab is open
 - The topic page shows the latest finding, the next check time, why a source is failing, 30-day checks and tokens, and a notice when the first research found too little. The dashboard warns when no notification target is set or scheduled checks are not running, counts abandoned deliveries, shows 30-day tokens and has a "Needs attention" filter
 - Feed Health has a "Retry now" button that ends a failing feed's backoff
@@ -34,11 +35,14 @@ reliable signal of change scope; historical tags are not renumbered.
 
 ### Changed
 
+- Notification titles read `<topic>: <headline>`, and the scores share one footer line
+- The analysis is told today's date and the last five alerts, so it repeats itself less and reports when a scheduled event has happened. Sources are cited by article number, so long links are no longer lost
+- Knowledge is compressed to three quarters of its budget, so it is compressed less often
 - Webhooks now also receive outage alerts and recoveries, as `event: heartbeat_alert` and `heartbeat_recovery`. Check `event` if a receiver assumes every POST is a finding
 - Failed notifications and webhooks are retried 8 times, over hours, before they are given up
-- `POST /api/v1/topics/{id}/check` returns 504 when the check times out
+- `POST /api/v1/topics/{id}/check` returns 504 when the check times out. API validation errors carry only `type`, `loc` and `msg`
 - `check`, `check-all` and `init` refuse to run while a server is using the same database; `--force` overrides (Linux and macOS)
-- Re-running an installer upgrades to the newest image and keeps the saved port and bind address. A `vX.Y.Z` `TOPIC_WATCH_REF` installs that release's image
+- Re-running an installer upgrades to the newest image and keeps the saved port and bind address. A `vX.Y.Z` `TOPIC_WATCH_REF` installs that release's image; a release older than 1.5.0 is refused instead of running the latest image
 - Full-text feeds are used: when a feed carries more of an article than its page yields, the feed's text is analyzed. Feed and article requests identify themselves as `TopicWatch/<version>`, and feeds and pages are parsed off the event loop
 - litellm's bundled model map is used instead of downloading one at every start. Set `LITELLM_LOCAL_MODEL_COST_MAP=False` to restore the download
 - The daily cleanup clears the stored model answer of checks that found nothing once they pass `article_retention_days` (the history rows stay), and removes health rows of feeds no topic has used for 30 days
@@ -53,22 +57,27 @@ reliable signal of change scope; historical tags are not renumbered.
 
 - `curl … | bash` on `update.sh` exited successfully without updating: `docker compose exec` read the rest of the script from stdin
 - Publishing a release no longer deletes older releases' per-architecture images. Tags older than 1.5.3 lost theirs to that cleanup and cannot be pulled
-- A failed update restores the pre-update database with the previous image, waits two minutes before giving up, and can roll back installs whose compose file predates 1.5.0
-- The installer distinguishes a stopped Docker from missing permission, survives a missing systemd user session and a one-line `.env`, and no longer closes the PowerShell window on failure. `topic-watch` inside the container uses the data volume
+- A failed update restores the pre-update database with the previous image, waits two minutes before giving up, prints the container's last 50 log lines, and can roll back installs whose compose file predates 1.5.0. The updater says when `docker-compose.yml` names its own image, and which line to change
+- Installers and updaters check health on `TOPIC_WATCH_BIND_ADDR`, so updating an install bound to a LAN address no longer rolls back
+- A failing migration that restarts in a loop no longer pushes out the pre-update backup; old backups are pruned only after the upgrade succeeds
+- The installer distinguishes a stopped Docker from missing permission, survives a missing systemd user session, a one-line `.env`, quoted or commented `.env` values and a relative `TOPIC_WATCH_DIR`, and no longer closes the PowerShell window on failure. `topic-watch` inside the container uses the data volume
 - The first checks after setup no longer report a feed's older items as news, nor do items whose stored copy was pruned by retention
 - Topics sharing a feed no longer hide news from each other, and items beyond the article cap are picked up by the next check
-- A provider outage no longer uses up an article's analysis attempts, and a finding is announced once while its knowledge update is retried
+- A provider outage, including an exhausted Anthropic spend limit, no longer uses up an article's analysis attempts, and a finding is announced once while its knowledge update is retried
+- Models that reject `temperature` work, and models with a small context window keep room for the prompt
+- A key fact that differs from a known one in a single value is no longer dropped as already known
 - Checks that time out or crash appear in the check history instead of re-running every minute unseen
 - Notifications are sent as plain text: markup in article text is no longer live, and email keeps its line breaks. A send with an unknown outcome is no longer repeated without limit
 - A check's delivery status follows later retries and webhooks, and a recovery notice still goes out after an outage longer than 30 days
 - The "new info" badge stays until the findings are opened; a later quiet check no longer clears it
 - Check All checks every active topic, not only those that are due, and shows progress
-- The settings form accepts every value the config accepts, and a refused manual notify or rate-limited feed validation says why
-- Pages that declare their encoding only in a `<meta>` tag are no longer garbled, and a URL that answers 200 without being a feed is reported as failing
-- Restoring an OPML export keeps every topic that shares a feed
-- An empty `urls:` or a single unlisted URL under `notifications` no longer stops startup, and valid providers such as `openrouter` no longer get a wrong "Did you mean" hint
+- The settings and topic forms accept every value the config accepts, and a refused manual notify or rate-limited feed validation says why
+- Pages that declare their encoding only in a `<meta>` tag or a byte order mark are no longer garbled, and a URL that answers 200 without being a feed is reported as failing
+- Restoring an OPML export keeps every topic that shares a feed, and re-importing a large file no longer skips new topics because existing ones used up the 1000-URL limit
+- An empty `urls:`, a blank entry or a single unlisted URL under `notifications` no longer stops startup, and valid providers such as `openrouter` no longer get a wrong "Did you mean" hint
 - Tokens spent on topic initialization and on failed LLM calls count toward the check totals
 - Check and research results are announced to screen readers, and keyboard focus stays on Enable/Disable
+- Invalid API input containing NaN or raw bytes gets a 422 instead of a 500
 - The hosted CI test job fails when pytest fails; its step had taken the pipeline's status from `tee`
 - Ollama topics initialize. Ollama serves a model with the context its server is set to, 4096 tokens without a large GPU, and silently cut the start of a longer prompt, while Topic Watch budgeted against the model's full trained window. A first topic's 5–6k-token prompt lost its instructions, so initialization failed with "No tool calls found" unless the server was started with a larger `OLLAMA_CONTEXT_LENGTH`. An `ollama/` or `ollama_chat/` request now sets `num_ctx` to 16,384 tokens, or the model's own window when that is smaller, and prompts are fitted to that same window, so the prompt budget for those models drops to 7,168 tokens and the KV cache stays small enough for modest machines
 
@@ -77,7 +86,7 @@ reliable signal of change scope; historical tags are not renumbered.
 - A hostile feed can no longer stall the app with a crafted summary, or have a local file read as its content
 - Generic HTTP notification targets no longer follow redirects, so the private-address check covers the whole request
 - httpx request lines, which contain full webhook URLs, are kept out of the log regardless of import order. Article and feed URLs are redacted in scraping logs, and configuration errors no longer print the rejected value
-- The daily relock runs third-party tooling without a write token
+- The daily relock runs third-party tooling without a write token, and its lock files are validated before they are committed
 
 ## [1.5.3] - 2026-11-02
 
