@@ -280,9 +280,9 @@ overturned) -> true
 announced, confirmed, took place or ended -> true
 - EXTENDED: a new fact about how things stand now or what comes next -> true, however \
 small (importance rates its size)
+- KNOWN: restated, already reported, or nothing concrete -> false
 - HISTORY: something that was already over when the recorded status began, however \
 concrete, dated and previously unreported -> false
-- KNOWN: restated, already reported, or nothing concrete -> false
 If has_new_info is true, list ONLY the specific new facts in \
 key_facts that directly answer or inform the topic description (not restatements \
 of known info, not tangentially related facts about the same subject). \
@@ -298,10 +298,7 @@ When has_new_info is true, write a one-to-two sentence neutral summary of the ne
 development in `summary` (it is the lead-in the downstream knowledge update merges \
 from); set `summary` to null ONLY when has_new_info is false. \
 Set `corrects` ONLY when your verdict is CORRECTED: write the OLD fact there in a few \
-words, e.g. "47 people were injured". For every other verdict it is null. An OUTDATED \
-line is not a wrong one: "nothing decided yet" was right when written, so the decision \
-that ends the wait is CHANGED, and a negative line ("no ...", "not ... yet") never goes \
-in `corrects`. \
+words, e.g. "47 people were injured". For every other verdict it is null. \
 List in source_articles the numbers of ALL articles that report the new development \
 (the [n] before each title); it is the only field where article numbers belong. \
 Set confidence using this scale:
