@@ -7,11 +7,13 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from app.analysis.llm import NoveltyResult
+from app.analysis.knowledge import KnowledgeUpdatePlan
+from app.analysis.llm import NoveltyResult, TokenUsage
 from app.checker import check_topic
-from app.config import LLMSettings, Settings
-from app.crud import create_check_result, create_topic, list_recent_alert_summaries
-from app.models import Article, CheckResult, NotifyDisposition, Topic, TopicStatus
+from app.config import LLMSettings, NotificationSettings, Settings
+from app.crud import create_article, create_check_result, create_topic, list_recent_alert_summaries
+from app.models import Article, CheckResult, NotifyDisposition, NotifyFrequency, Topic, TopicStatus
+from app.notifications import NotificationDelivery
 from app.scraping import FetchResult
 
 _START = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
@@ -117,3 +119,53 @@ async def test_check_passes_the_date_and_the_alerts(db_conn: sqlite3.Connection,
         "today": datetime.now(UTC).date(),
         "recent_alerts": ["2026-03-01: Bridge closed."],
     }
+
+
+@pytest.mark.parametrize("frequency", [NotifyFrequency.INSTANT, NotifyFrequency.DAILY])
+async def test_alert_whose_merge_failed_is_not_called_reported_on_the_retry(
+    db_conn: sqlite3.Connection, db_path: Path, frequency: NotifyFrequency
+) -> None:
+    """The retry analyzes the same articles so the knowledge can absorb the finding.
+    Told "already reported", the model would call it old and the merge would never run."""
+    topic = create_topic(
+        db_conn, Topic(name="Bridge", description="d", status=TopicStatus.READY, notify_frequency=frequency)
+    )
+    article = Article(topic_id=topic.id, title="t", url="https://example.com/a", content_hash="h", source_feed="f")
+    create_article(db_conn, article)
+    db_conn.commit()
+    settings = Settings(
+        llm=LLMSettings(api_key="k"),
+        notifications=NotificationSettings(urls=["json://a.example"]),
+        silence_heartbeat_checks=0,
+    )
+    novelty = NoveltyResult(
+        has_new_info=True, summary="Bridge closed.", confidence=0.9, relevance=0.9, source_urls=[article.url]
+    )
+
+    async def send(title: str, body: str, url: str, timeout_s: float) -> NotificationDelivery:
+        return NotificationDelivery(url=url, ok=True)
+
+    async def run(fresh: list[Article], **merge: object) -> tuple[CheckResult, AsyncMock, AsyncMock]:
+        sender = AsyncMock(side_effect=send)
+        with (
+            patch(
+                "app.checker.fetch_new_articles_for_topic",
+                AsyncMock(return_value=FetchResult(articles=fresh, total_feed_entries=len(fresh), feeds_total=1)),
+            ),
+            patch("app.checker.analyze_articles", AsyncMock(return_value=novelty)) as analyze,
+            patch("app.checker.prepare_knowledge_update", AsyncMock(**merge)),
+            patch("app.checker.send_single_notification", sender),
+        ):
+            return await check_topic(topic, settings, db_path=db_path), analyze, sender
+
+    first, _, _ = await run([article], side_effect=RuntimeError("boom"))
+    assert first.notification_intended or first.notify_disposition == NotifyDisposition.DIGEST_QUEUED
+
+    landed = KnowledgeUpdatePlan(summary_text="state", token_count=0, usage=TokenUsage(0, 0), sufficient_data=True)
+    retry, analyze, sender = await run([], return_value=landed)
+
+    assert analyze.call_args.kwargs["recent_alerts"] == []
+    sender.assert_not_awaited()
+    assert retry.notify_disposition == NotifyDisposition.ALREADY_ALERTED
+    assert retry.stage_error is None
+    assert db_conn.execute("SELECT COUNT(*) FROM knowledge_revisions").fetchone()[0] == 1
