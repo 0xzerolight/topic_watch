@@ -1967,6 +1967,47 @@ def get_all_topic_names(conn: sqlite3.Connection) -> set[str]:
     return {row[0] for row in rows}
 
 
+# --- Diagnostics ---
+
+
+def get_check_diagnostics(conn: sqlite3.Connection) -> dict:
+    """Last check time, plus the last 24 hours' failure stages and dispositions.
+
+    A ``stage_error`` is ``<stage>: <exception text>``. Only the stage is returned:
+    the text can quote a URL or a provider response, and ``doctor`` output is pasted
+    into public bug reports.
+    """
+    day_ago = to_db_utc(datetime.now(UTC) - timedelta(days=1))
+    last = conn.execute("SELECT MAX(checked_at) FROM check_results").fetchone()[0]
+    stages = conn.execute(
+        """SELECT substr(stage_error, 1, instr(stage_error || ':', ':') - 1) AS label, COUNT(*) AS n
+           FROM check_results WHERE checked_at >= ? AND stage_error IS NOT NULL
+           GROUP BY label ORDER BY n DESC, label""",
+        (day_ago,),
+    ).fetchall()
+    dispositions = conn.execute(
+        """SELECT notify_disposition AS label, COUNT(*) AS n
+           FROM check_results WHERE checked_at >= ? AND notify_disposition IS NOT NULL
+           GROUP BY label ORDER BY n DESC, label""",
+        (day_ago,),
+    ).fetchall()
+    return {
+        "last_checked_at": last,
+        "stage_errors": {row["label"]: row["n"] for row in stages},
+        "dispositions": {row["label"]: row["n"] for row in dispositions},
+    }
+
+
+def count_deliveries_by_status(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
+    """Delivery-intent counts per status, for notifications and webhooks."""
+    return {
+        "notifications": dict(
+            conn.execute("SELECT status, COUNT(*) FROM pending_notifications GROUP BY status").fetchall()
+        ),
+        "webhooks": dict(conn.execute("SELECT status, COUNT(*) FROM pending_webhooks GROUP BY status").fetchall()),
+    }
+
+
 # --- Dashboard Stats ---
 
 

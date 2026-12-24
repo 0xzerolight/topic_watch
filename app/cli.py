@@ -9,8 +9,8 @@ gets its own fresh, empty guard state, so ``check``/``check-all``/``init`` do
 NOT coordinate with a running server's scheduler or UI. Running them against the
 SAME database as a live server can double-check a topic, double-spend the LLM,
 and emit duplicate notifications — directly against the novelty-only promise.
-Run CLI commands only when the server (and its scheduler) is stopped, or against
-a separate/offline database.
+They therefore refuse to start while another process holds ``scheduler.lock``
+beside the database, unless ``--force`` is given.
 """
 
 import argparse
@@ -23,8 +23,11 @@ import sqlite3
 import sys
 import unicodedata
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlparse
+
+import httpx
 
 from app.config import (
     DEFAULT_CONFIG_PATH,
@@ -35,16 +38,18 @@ from app.config import (
     resolve_db_path,
 )
 from app.crud import (
+    count_deliveries_by_status,
+    get_check_diagnostics,
     get_knowledge_state,
     get_topic,
     get_topic_by_name,
     list_all_feed_health,
     list_topics,
 )
-from app.database import get_db, get_schema_version, init_db
+from app.database import BackupVerificationError, create_manual_backup, get_db, get_schema_version, init_db
 from app.log_redaction import redact_url
 from app.logging_config import setup_logging
-from app.models import CheckResult, TopicStatus, is_internal_failure, is_source_failure
+from app.models import CheckResult, DeliveryStatus, TopicStatus, is_internal_failure, is_source_failure
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +71,13 @@ CONCURRENCY_WARNING = (
     "Run 'check', 'check-all' and 'init' only while the server (and its scheduler) "
     "is stopped, or against a separate database. The in-flight guards are "
     "process-local, so a CLI run against a live server's database can double-check "
-    "a topic, double-spend the LLM and send duplicate notifications."
+    "a topic, double-spend the LLM and send duplicate notifications. On Linux and "
+    "macOS these commands refuse to run beside a live server unless --force is given."
 )
+
+# Where ``doctor`` asks a running server for its monitoring state: the port the
+# server listens on in the image and under ``make run``.
+_LOCAL_HEALTH_URL = "http://127.0.0.1:8000/health"
 
 # Characters a terminal acts on rather than draws: C0/C1 controls (line breaks,
 # ESC), the bidirectional formatting set, zero-width marks and the BOM. A topic
@@ -140,6 +150,25 @@ def _open_database(settings: Settings) -> Path:
     return db_path
 
 
+def _open_database_for_checks(settings: Settings, *, force: bool) -> Path:
+    """``_open_database`` for the commands that run the pipeline (see the module docstring).
+
+    Refuses before touching the database, because opening it also migrates it.
+    """
+    from app.scheduler import scheduler_lease_held
+
+    db_path = resolve_db_path(settings)
+    if not force and scheduler_lease_held(db_path):
+        print(
+            f"Refusing to run: a Topic Watch server is using {db_path}, and running checks beside it can send "
+            "duplicate notifications and pay for the same LLM calls twice.\n"
+            "Use Check Now in the web UI, stop the server first, or pass --force to run anyway.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return _open_database(settings)
+
+
 def summarize_check(result: CheckResult) -> tuple[str, bool]:
     """Render one finished check as ``(summary, failed)``.
 
@@ -170,12 +199,12 @@ def summarize_check(result: CheckResult) -> tuple[str, bool]:
     return label, False
 
 
-async def _cmd_check(topic_name: str) -> None:
+async def _cmd_check(topic_name: str, *, force: bool = False) -> None:
     """Check a single topic for new information."""
     from app.checker import check_topic
 
     settings = load_settings()
-    db_path = _open_database(settings)
+    db_path = _open_database_for_checks(settings, force=force)
 
     with get_db(db_path) as conn:
         topic = get_topic_by_name(conn, topic_name)
@@ -198,12 +227,12 @@ async def _cmd_check(topic_name: str) -> None:
         sys.exit(1)
 
 
-async def _cmd_check_all() -> None:
+async def _cmd_check_all(*, force: bool = False) -> None:
     """Check every active, ready topic whose interval has elapsed."""
     from app.checker import check_all_topics
 
     settings = load_settings()
-    db_path = _open_database(settings)
+    db_path = _open_database_for_checks(settings, force=force)
 
     results = await check_all_topics(settings, db_path)
 
@@ -237,7 +266,7 @@ async def _cmd_check_all() -> None:
         sys.exit(1)
 
 
-async def _cmd_init(topic_name: str) -> None:
+async def _cmd_init(topic_name: str, *, force: bool = False) -> None:
     """Run initial knowledge research for a topic.
 
     Delegates to ``checker.initialize_new_topic`` — the same initializer the web
@@ -250,7 +279,7 @@ async def _cmd_init(topic_name: str) -> None:
     from app.checker import TopicInitRefused, initialize_new_topic
 
     settings = load_settings()
-    db_path = _open_database(settings)
+    db_path = _open_database_for_checks(settings, force=force)
 
     with get_db(db_path) as conn:
         topic = get_topic_by_name(conn, topic_name)
@@ -418,7 +447,8 @@ def _render_feeds(conn: sqlite3.Connection, settings: Settings) -> list[str]:
     has no topic column, so a removed manual feed, a renamed AUTO query or a
     deleted topic leaves its row behind, and reporting those as live failures
     told the user sources they no longer monitor are breaking (AUG-148). They are
-    kept as history and named as such rather than dropped silently.
+    kept as history until the daily cleanup prunes them, and named as such rather
+    than dropped silently.
     """
     from app.scraping.exa import exa_search_endpoint
     from app.scraping.routing import topic_owned_feed_urls
@@ -436,14 +466,82 @@ def _render_feeds(conn: sqlite3.Connection, settings: Settings) -> list[str]:
     summary = f"  feeds: {ok} OK / {len(failing)} failing"
     lines = [f"{summary} ({retired} no longer monitored)" if retired else summary]
     # A bounded sample plus an omitted count: an OPML import admits 500 topics at
-    # a time and feed-health rows are never pruned, so the unbounded loop this
-    # replaces could bury the summary under hundreds of URLs and push far more
+    # a time, so the unbounded loop this replaces could bury the summary under hundreds of URLs and push far more
     # feed metadata into a pasted bug report than troubleshooting needs (AUG-332).
     for feed in failing[:_MAX_LISTED_ITEMS]:
         url = terminal_safe(redact_url(feed.feed_url), width=_FEED_URL_WIDTH)
         lines.append(f"    failing: {url} (x{feed.consecutive_failures})")
     if len(failing) > _MAX_LISTED_ITEMS:
         lines.append(f"    ... and {len(failing) - _MAX_LISTED_ITEMS} more failing feed(s)")
+    return lines
+
+
+def _format_counts(counts: Mapping[str, int]) -> str:
+    return ", ".join(f"{terminal_safe(label, width=40)} {n}" for label, n in counts.items()) or "none"
+
+
+def _render_checks(conn: sqlite3.Connection) -> list[str]:
+    """Last check, and how the last 24 hours of checks ended; degrades cleanly."""
+    try:
+        checks = get_check_diagnostics(conn)
+    except sqlite3.Error:
+        return ["  checks: unavailable"]
+    return [
+        f"  last check: {checks['last_checked_at'] or 'never'}",
+        f"  check errors (24 h): {_format_counts(checks['stage_errors'])}",
+        f"  check outcomes (24 h): {_format_counts(checks['dispositions'])}",
+    ]
+
+
+def _render_deliveries(conn: sqlite3.Connection) -> list[str]:
+    """Deliveries still owed and given up on; degrades cleanly."""
+    try:
+        by_channel = count_deliveries_by_status(conn)
+    except sqlite3.Error:
+        return ["  deliveries: unavailable"]
+    lines = []
+    for channel, counts in by_channel.items():
+        # A claimed row still owes its delivery, so it counts as pending here.
+        pending = counts.get(DeliveryStatus.PENDING, 0) + counts.get(DeliveryStatus.SENDING, 0)
+        lines.append(f"  {channel}: {pending} pending, {counts.get(DeliveryStatus.ABANDONED, 0)} abandoned")
+    return lines
+
+
+def _render_storage(db_path: Path) -> list[str]:
+    """Database size and whether this account can write beside it."""
+    # The WAL holds commits not yet folded into the main file, and can dwarf it.
+    size = db_path.stat().st_size
+    wal = db_path.with_name(db_path.name + "-wal")
+    if wal.exists():
+        size += wal.stat().st_size
+    writable = os.access(db_path, os.W_OK) and os.access(db_path.parent, os.W_OK)
+    return [f"  size: {size / 1_048_576:.1f} MB", f"  data directory writable: {'yes' if writable else 'no'}"]
+
+
+def _render_monitoring(db_path: Path) -> list[str]:
+    """The running server's own monitoring verdict, from its ``/health``.
+
+    Asked only when a server holds this database's scheduler lock (or the platform
+    cannot tell), so an unrelated instance on the same port is not reported as this
+    one. Job errors are left out: their text can quote a URL.
+    """
+    from app.scheduler import scheduler_lease_held
+
+    if scheduler_lease_held(db_path) is False:
+        return ["monitoring: stopped (no running server is checking topics in this database)"]
+    unavailable = f"monitoring: unknown (no usable answer from {_LOCAL_HEALTH_URL})"
+    try:
+        # trust_env off: a proxy configured for feeds must not receive a loopback URL.
+        scheduler = httpx.get(_LOCAL_HEALTH_URL, timeout=3, trust_env=False).json()["scheduler"]
+        state, last_cycle, jobs = scheduler["monitoring"], scheduler["last_cycle_at"], scheduler["jobs"]
+        failing = {name: job["consecutive_failures"] for name, job in jobs.items() if job["consecutive_failures"]}
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        # Down, still starting, on another port, or something else entirely is there.
+        return [unavailable]
+    lines = [f"monitoring: {terminal_safe(str(state), width=40)}"]
+    lines.append(f"  last cycle: {terminal_safe(str(last_cycle or 'never'), width=40)}")
+    if failing:
+        lines.append(f"  failing jobs: {_format_counts(failing)}")
     return lines
 
 
@@ -466,8 +564,11 @@ def _render_database(settings: Settings) -> list[str]:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         lines.append(f"  schema: {get_schema_version(conn)}")
+        lines.extend(_render_storage(db_path))
         lines.extend(_render_topics(conn))
         lines.extend(_render_feeds(conn, settings))
+        lines.extend(_render_checks(conn))
+        lines.extend(_render_deliveries(conn))
     except sqlite3.Error as exc:
         lines.append(f"  unavailable ({exc})")
     finally:
@@ -511,6 +612,22 @@ def _cmd_doctor() -> None:
         print(line)
     for line in _render_database(settings):
         print(line)
+    for line in _render_monitoring(resolve_db_path(settings)):
+        print(line)
+
+
+def _cmd_backup(destination: str | None) -> None:
+    """Write a verified copy of the database, safely beside a running server."""
+    db_path = resolve_db_path(load_settings())
+    if not db_path.exists():
+        print(f"No database found at {db_path}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        created = create_manual_backup(db_path, Path(destination).expanduser() if destination else None)
+    except (OSError, sqlite3.Error, BackupVerificationError) as exc:
+        print(f"Backup failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(f"Backup written to {created}")
 
 
 def _cmd_list() -> None:
@@ -551,6 +668,8 @@ def main() -> None:
     parser.add_argument("--version", action="version", version=f"topic-watch {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    force_help = "Run even though a server is using this database"
+
     # check <topic_name>
     check_parser = subparsers.add_parser(
         "check",
@@ -558,9 +677,10 @@ def main() -> None:
         description=CONCURRENCY_WARNING,
     )
     check_parser.add_argument("topic_name", help="Name of the topic to check")
+    check_parser.add_argument("--force", action="store_true", help=force_help)
 
     # check-all
-    subparsers.add_parser(
+    check_all_parser = subparsers.add_parser(
         "check-all",
         # The command runs one scheduler cycle: active READY topics whose interval
         # has elapsed. It never forced every active topic through the pipeline, and
@@ -572,6 +692,7 @@ def main() -> None:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    check_all_parser.add_argument("--force", action="store_true", help=force_help)
 
     # init <topic_name>
     init_parser = subparsers.add_parser(
@@ -580,6 +701,7 @@ def main() -> None:
         description=CONCURRENCY_WARNING,
     )
     init_parser.add_argument("topic_name", help="Name of the topic to initialize")
+    init_parser.add_argument("--force", action="store_true", help=force_help)
 
     # list
     subparsers.add_parser("list", help="List all topics and their status")
@@ -587,19 +709,33 @@ def main() -> None:
     # doctor
     subparsers.add_parser("doctor", help="Print a secret-safe diagnostic report for bug reports")
 
+    # backup [path]
+    backup_parser = subparsers.add_parser(
+        "backup",
+        help="Write a verified copy of the database",
+        description="Writes a verified copy of the database. Safe to run while the server is running.",
+    )
+    backup_parser.add_argument(
+        "path",
+        nargs="?",
+        help="File to create, or a directory to write into (default: backups/ beside the database)",
+    )
+
     args = parser.parse_args()
     setup_logging()
 
     if args.command == "check":
-        asyncio.run(_cmd_check(args.topic_name))
+        asyncio.run(_cmd_check(args.topic_name, force=args.force))
     elif args.command == "check-all":
-        asyncio.run(_cmd_check_all())
+        asyncio.run(_cmd_check_all(force=args.force))
     elif args.command == "init":
-        asyncio.run(_cmd_init(args.topic_name))
+        asyncio.run(_cmd_init(args.topic_name, force=args.force))
     elif args.command == "list":
         _cmd_list()
     elif args.command == "doctor":
         _cmd_doctor()
+    elif args.command == "backup":
+        _cmd_backup(args.path)
 
 
 if __name__ == "__main__":

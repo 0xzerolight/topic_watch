@@ -535,6 +535,30 @@ def _acquire_scheduler_lease(db_path: Path | None) -> bool:
     return True
 
 
+def scheduler_lease_held(db_path: Path) -> bool | None:
+    """Whether another process is running the scheduler for this database.
+
+    None means the platform cannot tell (no ``fcntl``). A shared lock is enough to
+    collide with the owner's exclusive one, and two probes do not mistake each other
+    for a server. It is dropped at once, because a server starting while it is held
+    would come up without a scheduler.
+    """
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - POSIX-only enforcement
+        return None
+    try:
+        # Read-only and never created: ``doctor`` runs this and must not write.
+        with (db_path.parent / _LEASE_FILENAME).open("rb") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        # No lock file, or a filesystem without flock, where no server can hold it.
+        return False
+    return False
+
+
 def _release_scheduler_lease() -> None:
     """Drop the lease so another worker (or a restart in this one) can take it."""
     global _lease

@@ -2,15 +2,19 @@
 
 import asyncio
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from app.cli import _cmd_check, _cmd_check_all, _cmd_doctor, _cmd_init, _cmd_list
+from app.cli import _cmd_backup, _cmd_check, _cmd_check_all, _cmd_doctor, _cmd_init, _cmd_list, main
 from app.config import LLMSettings, NotificationSettings, Settings
 from app.crud import (
     claim_new_topic_for_init,
+    create_check_result,
     create_topic,
     get_topic,
     get_topic_by_name,
@@ -56,6 +60,16 @@ def _monitoring_topic(conn: sqlite3.Connection, feed_urls: list[str], name: str 
     )
     conn.commit()
     return topic
+
+
+@contextmanager
+def _running_server(state_dir: Path) -> Iterator[None]:
+    """Hold the scheduler lock the way a live server does."""
+    import fcntl
+
+    with (state_dir / "scheduler.lock").open("a+b") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 class TestCmdDoctor:
@@ -230,6 +244,84 @@ class TestCmdDoctor:
         assert "error 1" in out
         assert "feeds: 1 OK / 1 failing" in out
 
+    def test_check_and_delivery_facts(self, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+        """O-I6: a report says whether checks run and alerts leave, without quoting any error."""
+        db_path = _real_db(tmp_path)
+        now = datetime.now(UTC)
+        with get_db(db_path) as conn:
+            topic = _monitoring_topic(conn, ["https://example.com/feed"])
+            for age, stage, disposition in [
+                (timedelta(days=2), "sources_failed: old", "no_new_info"),
+                (timedelta(hours=2), "pipeline_failed: https://user:SECRET@host/x", None),
+                (timedelta(hours=1), "pipeline_failed: SECRET again", None),
+                (timedelta(minutes=5), None, "no_new_info"),
+            ]:
+                create_check_result(
+                    conn,
+                    CheckResult(
+                        topic_id=topic.id, checked_at=now - age, stage_error=stage, notify_disposition=disposition
+                    ),
+                )
+            for status in ("pending", "sending", "sent", "abandoned"):
+                conn.execute(
+                    "INSERT INTO pending_notifications (topic_id, title, body, url, created_at, status, last_error)"
+                    " VALUES (?, 't', 'b', 'tgram://SECRET', ?, ?, 'SECRET')",
+                    (topic.id, now.isoformat(), status),
+                )
+
+        out = self._run(_make_settings(db_path=str(db_path)), capsys)
+
+        assert f"last check: {(now - timedelta(minutes=5)).isoformat()}" in out
+        assert "check errors (24 h): pipeline_failed 2\n" in out
+        assert "check outcomes (24 h): no_new_info 1\n" in out
+        assert "notifications: 2 pending, 1 abandoned" in out
+        assert "webhooks: 0 pending, 0 abandoned" in out
+        assert "data directory writable: yes" in out
+        assert "size: " in out
+        assert "SECRET" not in out
+
+    def test_monitoring_is_stopped_without_a_server(self, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+        """Whatever answers on port 8000 is not this database's server, so it is not asked."""
+        db_path = _real_db(tmp_path)
+        with patch("app.cli.httpx.get", side_effect=AssertionError("must not be called")):
+            out = self._run(_make_settings(db_path=str(db_path)), capsys)
+        assert "monitoring: stopped" in out
+        assert not (tmp_path / "scheduler.lock").exists()
+
+    def test_monitoring_state_comes_from_the_running_server(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        import httpx
+
+        db_path = _real_db(tmp_path)
+        payload = {
+            "scheduler": {
+                "monitoring": "failing",
+                "last_cycle_at": "2026-12-24T10:00:00+00:00",
+                "jobs": {
+                    "check_all_topics": {"consecutive_failures": 4, "last_error": "OSError: https://h/SECRET"},
+                    "vacuum_db": {"consecutive_failures": 0, "last_error": None},
+                },
+            }
+        }
+        with _running_server(tmp_path), patch("app.cli.httpx.get", return_value=httpx.Response(200, json=payload)):
+            out = self._run(_make_settings(db_path=str(db_path)), capsys)
+        assert "monitoring: failing" in out
+        assert "last cycle: 2026-12-24T10:00:00+00:00" in out
+        assert "failing jobs: check_all_topics 4\n" in out
+        assert "SECRET" not in out
+
+    @pytest.mark.parametrize("body", ["<html>other app</html>", "[]", '{"scheduler": null}'])
+    def test_monitoring_degrades_when_the_answer_is_unusable(
+        self, body: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        import httpx
+
+        db_path = _real_db(tmp_path)
+        with _running_server(tmp_path), patch("app.cli.httpx.get", return_value=httpx.Response(200, text=body)):
+            out = self._run(_make_settings(db_path=str(db_path)), capsys)
+        assert "monitoring: unknown" in out
+
     def test_not_configured_renders_no(self, capsys: pytest.CaptureFixture[str]) -> None:
         s = _make_settings(llm=LLMSettings(model="", api_key=""), db_path="/nonexistent/x.db")
         out = self._run(s, capsys)
@@ -338,6 +430,86 @@ def cli_db(db_conn: sqlite3.Connection, db_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr("app.database.DEFAULT_DB_PATH", db_path)
     monkeypatch.setattr("app.cli.load_settings", lambda: _make_settings(db_path=str(db_path)))
     return db_conn
+
+
+class TestRefusesBesideARunningServer:
+    """D-I4: the pipeline commands do not run against a live server's database."""
+
+    COMMANDS = (["check", "T"], ["check-all"], ["init", "T"])
+
+    @staticmethod
+    def _main(argv: list[str], settings: Settings) -> None:
+        with (
+            patch("sys.argv", ["topic-watch", *argv]),
+            patch("app.cli.setup_logging"),
+            patch("app.cli.load_settings", return_value=settings),
+        ):
+            main()
+
+    @pytest.mark.parametrize("argv", COMMANDS)
+    def test_refuses_before_opening_the_database(self, argv: list[str], tmp_path: Path, capsys) -> None:
+        settings = _make_settings(db_path=str(tmp_path / "live.db"))
+        with _running_server(tmp_path), pytest.raises(SystemExit) as excinfo:
+            self._main(argv, settings)
+        assert excinfo.value.code == 1
+        assert "--force" in capsys.readouterr().err
+        assert not (tmp_path / "live.db").exists()
+
+    def test_force_runs_anyway(self, tmp_path: Path, capsys) -> None:
+        with _running_server(tmp_path):
+            self._main(["check-all", "--force"], _make_settings(db_path=str(tmp_path / "live.db")))
+        assert "Check cycle complete" in capsys.readouterr().out
+
+    def test_probe_leaves_the_lock_free_for_a_server(self, tmp_path: Path) -> None:
+        """A stopped server leaves its lock file behind; that is not a running server."""
+        with _running_server(tmp_path):
+            pass
+        self._main(["check-all"], _make_settings(db_path=str(tmp_path / "live.db")))
+        with _running_server(tmp_path):  # raises BlockingIOError if the probe still held it
+            pass
+
+
+class TestCmdBackup:
+    """D-I2: ``topic-watch backup [path]``."""
+
+    @staticmethod
+    def _run(db_path: Path, destination: str | None = None) -> None:
+        with patch("app.cli.load_settings", return_value=_make_settings(db_path=str(db_path))):
+            _cmd_backup(destination)
+
+    def test_default_destination_is_beside_the_database(self, tmp_path: Path, capsys) -> None:
+        db_path = _real_db(tmp_path)
+        with get_db(db_path) as conn:
+            _monitoring_topic(conn, [])
+        with _running_server(tmp_path):
+            self._run(db_path)
+        (created,) = (tmp_path / "backups").glob("manual.*.db")
+        assert str(created) in capsys.readouterr().out
+        with get_db(created) as conn:
+            assert get_topic_by_name(conn, "Monitored") is not None
+
+    def test_directory_destination_gets_a_timestamped_file(self, tmp_path: Path) -> None:
+        db_path = _real_db(tmp_path)
+        target = tmp_path / "target"
+        target.mkdir()
+        self._run(db_path, str(target))
+        assert len(list(target.glob("manual.*.db"))) == 1
+
+    def test_refuses_to_replace_a_file_including_the_database(self, tmp_path: Path, capsys) -> None:
+        db_path = _real_db(tmp_path)
+        before = db_path.read_bytes()
+        with pytest.raises(SystemExit) as excinfo:
+            self._run(db_path, str(db_path))
+        assert excinfo.value.code == 1
+        assert "already exists" in capsys.readouterr().err
+        assert db_path.read_bytes() == before
+
+    def test_missing_database_is_reported_and_not_created(self, tmp_path: Path, capsys) -> None:
+        with pytest.raises(SystemExit) as excinfo:
+            self._run(tmp_path / "absent" / "x.db")
+        assert excinfo.value.code == 1
+        assert "No database found" in capsys.readouterr().err
+        assert not (tmp_path / "absent").exists()
 
 
 class TestCmdCheck:
