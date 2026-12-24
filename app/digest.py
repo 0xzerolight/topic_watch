@@ -19,7 +19,7 @@ from app.config import Settings
 from app.crud import create_digest, list_digest_queue_findings, list_digest_queues
 from app.database import get_db
 from app.models import NotificationKind, NotifyFrequency, PendingNotification, Topic, to_db_utc
-from app.notifications import format_digest
+from app.notifications import format_digest, route_targets
 
 logger = logging.getLogger(__name__)
 
@@ -45,9 +45,10 @@ def digest_boundary(frequency: NotifyFrequency, now: datetime) -> datetime:
 def digest_targets(topic: Topic, settings: Settings, max_importance: int) -> list[str]:
     """The notification URLs that receive this topic's digest.
 
-    ``max_importance`` is the highest importance among the findings it covers.
+    ``max_importance`` is the highest importance among the findings it covers: a
+    digest is one message, so it goes wherever its most important finding would.
     """
-    return list(settings.notifications.urls)
+    return route_targets(settings.notifications.urls, topic.notify_rules, max_importance)
 
 
 def send_due_digests(settings: Settings, db_path: Path | None = None, *, now: datetime | None = None) -> None:
@@ -91,7 +92,11 @@ def _queue_digest(conn: sqlite3.Connection, topic: Topic, settings: Settings) ->
         # findings wait for one rather than being recorded as sent to nobody.
         conn.rollback()
         return
-    title, body = format_digest(topic.name, [(check.checked_at, novelty) for check, novelty in findings])
+    title, body = format_digest(
+        topic.name,
+        [(check.checked_at, novelty) for check, novelty in findings],
+        settings.topic_url(topic.id),
+    )
     create_digest(
         conn,
         [

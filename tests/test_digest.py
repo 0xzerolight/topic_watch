@@ -389,6 +389,39 @@ class TestSendDueDigests:
     def test_targets_are_every_configured_url(self) -> None:
         assert digest_targets(Topic(name="T", description="d"), _settings(), 5) == URLS
 
+    def test_targets_follow_the_topic_routing_rules(self) -> None:
+        settings = _settings(["json://a.example", "phone=json://b.example"])
+        topic = Topic(name="T", description="d", notify_rules={"phone": 4})
+        assert digest_targets(topic, settings, 3) == ["json://a.example"]
+        assert digest_targets(topic, settings, 4) == ["json://a.example", "json://b.example"]
+
+    async def test_a_digest_is_routed_by_its_most_important_finding(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        settings = _settings(["json://a.example", "phone=json://b.example"])
+        quiet = _topic(db_conn, "Quiet", notify_rules={"phone": 4})
+        loud = _topic(db_conn, "Loud", notify_rules={"phone": 4})
+        _queue(db_conn, quiet, importance=2)
+        _queue(db_conn, loud, importance=2)
+        _queue(db_conn, loud, importance=5)
+
+        send_due_digests(settings, db_path, now=NOW)
+
+        assert [(d.title, d.url) for d in _digests(db_conn)] == [
+            ("Quiet: 1 update", "json://a.example"),
+            ("Loud: 2 updates", "json://a.example"),
+            ("Loud: 2 updates", "json://b.example"),
+        ]
+
+    async def test_a_digest_links_to_its_topic(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        settings = _settings().model_copy(update={"public_url": "https://tw.example"})
+        topic = _topic(db_conn)
+        _queue(db_conn, topic)
+
+        send_due_digests(settings, db_path, now=NOW)
+
+        assert _digests(db_conn)[0].body.endswith(f"\n\nhttps://tw.example/topics/{topic.id}")
+
 
 class TestOutcome:
     """The findings a digest covers follow its delivery."""
@@ -574,6 +607,13 @@ class TestFormatDigest:
             assert f"Finding {n} " in body
         assert body.count("https://news.example/a") == 8
         assert body.endswith("[trimmed to fit the notification channel]")
+
+    def test_the_topic_link_closes_the_message_inside_the_budget(self) -> None:
+        link = "https://tw.example/topics/7"
+        findings = [(YESTERDAY, _novelty(f"Finding {n} " + "x" * 600)) for n in range(8)]
+        _, body = format_digest("T", findings, link)
+        assert body.endswith(f"[trimmed to fit the notification channel]\n\n{link}")
+        assert len(body) <= NOTIFICATION_BODY_CHAR_LIMIT
 
     def test_a_short_finding_leaves_its_room_to_the_others(self) -> None:
         long = "y" * 1200
