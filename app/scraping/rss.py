@@ -48,7 +48,6 @@ from app.scraping.source import fetch_feeds_for_topic as fetch_feeds_for_topic
 from app.url_validation import PrivateRedirectError, ResolverSaturatedError, is_absolute_http_url, safe_get
 
 if TYPE_CHECKING:
-    from app.models import FeedHealth
     from app.scraping.routing import ProviderRouter
 
 logger = logging.getLogger(__name__)
@@ -60,13 +59,6 @@ BING_HOST = "bing.com"
 
 _USER_AGENT = "TopicWatch/1.0.0 (RSS reader)"
 _FEED_FETCH_TIMEOUT = 15.0
-
-
-def _validators(state: FeedHealth | None) -> tuple[str | None, str | None]:
-    """Return ``(etag, last_modified)`` for a feed-health row, or ``(None, None)``."""
-    if state is None:
-        return None, None
-    return state.etag, state.last_modified
 
 
 def _struct_time_to_datetime(val: object) -> datetime | None:
@@ -450,7 +442,7 @@ async def fetch_feed_outcome(
     each want a different one of those distinctions, and none of them can be
     recovered from ``len(entries)``.
 
-    ``etag`` / ``last_modified`` are the feed's stored conditional-GET validators;
+    ``etag`` / ``last_modified`` are the topic's stored conditional-GET validators;
     when present they are sent as ``If-None-Match`` / ``If-Modified-Since``.
 
     ``deadline`` bounds this feed's whole share of the attempt — the DNS check,
@@ -642,23 +634,9 @@ _STATUS_REASON = {
 }
 
 
-def _conditional_validators(
-    request: SourceRequest, feed_url: str, state: FeedHealth | None
-) -> tuple[str | None, str | None]:
-    """The validators to send for this feed — or none, when a 304 would strand us.
-
-    ``feed_health`` is keyed by feed URL while articles are owned per topic, so a
-    feed another topic already polls hands this one validators for a
-    representation it has never received. The server then answers 304, this topic
-    stores nothing, and it stays empty until the feed changes (TW-AUD-020).
-    Sending no validator when the topic holds nothing from the feed makes the
-    conditional request replay-safe: the full body is fetched once, and every
-    later check is conditional again as normal.
-    """
-    if request.topic_holds_feed_articles is not None and not request.topic_holds_feed_articles(feed_url):
-        logger.debug("Skipping conditional validators for %s: topic holds no articles from it", redact_url(feed_url))
-        return None, None
-    return _validators(state)
+def _conditional_validators(request: SourceRequest, feed_url: str) -> tuple[str | None, str | None]:
+    """The ``(etag, last_modified)`` to send for this feed, or Nones."""
+    return request.validator_loader(feed_url) if request.validator_loader else (None, None)
 
 
 async def _fetch_one_provider(
@@ -682,8 +660,7 @@ async def _fetch_one_provider(
     # Capture the health epoch before the fetch await so a success that races
     # with a concurrent failure is recognised as stale (OVH-127).
     epoch = router.health_epoch(provider.name)
-    state = request.feed_state_loader(feed_url) if request.feed_state_loader else None
-    etag, last_modified = _conditional_validators(request, feed_url, state)
+    etag, last_modified = _conditional_validators(request, feed_url)
     result = await fetch_feed_outcome(
         feed_url,
         client,
@@ -804,9 +781,8 @@ async def _fetch_manual(topic: Topic, request: SourceRequest) -> FeedResponse:
     if not topic.feed_urls:
         return FeedResponse()
 
-    # Decide skips and load validators from ONE health lookup per URL. A URL listed
-    # twice is one feed: fetching it per occurrence duplicated the request, the
-    # health write and every per-feed counter (AUG-188).
+    # A URL listed twice is one feed: fetching it per occurrence duplicated the
+    # request, the health write and every per-feed counter (AUG-188).
     now = datetime.now(UTC)
     attempted: list[tuple[str, str | None, str | None]] = []  # (url, etag, last_modified)
     feeds_skipped = 0
@@ -817,7 +793,7 @@ async def _fetch_manual(topic: Topic, request: SourceRequest) -> FeedResponse:
             feeds_skipped += 1
             logger.debug("Skipping backed-off feed %s (next retry %s)", redact_url(url), until.isoformat())
             continue
-        etag, last_modified = _conditional_validators(request, url, state)
+        etag, last_modified = _conditional_validators(request, url)
         attempted.append((url, etag, last_modified))
 
     # Build the client only when something is actually attempted (the all-skipped

@@ -211,7 +211,7 @@ class TestFetchExaEntries:
         assert len(resp.entries) == 4
         prepared = _prepare_entries(resp.entries)
         new_entries = [(e, compute_article_hash(e.url, e.title)) for e in prepared]
-        reuse_batch, fetch_batch = _select_candidates(new_entries, [], 10)  # must not raise
+        reuse_batch, fetch_batch, _ = _select_candidates(new_entries, [], 10)  # must not raise
         urls = [e.url for e, _ in fetch_batch]
         # The full-Z 2024 entry is the newest dated one, so it leads; the two
         # undated entries take the date of the entry they follow (AUG-184), which

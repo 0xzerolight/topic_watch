@@ -2268,7 +2268,7 @@ class TestFetchNewArticlesForTopic:
             max_attempts,
             health_callback,
             feed_state_loader=None,
-            topic_holds_feed_articles=None,
+            validator_loader=None,
             backoff_base_minutes=15,
             backoff_cap_hours=24,
             exa_settings=None,
@@ -3287,18 +3287,6 @@ class TestFeedStateHelpers:
             )
         ]
 
-    def test_apply_feed_health_persists_validators(self, db_conn: sqlite3.Connection) -> None:
-        from app.crud import get_feed_health
-        from app.scraping import FeedHealthOutcome, apply_feed_health
-
-        apply_feed_health(
-            db_conn,
-            [FeedHealthOutcome("https://ex.com/feed", FetchStatus.OK, None, 'W/"v1"', "LM1")],
-        )
-        db_conn.commit()
-        h = get_feed_health(db_conn, "https://ex.com/feed")
-        assert h is not None and h.etag == 'W/"v1"' and h.last_modified == "LM1"
-
     def test_apply_feed_health_records_failures(self, db_conn: sqlite3.Connection) -> None:
         from app.crud import get_feed_health
         from app.scraping import FeedHealthOutcome, apply_feed_health
@@ -3433,10 +3421,10 @@ class TestManualBackoffAndValidators:
             )
 
         def loader(url):
-            return FeedHealth(feed_url=url, etag='W/"auto"', last_modified="LM")
+            return 'W/"auto"', "LM"
 
         with patch("app.scraping.rss.fetch_feed_outcome", side_effect=fake_fetch):
-            await fetch_feeds_for_topic(topic, feed_state_loader=loader)
+            await fetch_feeds_for_topic(topic, validator_loader=loader)
 
         assert seen and seen[0] == ('W/"auto"', "LM")  # AUTO threaded the stored validators
 
@@ -3459,11 +3447,11 @@ class TestManualBackoffAndValidators:
             )
 
         def loader(url):
-            return FeedHealth(feed_url=url, etag=f"etag::{url[:20]}", last_modified="LM")
+            return f"etag::{url[:20]}", "LM"
 
         with patch("app.scraping.rss.fetch_feed_outcome", side_effect=fake_fetch):
             # Fresh router so global provider-health state is not mutated.
-            await fetch_feeds_for_topic(topic, router=ProviderRouter(), feed_state_loader=loader)
+            await fetch_feeds_for_topic(topic, router=ProviderRouter(), validator_loader=loader)
 
         assert len(calls) == 2  # primary + cascade fallback
         fb_url, fb_etag = calls[1]

@@ -1,18 +1,28 @@
 """Tests for per-feed health tracking."""
 
 import sqlite3
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 
 from app.crud import (
+    create_topic,
+    delete_topic,
     get_feed_health,
+    get_topic_feed_validators,
     list_all_feed_health,
+    refresh_topic_feed_validators,
+    replace_topic_feed_validators,
     upsert_feed_health_failure,
     upsert_feed_health_success,
 )
-from app.models import FeedHealth
+from app.models import FeedHealth, FeedMode, Topic
+from app.scraping import fetch_new_articles_for_topic
 from app.scraping.source import FeedHealthOutcome, FetchStatus
+from tests.helpers import RssEntry, build_rss_xml
 
 
 class TestFeedHealthFromRow:
@@ -308,66 +318,55 @@ class TestFetchFeedCallback:
         assert entries == []
 
 
-class TestFeedValidators:
-    """Conditional-GET validator storage on feed_health (Phase 1)."""
+class TestTopicFeedValidators:
+    """F-B2: conditional-GET validators belong to a topic, not to a feed URL."""
 
-    def test_feed_health_persists_validators(self, db_conn: sqlite3.Connection) -> None:
-        """etag / last_modified round-trip through the feed_health row."""
-        db_conn.execute(
-            "INSERT INTO feed_health (feed_url, etag, last_modified) VALUES (?, ?, ?)",
-            ("https://ex.com/feed", 'W/"abc"', "Wed, 21 Oct 2025 07:28:00 GMT"),
-        )
-        db_conn.commit()
-        health = get_feed_health(db_conn, "https://ex.com/feed")
-        assert health is not None
-        assert health.etag == 'W/"abc"'
-        assert health.last_modified == "Wed, 21 Oct 2025 07:28:00 GMT"
+    _URL = "https://ex.com/feed"
 
-    def test_success_stores_and_preserves_validators(self, db_conn: sqlite3.Connection) -> None:
-        """Validators persist on success; a 304 (None,None) preserves them via COALESCE."""
-        upsert_feed_health_success(db_conn, "https://ex.com/feed", etag='W/"v1"', last_modified="LM1")
-        db_conn.commit()
-        h = get_feed_health(db_conn, "https://ex.com/feed")
-        assert h is not None and h.etag == 'W/"v1"' and h.last_modified == "LM1"
+    def _topic_id(self, conn: sqlite3.Connection, name: str = "T") -> int:
+        topic = create_topic(conn, Topic(name=name, description="d"))
+        assert topic.id is not None
+        return topic.id
 
-        # A 304 success passes None, None — existing validators must be preserved.
-        upsert_feed_health_success(db_conn, "https://ex.com/feed", etag=None, last_modified=None)
-        db_conn.commit()
-        h = get_feed_health(db_conn, "https://ex.com/feed")
-        assert h is not None and h.etag == 'W/"v1"' and h.last_modified == "LM1"
-        assert h.total_fetches == 2 and h.consecutive_failures == 0
+    def test_validators_are_scoped_to_the_topic(self, db_conn: sqlite3.Connection) -> None:
+        owner, other = self._topic_id(db_conn, "Owner"), self._topic_id(db_conn, "Other")
+        replace_topic_feed_validators(db_conn, owner, self._URL, 'W/"v1"', "LM1")
 
-        # A fresh 200 with a new validator overwrites.
-        upsert_feed_health_success(db_conn, "https://ex.com/feed", etag='W/"v2"', last_modified="LM2")
-        db_conn.commit()
-        h = get_feed_health(db_conn, "https://ex.com/feed")
-        assert h is not None and h.etag == 'W/"v2"' and h.last_modified == "LM2"
-
-
-class TestValidatorReplaceVsPreserve:
-    """AUG-152: only a 304 speaks for validators it does not carry."""
+        assert get_topic_feed_validators(db_conn, owner, self._URL) == ('W/"v1"', "LM1")
+        assert get_topic_feed_validators(db_conn, other, self._URL) == (None, None)
 
     def test_a_200_clears_a_validator_the_feed_stopped_sending(self, db_conn: sqlite3.Connection) -> None:
-        url = "https://ex.com/feed"
-        upsert_feed_health_success(db_conn, url, etag='W/"v1"', last_modified="LM1", replace_validators=True)
-        db_conn.commit()
+        """AUG-152: an obsolete ETag would otherwise be sent as If-None-Match forever."""
+        topic_id = self._topic_id(db_conn)
+        replace_topic_feed_validators(db_conn, topic_id, self._URL, 'W/"v1"', "LM1")
 
-        # The feed now serves Last-Modified only. The obsolete ETag must go, or it
-        # is sent as If-None-Match forever against a source that no longer issues it.
-        upsert_feed_health_success(db_conn, url, etag=None, last_modified="LM2", replace_validators=True)
-        db_conn.commit()
+        replace_topic_feed_validators(db_conn, topic_id, self._URL, None, "LM2")
+        assert get_topic_feed_validators(db_conn, topic_id, self._URL) == (None, "LM2")
 
-        h = get_feed_health(db_conn, url)
-        assert h is not None and h.etag is None and h.last_modified == "LM2"
+        replace_topic_feed_validators(db_conn, topic_id, self._URL, None, None)
+        assert db_conn.execute("SELECT COUNT(*) FROM topic_feed_validators").fetchone()[0] == 0
 
     def test_a_304_preserves_what_it_does_not_carry(self, db_conn: sqlite3.Connection) -> None:
-        url = "https://ex.com/feed"
-        upsert_feed_health_success(db_conn, url, etag='W/"v1"', last_modified="LM1", replace_validators=True)
-        upsert_feed_health_success(db_conn, url, etag=None, last_modified=None)
-        db_conn.commit()
+        topic_id = self._topic_id(db_conn)
+        replace_topic_feed_validators(db_conn, topic_id, self._URL, 'W/"v1"', "LM1")
+        refresh_topic_feed_validators(db_conn, topic_id, self._URL, None, "LM2")
 
-        h = get_feed_health(db_conn, url)
-        assert h is not None and h.etag == 'W/"v1"' and h.last_modified == "LM1"
+        assert get_topic_feed_validators(db_conn, topic_id, self._URL) == ('W/"v1"', "LM2")
+
+    def test_a_304_cannot_create_a_row(self, db_conn: sqlite3.Connection) -> None:
+        """Only a body the topic received entitles it to send validators."""
+        topic_id = self._topic_id(db_conn)
+        refresh_topic_feed_validators(db_conn, topic_id, self._URL, 'W/"v1"', None)
+        assert get_topic_feed_validators(db_conn, topic_id, self._URL) == (None, None)
+
+    def test_rows_go_with_their_topic(self, db_conn: sqlite3.Connection) -> None:
+        topic_id = self._topic_id(db_conn)
+        replace_topic_feed_validators(db_conn, topic_id, self._URL, 'W/"v1"', None)
+        delete_topic(db_conn, topic_id)
+        # A fetch that was still running when the topic was deleted is a no-op.
+        replace_topic_feed_validators(db_conn, topic_id, self._URL, 'W/"v2"', None)
+
+        assert db_conn.execute("SELECT COUNT(*) FROM topic_feed_validators").fetchone()[0] == 0
 
 
 class TestAbortedFetchAccounting:
@@ -478,98 +477,118 @@ class TestAllRejectedEntries:
         assert result.status is FetchStatus.OK
 
 
-class TestReplaySafeValidators:
-    """TW-AUD-020: a shared 304 must not cost a topic its articles."""
+class _VersionedFeed:
+    """A server that honours conditional requests against one shared feed."""
 
-    async def test_no_validators_when_the_topic_holds_nothing_from_the_feed(self) -> None:
-        """A second topic on a shared feed asks for the full body, not a 304."""
-        from app.models import FeedMode, Topic
-        from app.scraping.rss import fetch_feeds_for_topic
+    def __init__(self, titles: list[str]) -> None:
+        self.titles = titles
+        self.version = 1
+        self.statuses: list[int] = []
 
-        sent: list[dict[str, str]] = []
+    def publish(self, *titles: str) -> None:
+        self.titles = [*titles, *self.titles]
+        self.version += 1
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            sent.append(dict(request.headers))
-            return httpx.Response(200, text=_SAMPLE_RSS)
-
-        topic = Topic(
-            id=2,
-            name="T",
-            description="d",
-            feed_mode=FeedMode.MANUAL,
-            feed_urls=["https://shared.example/feed.xml"],
-        )
-        stored = FeedHealth(feed_url="https://shared.example/feed.xml", etag='W/"shared"', last_modified="LM")
-
-        original_init = httpx.AsyncClient.__init__
-
-        def patched_init(self_client, **kwargs):
-            kwargs["transport"] = httpx.MockTransport(handler)
-            original_init(self_client, **kwargs)
-
-        with patch.object(httpx.AsyncClient, "__init__", patched_init):
-            response = await fetch_feeds_for_topic(
-                topic,
-                feed_state_loader=lambda url: stored,
-                topic_holds_feed_articles=lambda url: False,
-            )
-
-        assert len(response.entries) == 1
-        assert "if-none-match" not in sent[0]
-        assert "if-modified-since" not in sent[0]
-
-    async def test_validators_are_sent_once_the_topic_holds_articles(self) -> None:
-        from app.models import FeedMode, Topic
-        from app.scraping.rss import fetch_feeds_for_topic
-
-        sent: list[dict[str, str]] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            sent.append(dict(request.headers))
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if "feed.xml" not in str(request.url):
+            title = request.url.path.strip("/")
+            return httpx.Response(200, text=f"<html><body><article><p>{title} body text.</p></article></body></html>")
+        etag = f'W/"v{self.version}"'
+        if request.headers.get("if-none-match") == etag:
+            self.statuses.append(304)
             return httpx.Response(304)
+        self.statuses.append(200)
+        items = [RssEntry(title=t, link=f"https://shared.example/{t}", summary=t) for t in self.titles]
+        return httpx.Response(200, text=build_rss_xml(items), headers={"ETag": etag})
 
-        topic = Topic(
-            id=2,
-            name="T",
-            description="d",
-            feed_mode=FeedMode.MANUAL,
-            feed_urls=["https://shared.example/feed.xml"],
-        )
-        stored = FeedHealth(feed_url="https://shared.example/feed.xml", etag='W/"shared"', last_modified="LM")
 
+class TestSharedFeedNeverHidesNews:
+    """TW-AUD-020/F-B2: a 304 may only mean "this topic already has it"."""
+
+    _FEED = "https://shared.example/feed.xml"
+
+    def _topic(self, conn: sqlite3.Connection, name: str) -> Topic:
+        topic = create_topic(conn, Topic(name=name, description="d", feed_mode=FeedMode.MANUAL, feed_urls=[self._FEED]))
+        conn.commit()
+        return topic
+
+    async def _fetch(self, server: _VersionedFeed, topic: Topic, db_path: Path, *, check: bool = True, cap: int = 10):
         original_init = httpx.AsyncClient.__init__
 
         def patched_init(self_client, **kwargs):
-            kwargs["transport"] = httpx.MockTransport(handler)
+            kwargs["transport"] = httpx.MockTransport(server)
             original_init(self_client, **kwargs)
 
         with patch.object(httpx.AsyncClient, "__init__", patched_init):
-            await fetch_feeds_for_topic(
+            result = await fetch_new_articles_for_topic(
                 topic,
-                feed_state_loader=lambda url: stored,
-                topic_holds_feed_articles=lambda url: True,
+                db_path=db_path,
+                max_articles=cap,
+                published_after=datetime.now(UTC) - timedelta(days=2) if check else None,
             )
+        return sorted(a.title for a in result.articles)
 
-        assert sent[0].get("if-none-match") == 'W/"shared"'
+    async def test_a_topic_sees_an_item_another_topic_fetched_first(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        server = _VersionedFeed(["one"])
+        first, second = self._topic(db_conn, "First"), self._topic(db_conn, "Second")
+        assert await self._fetch(server, first, db_path) == ["one"]
+        assert await self._fetch(server, second, db_path) == ["one"]
 
-    def test_the_article_check_is_topic_scoped(self, db_conn: sqlite3.Connection) -> None:
-        from app.crud import create_article, create_topic, topic_has_articles_from_feed
-        from app.models import Article, FeedMode, Topic
+        server.publish("two")
+        assert await self._fetch(server, first, db_path) == ["two"]
+        # Both topics already hold an article from this feed, and the first one has
+        # just seen the current version. The second has not.
+        assert await self._fetch(server, second, db_path) == ["two"]
+        assert server.statuses == [200, 200, 200, 200]
 
-        feed = "https://shared.example/feed.xml"
-        owner = create_topic(db_conn, Topic(name="Owner", description="d", feed_mode=FeedMode.MANUAL, feed_urls=[feed]))
-        newcomer = create_topic(
-            db_conn, Topic(name="New", description="d", feed_mode=FeedMode.MANUAL, feed_urls=[feed])
-        )
-        assert owner.id is not None and newcomer.id is not None
-        create_article(
-            db_conn,
-            Article(topic_id=owner.id, title="A", url="https://ex/a", content_hash="h1", source_feed=feed),
-        )
+        # Now that each has it, both are conditional again.
+        assert await self._fetch(server, second, db_path) == []
+        assert server.statuses[-1] == 304
+
+    async def test_an_article_cap_does_not_strand_the_rest(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        server = _VersionedFeed(["one", "two", "three"])
+        topic = self._topic(db_conn, "Capped")
+
+        seen = [await self._fetch(server, topic, db_path, cap=2) for _ in range(3)]
+
+        assert sorted(title for batch in seen for title in batch) == ["one", "three", "two"]
+        assert server.statuses == [200, 200, 304]
+
+    async def test_a_quiet_200_still_earns_its_validators(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        """Both early returns record them, or an unchanged feed is refetched in full forever."""
+        topic = self._topic(db_conn, "Quiet")
+        empty = _VersionedFeed([])
+        for _ in range(2):
+            await self._fetch(empty, topic, db_path)
+        assert empty.statuses == [200, 304]
+
+        server = _VersionedFeed(["one"])
+        server.version = 7
+        await self._fetch(server, topic, db_path)
+        server.version = 8  # rebuilt with the same items: everything is already stored
+        for _ in range(2):
+            await self._fetch(server, topic, db_path)
+        assert server.statuses == [200, 200, 304]
+
+    async def test_initialization_always_reads_the_whole_feed(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        """A topic re-initialized after retention pruned its articles needs them back."""
+        server = _VersionedFeed(["one"])
+        topic = self._topic(db_conn, "Reinit")
+        await self._fetch(server, topic, db_path)
+        db_conn.execute("DELETE FROM articles")
         db_conn.commit()
 
-        assert topic_has_articles_from_feed(db_conn, owner.id, feed) is True
-        assert topic_has_articles_from_feed(db_conn, newcomer.id, feed) is False
+        assert await self._fetch(server, topic, db_path, check=False) == ["one"]
+
+    async def test_a_failed_store_leaves_no_validators(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        server = _VersionedFeed(["one"])
+        topic = self._topic(db_conn, "Crash")
+        with patch("app.scraping._store_articles", side_effect=RuntimeError("boom")), pytest.raises(RuntimeError):
+            await self._fetch(server, topic, db_path)
+
+        assert await self._fetch(server, topic, db_path) == ["one"]
 
 
 class TestAutoCascadePolicy:

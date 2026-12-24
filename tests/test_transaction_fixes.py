@@ -824,7 +824,7 @@ class TestFeedHealthSurvivesPartialFailure:
 
         ok = get_feed_health(db_conn, "https://ok.example/feed")
         bad = get_feed_health(db_conn, "https://bad.example/feed")
-        assert ok is not None and ok.etag == 'W/"e1"'
+        assert ok is not None and ok.last_success_at is not None
         assert bad is not None and bad.consecutive_failures == 1
 
 

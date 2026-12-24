@@ -2,6 +2,8 @@
 
 import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -33,7 +35,7 @@ from app.crud import (
     update_knowledge_state_cas,
     update_topic,
 )
-from app.database import run_migrations
+from app.database import get_connection, init_db, run_migrations
 from app.models import (
     Article,
     CheckResult,
@@ -859,6 +861,37 @@ class TestMigrations:
         entry = next((m for m in MIGRATIONS if m[0] == 30), None)
         assert entry is not None, "migration 30 is not registered"
         assert "check_intents" in entry[1]
+
+    def test_migration_032_creates_topic_feed_validators(self, tmp_path: Path) -> None:
+        """m032 lands on an existing database, starts empty, and re-runs as a no-op."""
+        import app.migrations as migrations_mod
+        from app.migrations.m032_topic_feed_validators import up as m032_up
+
+        before = [m for m in migrations_mod.MIGRATIONS if m[0] < 32]
+        db = tmp_path / "upgrade.db"
+        with patch.object(migrations_mod, "MIGRATIONS", before):
+            init_db(db)
+        conn = get_connection(db)
+        try:
+            conn.execute("INSERT INTO feed_health (feed_url, etag) VALUES ('https://ex.com/feed', 'W/\"v1\"')")
+            conn.commit()
+
+            run_migrations(conn, db_path=db)
+            m032_up(conn)
+
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(topic_feed_validators)")]
+            assert columns == ["topic_id", "feed_url", "etag", "last_modified"]
+            # Nothing says which topic received the document a shared validator names.
+            assert conn.execute("SELECT COUNT(*) FROM topic_feed_validators").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    def test_m032_registered_in_migrations_list(self) -> None:
+        from app.migrations import MIGRATIONS
+
+        entry = next((m for m in MIGRATIONS if m[0] == 32), None)
+        assert entry is not None, "migration 32 is not registered"
+        assert "topic_feed_validators" in entry[1]
 
     def test_topic_novelty_instruction_column_exists(self, db_conn: sqlite3.Connection) -> None:
         """Migration m022 adds the nullable novelty_instruction column."""
