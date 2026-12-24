@@ -205,21 +205,21 @@ def _record_validators(
     conn: sqlite3.Connection,
     topic_id: int,
     outcomes: list[FeedHealthOutcome],
-    truncated_feeds: frozenset[str] = frozenset(),
+    unfinished_feeds: frozenset[str] = frozenset(),
 ) -> None:
     """Store the validators of every feed document this check finished with.
 
     Belongs in the transaction that stores the articles: a stored validator claims
     the topic has the document it names, and the next request is answered 304 on
-    the strength of that. A feed in ``truncated_feeds`` still had candidates left
-    when the article cap was reached, so its validators are dropped and the next
-    check gets the full body again.
+    the strength of that. A feed in ``unfinished_feeds`` still had candidates left
+    when the article cap was reached, or an entry held for want of a body, so its
+    validators are dropped and the next check gets the full document again.
     """
     for outcome in outcomes:
         if outcome.status is FetchStatus.NOT_MODIFIED:
             refresh_topic_feed_validators(conn, topic_id, outcome.feed_url, outcome.etag, outcome.last_modified)
         elif outcome.status.succeeded:
-            unfinished = outcome.feed_url in truncated_feeds
+            unfinished = outcome.feed_url in unfinished_feeds
             replace_topic_feed_validators(
                 conn,
                 topic_id,
@@ -601,8 +601,10 @@ def _drop_unchanged_representations(
     provider_name: str | None,
     stored: "_StoredArticles",
     conn: sqlite3.Connection,
-) -> list[tuple[FeedEntry, str, str | None, str | None]]:
+) -> tuple[list[tuple[FeedEntry, str, str | None, str | None]], frozenset[str]]:
     """Drop candidates that turned out to be the representation already stored.
+
+    Returns the rows to store and the feeds with an entry held for want of a body.
 
     A revision marker only buys an entry a second look: it is the body that
     arrives afterwards which settles whether the story actually changed. Without
@@ -632,11 +634,12 @@ def _drop_unchanged_representations(
     has no digest, so it matched nothing and every check stored another row for a
     page we can never read — a paywall, a 403, a transient extraction failure —
     and handed novelty analysis an empty article each time. No body is no
-    evidence, so the revision claim goes unrefuted and the entry is held.
+    evidence, so the revision claim goes unrefuted and the entry is held until a
+    later check can read it.
     """
     contested = [(index, row) for index, row in enumerate(pending) if story_identity(row[0]) in stored.stories]
     if not contested:
-        return pending
+        return pending, frozenset()
 
     by_story: dict[str, set[str]] = {}
     by_source: dict[tuple[str, str | None], set[str]] = {}
@@ -649,21 +652,25 @@ def _drop_unchanged_representations(
             by_story.setdefault(story, set()).add(digest)
             by_source.setdefault((story, source_provider), set()).add(digest)
 
-    unchanged: set[int] = set()
+    dropped: set[int] = set()
+    unread_feeds: set[str] = set()
     for index, (entry, _, content, origin_provider) in contested:
         story = story_identity(entry)
         offered = body_digest(content)
         if not offered:
-            settled = True
-        elif _is_prefetched(entry):
+            logger.info("No body for a revised story; held for a later check: %s", redact_url(entry.url))
+            dropped.add(index)
+            unread_feeds.add(entry.source_feed)
+            continue
+        if _is_prefetched(entry):
             known = by_source.get((story, origin_provider or entry.provider or provider_name), set())
             settled = offered in (known or by_story.get(story, set()))
         else:
             settled = offered in by_story.get(story, set())
         if settled:
             logger.info("Story unchanged since it was stored; not re-storing: %s", redact_url(entry.url))
-            unchanged.add(index)
-    return [row for index, row in enumerate(pending) if index not in unchanged]
+            dropped.add(index)
+    return [row for index, row in enumerate(pending) if index not in dropped], frozenset(unread_feeds)
 
 
 def _store_articles(
@@ -674,14 +681,16 @@ def _store_articles(
     provider_name: str | None,
     conn: sqlite3.Connection,
     already_held: "_StoredArticles",
-) -> tuple[list[Article], int]:
+) -> tuple[list[Article], int, frozenset[str]]:
     """Normalize both batches and run a single insert loop.
 
     Reused content is already resolved and carries its originating provider;
     freshly fetched rows carry provider=None ("this topic's provider") and need
     the BaseException -> summary -> None coercion. Returns
-    ``(stored, dropped_duplicates)`` where dropped_duplicates counts rows lost to a
-    concurrent UNIQUE(topic_id, content_hash) race (OVH-114 attribution preserved).
+    ``(stored, dropped_duplicates, unread_feeds)`` where dropped_duplicates counts
+    rows lost to a concurrent UNIQUE(topic_id, content_hash) race (OVH-114
+    attribution preserved) and unread_feeds names the feeds with an entry that was
+    held because its body could not be read.
     """
     assert topic.id is not None
     pending: list[tuple[FeedEntry, str, str | None, str | None]] = list(reuse_batch)
@@ -692,7 +701,7 @@ def _store_articles(
         resolved_content = content if isinstance(content, str) and content else None
         pending.append((entry, content_hash, resolved_content, None))
 
-    pending = _drop_unchanged_representations(pending, topic.id, provider_name, already_held, conn)
+    pending, unread_feeds = _drop_unchanged_representations(pending, topic.id, provider_name, already_held, conn)
 
     stored: list[Article] = []
     dropped_duplicates = 0
@@ -715,7 +724,7 @@ def _store_articles(
         )
         if not _insert_or_count_dup(conn, article, topic.name, stored):
             dropped_duplicates += 1
-    return stored, dropped_duplicates
+    return stored, dropped_duplicates, unread_feeds
 
 
 async def fetch_new_articles_for_topic(
@@ -836,10 +845,10 @@ async def fetch_new_articles_for_topic(
 
     # --- C2: one short connection normalizes both batches and inserts.
     with get_db(db_path) as conn:
-        stored, dropped_duplicates = _store_articles(
+        stored, dropped_duplicates, unread_feeds = _store_articles(
             reuse_batch, fetch_batch, contents, topic, response.provider_name, conn, already_held
         )
-        _record_validators(conn, topic.id, health_outcomes, truncated_feeds)
+        _record_validators(conn, topic.id, health_outcomes, truncated_feeds | unread_feeds)
         conn.commit()
 
     if dropped_duplicates:
