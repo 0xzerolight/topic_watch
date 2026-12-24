@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 from app.models import (
+    _SUPPRESSED_DISPOSITIONS,
     Article,
     CheckIntent,
     CheckIntentStatus,
@@ -20,6 +21,7 @@ from app.models import (
     KnowledgeRevision,
     KnowledgeState,
     NotificationKind,
+    NotifyDisposition,
     PendingNotification,
     PendingWebhook,
     Topic,
@@ -1096,6 +1098,32 @@ def list_recent_check_stage_errors(
         (topic_id, limit),
     ).fetchall()
     return [(int(row["id"]), row["stage_error"]) for row in rows]
+
+
+def list_recent_alert_summaries(conn: sqlite3.Connection, topic_id: int, limit: int = 5) -> list[str]:
+    """Return the newest findings the user was notified about, as ``YYYY-MM-DD: summary``.
+
+    Leaves out a check whose knowledge merge did not land (``knowledge_*`` stage
+    error, or the disposition that records it). Its articles are re-analyzed on
+    purpose, to give the baseline another chance to absorb the finding; listing it
+    as reported would make the model call it old, mark the articles done, and the
+    baseline would never learn it. The dispositions that mean "no send intended"
+    are left out by name, so one added later counts as reported.
+    """
+    not_reported = sorted({*_SUPPRESSED_DISPOSITIONS, NotifyDisposition.PENDING_KNOWLEDGE_STALE})
+    placeholders = ", ".join("?" for _ in not_reported)
+    rows = conn.execute(
+        f"""SELECT date(checked_at) AS day, json_extract(llm_response, '$.summary') AS summary
+           FROM check_results
+           WHERE topic_id = ? AND has_new_info = 1
+             AND notify_disposition NOT IN ({placeholders})
+             AND (stage_error IS NULL OR stage_error NOT GLOB 'knowledge_*')
+             AND json_extract(llm_response, '$.summary') IS NOT NULL
+           {_LATEST_CHECK_ORDER}
+           LIMIT ?""",  # noqa: S608 - placeholders and a fixed ORDER BY constant
+        (topic_id, *not_reported, limit),
+    ).fetchall()
+    return [f"{row['day']}: {row['summary']}" for row in rows]
 
 
 def sum_check_tokens(conn: sqlite3.Connection, topic_id: int) -> tuple[int, int]:

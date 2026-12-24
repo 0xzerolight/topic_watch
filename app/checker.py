@@ -45,6 +45,7 @@ from app.crud import (
     list_articles_for_topic,
     list_due_check_intents,
     list_due_notification_intents,
+    list_recent_alert_summaries,
     list_sent_heartbeat_alert_targets,
     mark_articles_processed,
     max_check_result_id,
@@ -191,6 +192,7 @@ class TopicSnapshot:
     generation: str
     knowledge_version: int
     knowledge_summary: str
+    recent_alerts: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -239,6 +241,7 @@ def _snapshot_topic(conn: sqlite3.Connection, topic_id: int) -> TopicSnapshot | 
         generation=topic.generation,
         knowledge_version=knowledge.version if knowledge else 0,
         knowledge_summary=knowledge.summary_text if knowledge else "",
+        recent_alerts=list_recent_alert_summaries(conn, topic_id),
     )
 
 
@@ -544,7 +547,10 @@ async def _check_topic_inner(
 
     # --- P2: analyze against the knowledge snapshotted at P0, with no connection
     # open (returns a safe default on LLM error — analyze_articles never raises).
-    novelty = await analyze_articles(articles, snapshot.knowledge_summary, topic, settings)
+    today = datetime.now(UTC).date()
+    novelty = await analyze_articles(
+        articles, snapshot.knowledge_summary, topic, settings, today=today, recent_alerts=snapshot.recent_alerts
+    )
     result.has_new_info = novelty.has_new_info
     result.llm_response = novelty.model_dump_json()
     result.prompt_tokens += novelty.prompt_tokens
@@ -615,7 +621,7 @@ async def _check_topic_inner(
                     importance_threshold,
                 )
             try:
-                plan = await prepare_knowledge_update(topic, novelty, snapshot.knowledge_summary, settings)
+                plan = await prepare_knowledge_update(topic, novelty, snapshot.knowledge_summary, settings, today=today)
                 result.prompt_tokens += plan.usage.prompt_tokens
                 result.completion_tokens += plan.usage.completion_tokens
                 if plan.sufficient_data:
@@ -1771,7 +1777,7 @@ async def initialize_new_topic(
             return
 
         # LLM phase, still connection-free; the plan is persisted below.
-        plan = await prepare_initial_knowledge(topic, articles, settings)
+        plan = await prepare_initial_knowledge(topic, articles, settings, today=datetime.now(UTC).date())
 
         # Only what the baseline was actually built from is finished with: an
         # over-budget corpus is fitted by dropping trailing articles, and those

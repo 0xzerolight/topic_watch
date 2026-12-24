@@ -114,17 +114,30 @@ class _KindAdapter:
 
 KIND_DISPATCH: dict[str, _KindAdapter] = {
     "novelty": _KindAdapter(
-        run=lambda sc, s: analyze_articles(_articles(sc), sc.knowledge_summary, _topic(sc), s),
-        build=lambda sc, s: build_novelty_messages(_articles(sc), sc.knowledge_summary, _topic(sc)),
+        run=lambda sc, s: analyze_articles(
+            _articles(sc), sc.knowledge_summary, _topic(sc), s, today=sc.today, recent_alerts=sc.recent_alerts
+        ),
+        build=lambda sc, s: build_novelty_messages(
+            _articles(sc), sc.knowledge_summary, _topic(sc), today=sc.today, recent_alerts=sc.recent_alerts
+        ),
     ),
     "knowledge_init": _KindAdapter(
-        run=lambda sc, s: generate_initial_knowledge(_articles(sc), _topic(sc), s),
-        build=lambda sc, s: build_knowledge_init_messages(_articles(sc), _topic(sc), s.knowledge_state_max_tokens),
+        run=lambda sc, s: generate_initial_knowledge(_articles(sc), _topic(sc), s, today=sc.today),
+        build=lambda sc, s: build_knowledge_init_messages(
+            _articles(sc), _topic(sc), s.knowledge_state_max_tokens, today=sc.today
+        ),
     ),
     "knowledge_update": _KindAdapter(
-        run=lambda sc, s: generate_knowledge_update(sc.knowledge_summary, _update_novelty(sc), _topic(sc), s),
+        run=lambda sc, s: generate_knowledge_update(
+            sc.knowledge_summary, _update_novelty(sc), _topic(sc), s, today=sc.today
+        ),
         build=lambda sc, s: build_knowledge_update_messages(
-            sc.knowledge_summary, sc.novelty_summary or "", sc.key_facts, _topic(sc), s.knowledge_state_max_tokens
+            sc.knowledge_summary,
+            sc.novelty_summary or "",
+            sc.key_facts,
+            _topic(sc),
+            s.knowledge_state_max_tokens,
+            today=sc.today,
         ),
     ),
     "compress": _KindAdapter(

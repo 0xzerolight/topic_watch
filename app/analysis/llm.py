@@ -10,8 +10,9 @@ import json
 import logging
 import random
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, TypeVar, cast
 
 import httpx
@@ -827,17 +828,19 @@ def _request_size(settings: Settings) -> _RequestSize:
 
 
 def _fit_article_prompt(
-    build: Callable[[list[Article], int, str], list[dict[str, Any]]],
+    build: Callable[[list[Article], int, str, Sequence[str]], list[dict[str, Any]]],
     articles: list[Article],
     knowledge_summary: str,
     settings: Settings,
     topic_name: str,
     budget: int | None,
+    recent_alerts: Sequence[str] = (),
 ) -> tuple[list[dict[str, Any]], list[Article]]:
     """Assemble an article-bearing request that fits the model's context window.
 
-    Degrades in the order that costs the least information: shrink article bodies,
-    then drop trailing (oldest-scored) articles, then trim the knowledge state that
+    Degrades in the order that costs the least information: leave out the
+    already-reported alerts (the knowledge state normally holds the same facts),
+    shrink article bodies, then drop trailing (oldest-scored) articles, then trim the knowledge state that
     is only being READ for comparison. Each step is logged, because a silently
     smaller prompt is a silently worse analysis.
 
@@ -846,12 +849,21 @@ def _fit_article_prompt(
     marked processed, because the scraper deduplicates against stored hashes and
     no feed will ever offer it again (TW-AUD-016).
     """
-    messages = build(articles, _PROMPT_ARTICLE_MAX_CHARS, knowledge_summary)
+    messages = build(articles, _PROMPT_ARTICLE_MAX_CHARS, knowledge_summary, recent_alerts)
     if budget is None or _count_messages(messages, settings.llm.model) <= budget:
         return messages, list(articles)
 
+    if recent_alerts:
+        messages = build(articles, _PROMPT_ARTICLE_MAX_CHARS, knowledge_summary, ())
+        if _count_messages(messages, settings.llm.model) <= budget:
+            logger.warning(
+                "Prompt for topic '%s' exceeded the model's input budget; already-reported alerts left out",
+                topic_name,
+            )
+            return messages, list(articles)
+
     for cap in _ARTICLE_CHAR_LADDER[1:]:
-        messages = build(articles, cap, knowledge_summary)
+        messages = build(articles, cap, knowledge_summary, ())
         if _count_messages(messages, settings.llm.model) <= budget:
             logger.warning(
                 "Prompt for topic '%s' exceeded the model's input budget; article bodies capped at %d chars",
@@ -864,7 +876,7 @@ def _fit_article_prompt(
     kept = list(articles)
     while len(kept) > 1:
         kept = kept[: len(kept) // 2]
-        messages = build(kept, floor, knowledge_summary)
+        messages = build(kept, floor, knowledge_summary, ())
         if _count_messages(messages, settings.llm.model) <= budget:
             logger.warning(
                 "Prompt for topic '%s' still over the input budget; analyzing %d of %d articles this cycle",
@@ -881,7 +893,7 @@ def _fit_article_prompt(
         trimmed = knowledge_summary
         while trimmed and _count_messages(messages, settings.llm.model) > budget:
             trimmed = trimmed[: len(trimmed) // 2]
-            messages = build(kept, floor, trimmed)
+            messages = build(kept, floor, trimmed, ())
         if trimmed:
             logger.warning(
                 "Prompt for topic '%s' still over the input budget; knowledge state trimmed to %d of %d chars",
@@ -893,7 +905,7 @@ def _fit_article_prompt(
         # The instructions alone fill the window. A prompt that says there is no
         # knowledge yet would make every article look new, and it might just fit:
         # send the full one, whose rejection is a failed check, not a false alert.
-        messages = build(kept, floor, knowledge_summary)
+        messages = build(kept, floor, knowledge_summary, ())
 
     logger.warning(
         "Prompt for topic '%s' exceeds the model's input budget and cannot be trimmed further; sending anyway",
@@ -1148,6 +1160,9 @@ async def analyze_articles(
     knowledge_summary: str,
     topic: Topic,
     settings: Settings,
+    *,
+    today: date | None = None,
+    recent_alerts: Sequence[str] = (),
 ) -> NoveltyResult:
     """Analyze articles for novelty against the current knowledge state.
 
@@ -1157,6 +1172,9 @@ async def analyze_articles(
     ``completion_tokens`` are populated from the raw completion's usage,
     ``analyzed_article_ids`` reports the articles the request actually carried,
     and ``key_facts`` that merely restate the knowledge summary are dropped.
+
+    ``today`` and ``recent_alerts`` (summaries already sent, newest first) go into
+    the prompt as given; each is left out of it when absent.
 
     Keep it non-raising on LLM failure, unlike ``generate_initial_knowledge`` and
     ``generate_knowledge_update``: a missed update beats a false alert.
@@ -1171,12 +1189,15 @@ async def analyze_articles(
     def _build_novelty_prompt() -> list[dict[str, Any]]:
         nonlocal fitted
         messages, fitted = _fit_article_prompt(
-            lambda arts, chars, summary: build_novelty_messages(arts, summary, topic, chars),
+            lambda arts, chars, summary, alerts: build_novelty_messages(
+                arts, summary, topic, chars, today=today, recent_alerts=alerts
+            ),
             articles,
             knowledge_summary,
             settings,
             topic.name,
             size.input_budget,
+            recent_alerts,
         )
         return messages
 
@@ -1246,6 +1267,8 @@ async def generate_initial_knowledge(
     articles: list[Article],
     topic: Topic,
     settings: Settings,
+    *,
+    today: date | None = None,
 ) -> KnowledgeStateUpdate:
     """Generate an initial knowledge state from articles.
 
@@ -1260,8 +1283,8 @@ async def generate_initial_knowledge(
     def _build_init_prompt() -> list[dict[str, Any]]:
         nonlocal fitted
         messages, fitted = _fit_article_prompt(
-            lambda arts, chars, _summary: build_knowledge_init_messages(
-                arts, topic, settings.knowledge_state_max_tokens, chars
+            lambda arts, chars, _summary, _alerts: build_knowledge_init_messages(
+                arts, topic, settings.knowledge_state_max_tokens, chars, today=today
             ),
             articles,
             "",
@@ -1339,6 +1362,8 @@ async def generate_knowledge_update(
     novelty_result: NoveltyResult,
     topic: Topic,
     settings: Settings,
+    *,
+    today: date | None = None,
 ) -> KnowledgeStateUpdate:
     """Update the knowledge state with new findings.
 
@@ -1355,6 +1380,7 @@ async def generate_knowledge_update(
                 key_facts=novelty_result.key_facts,
                 topic=topic,
                 max_tokens=settings.knowledge_state_max_tokens,
+                today=today,
             ),
             timeout=settings.llm_knowledge_timeout,
         ),

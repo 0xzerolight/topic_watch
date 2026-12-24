@@ -34,18 +34,18 @@ from app.logging_config import setup_logging
 from evals.runner import KIND_DISPATCH, LiveError, run_live, run_scenario
 from evals.scenario import RunArtifact, load_run, load_scenario, save_run
 
-_NONCE_RE = re.compile(r"(BEGIN|END) UNTRUSTED ARTICLE CONTENT [0-9a-f]+")
+_NONCE_RE = re.compile(r"(BEGIN|END) UNTRUSTED ([A-Z ]+) [0-9a-f]{16}")
 _RULE = "─" * 72
 
 
 def normalize_nonce(text: str) -> str:
     """Collapse the per-call random fence nonce so identical inputs compare equal.
 
-    ``_format_articles`` embeds a fresh ``secrets.token_hex`` nonce in the
-    UNTRUSTED fence markers every build, so the same input yields different bytes
+    The prompt builders embed a fresh ``secrets.token_hex`` nonce in every
+    UNTRUSTED fence marker on each build, so the same input yields different bytes
     each time — this normalization keeps replay diffs free of spurious churn.
     """
-    return _NONCE_RE.sub(r"\1 UNTRUSTED ARTICLE CONTENT <nonce>", text)
+    return _NONCE_RE.sub(r"\1 UNTRUSTED \2 <nonce>", text)
 
 
 def _messages_text(messages: list[dict[str, Any]]) -> str:

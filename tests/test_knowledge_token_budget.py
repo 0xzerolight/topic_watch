@@ -824,8 +824,8 @@ class TestCompressionTriggerBoundary:
 # ============================================================
 
 
-def _novelty_build(articles, chars, summary, topic):
-    return build_novelty_messages(articles, summary, topic, chars)
+def _novelty_build(articles, chars, summary, topic, alerts=()):
+    return build_novelty_messages(articles, summary, topic, chars, recent_alerts=alerts)
 
 
 # gpt-4 has an 8k context window, so a realistic batch genuinely overruns it and
@@ -870,7 +870,7 @@ class TestAggregateInputBudget:
         articles = [_long_article(i) for i in range(40)]
 
         messages, kept = _fit_article_prompt(
-            lambda arts, chars, summary: _novelty_build(arts, chars, summary, topic),
+            lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
             articles,
             "Known facts.",
             settings,
@@ -892,7 +892,7 @@ class TestAggregateInputBudget:
         articles = [_make_article(id=1, raw_content="x" * 900)]
 
         fitted, kept = _fit_article_prompt(
-            lambda arts, chars, summary: _novelty_build(arts, chars, summary, topic),
+            lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
             articles,
             "Known facts.",
             settings,
@@ -912,7 +912,7 @@ class TestAggregateInputBudget:
         articles = [_long_article(i, body_chars=3_000) for i in range(6)]
 
         messages, kept = _fit_article_prompt(
-            lambda arts, chars, summary: _novelty_build(arts, chars, summary, topic),
+            lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
             articles,
             "",
             settings,
@@ -926,6 +926,34 @@ class TestAggregateInputBudget:
             assert f"https://example.com/{i}" in user
         assert kept == articles
 
+    def test_reported_alerts_go_first(self) -> None:
+        """They mostly repeat the knowledge state, so no article body pays for them."""
+        topic = _make_topic()
+        settings = _make_settings()
+        articles = [_make_article(id=1, raw_content="x" * 900)]
+        alerts = [f"2026-01-0{i}: Something happened." for i in range(1, 6)]
+        model = settings.llm.model
+        without = llm_module._count_messages(_novelty_build(articles, 1500, "Known.", topic), model)
+
+        def fit(budget: int) -> str:
+            messages, kept = _fit_article_prompt(
+                lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
+                articles,
+                "Known.",
+                settings,
+                topic.name,
+                budget,
+                alerts,
+            )
+            assert kept == articles
+            return messages[1]["content"]
+
+        assert "Already Reported" in fit(without + 500)
+        # Random fence nonces shift the count by a few tokens between builds.
+        tight = fit(without + 20)
+        assert "Already Reported" not in tight
+        assert "x" * 900 in tight
+
     def test_oversized_knowledge_state_is_trimmed_last(self) -> None:
         topic = _make_topic()
         settings = _make_settings(llm=_SMALL_CONTEXT)
@@ -933,7 +961,7 @@ class TestAggregateInputBudget:
         huge_summary = " ".join(f"fact{i}" for i in range(200_000))
 
         messages, kept = _fit_article_prompt(
-            lambda arts, chars, summary: _novelty_build(arts, chars, summary, topic),
+            lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
             articles,
             huge_summary,
             settings,
@@ -978,7 +1006,7 @@ class TestAggregateInputBudget:
         settings = _make_settings()
 
         messages, _kept = _fit_article_prompt(
-            lambda arts, chars, summary: _novelty_build(arts, chars, summary, topic),
+            lambda arts, chars, summary, alerts: _novelty_build(arts, chars, summary, topic, alerts),
             [_make_article(id=1, raw_content="body")],
             "The date is known.",
             settings,
