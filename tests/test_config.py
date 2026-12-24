@@ -494,6 +494,15 @@ class TestForgivingNotificationTargets:
         config.write_text(f'notifications:\n  {key}: "https://hooks.example.com/x"\n')
         assert getattr(load_settings(config_path=config).notifications, key) == ["https://hooks.example.com/x"]
 
+    @pytest.mark.parametrize("key", ["urls", "webhook_urls"])
+    @pytest.mark.parametrize(
+        ("value", "targets"), [('""', []), ('"  "', []), ('["", " ", null, "json://x"]', ["json://x"])]
+    )
+    def test_blank_entries_are_not_targets(self, key: str, value: str, targets: list[str], tmp_path: Path) -> None:
+        config = tmp_path / "config.yml"
+        config.write_text(f"notifications:\n  {key}: {value}\n")
+        assert getattr(load_settings(config_path=config).notifications, key) == targets
+
     def test_validation_error_never_quotes_the_rejected_value(self, tmp_path: Path) -> None:
         """Startup prints this error, and the rejected value can be a credential."""
         config = tmp_path / "config.yml"
