@@ -1659,8 +1659,13 @@ def apply_check_intent_outcome(
     check_result_id: int | None = None,
     error: str | None = None,
     next_attempt_at: str | None = None,
+    baseline_check_id: int | None = None,
 ) -> bool:
     """Record what the claimed run did. Fenced by the claim token (invariant 2).
+
+    ``baseline_check_id``, when given, moves the admission baseline: a failed run
+    records a row of its own, and only a row newer than that one answers the
+    command.
 
     ``status`` is DONE, ABANDONED, or PENDING (retry later). A PENDING apply on a
     row whose attempts have reached the cap lands as 'abandoned' — the cap is
@@ -1672,6 +1677,7 @@ def apply_check_intent_outcome(
         """UPDATE check_intents SET
             status = CASE WHEN :status = 'pending' AND attempts >= max_attempts THEN 'abandoned' ELSE :status END,
             check_result_id = :check_result_id,
+            baseline_check_id = COALESCE(:baseline_check_id, baseline_check_id),
             last_error = :error,
             next_attempt_at = CASE WHEN :status = 'pending' AND attempts < max_attempts THEN :next_attempt_at ELSE NULL END,
             claimed_at = NULL, claim_token = NULL
@@ -1679,6 +1685,7 @@ def apply_check_intent_outcome(
         {
             "status": status.value,
             "check_result_id": check_result_id,
+            "baseline_check_id": baseline_check_id,
             "error": error,
             "next_attempt_at": next_attempt_at,
             "id": intent_id,

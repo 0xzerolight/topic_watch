@@ -5,7 +5,7 @@ import sqlite3
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -553,7 +553,13 @@ async def test_check_all_bounds_each_topic_below_the_eviction_threshold(
     # The cycle returns instead of hanging: the per-topic wait_for cancels it.
     results = await asyncio.wait_for(check_all_topics(_make_settings(), db_path), timeout=5)
     assert started.is_set()
-    assert results == []
+    assert len(results) == 1
+    assert results[0].id is not None
+    assert (results[0].stage_error or "").startswith("pipeline_failed: check timed out")
+    # Recorded, so the topic waits its interval instead of coming due every minute.
+    with patch("app.checker.check_topic", new_callable=AsyncMock) as mock_check:
+        assert await check_all_topics(_make_settings(), db_path) == []
+    mock_check.assert_not_awaited()
 
 
 async def test_the_per_topic_bound_is_under_the_eviction_threshold() -> None:

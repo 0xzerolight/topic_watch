@@ -9,7 +9,7 @@ import sqlite3
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from app.checker import check_topic
+from app.checker import CHECK_TIMEOUT_SECONDS, CheckRunFailed, run_bounded_check
 from app.config import Settings
 from app.crud import (
     count_check_results,
@@ -149,7 +149,8 @@ async def api_trigger_check(
 ) -> CheckTriggerResponse:
     """Trigger a check for a specific topic.
 
-    Runs synchronously and may take several seconds; returns the check result.
+    Runs synchronously and may take several seconds; returns the check result, or
+    504 when it did not finish within the per-check time limit.
     Honors the same per-topic in-flight guard the web/UI path uses: a second
     concurrent check of the same topic (two API POSTs, or an API call racing a
     UI 'Check now') returns 409 instead of launching a duplicate pipeline that
@@ -176,7 +177,13 @@ async def api_trigger_check(
     if owner is None:
         raise HTTPException(status_code=409, detail="A check for this topic is already in progress")
     try:
-        result = await check_topic(topic, settings, db_path=db_path, guard=False)
+        result = await run_bounded_check(topic, settings, db_path=db_path, guard=False)
+    except CheckRunFailed as exc:
+        if not exc.timed_out:
+            raise
+        raise HTTPException(
+            status_code=504, detail=f"The check did not finish within {CHECK_TIMEOUT_SECONDS} seconds"
+        ) from exc
     finally:
         await _checking_state.finish_check(topic_id, owner)
     return CheckTriggerResponse(

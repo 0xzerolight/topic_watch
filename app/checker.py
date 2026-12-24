@@ -38,6 +38,7 @@ from app.crud import (
     create_check_result,
     create_notification_intents,
     create_webhook_intents,
+    get_check_result,
     get_heartbeat_latch_raw,
     get_knowledge_state,
     get_topic,
@@ -1232,6 +1233,77 @@ async def _drain_notification_intents(
     await deliver_notification_intents(pending, settings, db_path, conn)
 
 
+class CheckRunFailed(Exception):
+    """A check timed out or raised before it committed anything.
+
+    ``result`` is the failure row recorded for it. Its ``id`` is None when there was
+    nothing to file it against (the topic is gone) or the database refused it.
+    """
+
+    def __init__(self, result: CheckResult, *, timed_out: bool) -> None:
+        super().__init__(result.stage_error)
+        self.result = result
+        self.timed_out = timed_out
+
+
+async def run_bounded_check(
+    topic: Topic,
+    settings: Settings,
+    *,
+    db_path: Path | None = None,
+    guard: bool = True,
+) -> CheckResult:
+    """Run one check under ``CHECK_TIMEOUT_SECONDS`` and never lose its outcome.
+
+    Every slot holder has to be bounded below the threshold the callers pass to
+    ``clear_stale``: an evicted slot goes to a second checker of the SAME topic,
+    which then commits and delivers the same finding twice. The 1800-second
+    whole-cycle bound is not that bound (AUG-264 residual).
+
+    A check that is cut off or raises records nothing itself, and a topic with no
+    new row stays due: it re-ran every minute, invisible on every page. So the
+    failure is recorded here as ``pipeline_failed`` and :class:`CheckRunFailed` is
+    raised with that row.
+
+    The one exception is a check that ran out of time after its C3 commit, while
+    sending. Its finding and delivery intents are durable and the retry drain
+    finishes the sends, so the committed row is returned and no failure is filed
+    on top of it.
+    """
+    if topic.id is None:
+        raise ValueError("Topic must have an ID")
+    newest_before: int | None = None
+    try:
+        with get_db(db_path) as conn:
+            newest_before = max_check_result_id(conn, topic.id)
+        return await asyncio.wait_for(
+            check_topic(topic, settings, db_path=db_path, guard=guard),
+            timeout=CHECK_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        timed_out = isinstance(exc, TimeoutError)
+        if timed_out:
+            logger.error("Check timed out for topic '%s' after %d seconds", topic.name, CHECK_TIMEOUT_SECONDS)
+            reason = f"check timed out after {CHECK_TIMEOUT_SECONDS} seconds"
+        else:
+            logger.error("Check failed for topic '%s'", topic.name, exc_info=True)
+            reason = _summarize_exc(exc)
+        failure = CheckResult(topic_id=topic.id, stage_error=f"pipeline_failed: {reason}")
+        try:
+            with get_db(db_path) as conn:
+                newest = max_check_result_id(conn, topic.id)
+                committed = get_check_result(conn, newest) if newest is not None and newest != newest_before else None
+            if committed is not None:
+                return committed
+            failure = _record_result(db_path, failure, generation=topic.generation)
+        except CheckTransitionAborted as aborted:
+            logger.warning("Not recording the failed check: %s", aborted)
+        except Exception:
+            # Usually the same locked or full database that failed the check.
+            logger.warning("Could not record the failed check for topic '%s'", topic.name, exc_info=True)
+        raise CheckRunFailed(failure, timed_out=timed_out) from exc
+
+
 async def run_check_intent(intent: CheckIntent, settings: Settings, db_path: Path | None) -> CheckResult | None:
     """Claim one accepted-check intent, run it, and record what happened.
 
@@ -1256,6 +1328,7 @@ async def run_check_intent(intent: CheckIntent, settings: Settings, db_path: Pat
         check_result_id: int | None = None,
         error: str | None = None,
         retry: bool = False,
+        baseline_check_id: int | None = None,
     ) -> None:
         # Pre-increment count, like the delivery twins: 60 s before the first retry.
         due = next_attempt_at(intent.attempts) if retry else None
@@ -1267,6 +1340,7 @@ async def run_check_intent(intent: CheckIntent, settings: Settings, db_path: Pat
             check_result_id=check_result_id,
             error=error,
             next_attempt_at=due,
+            baseline_check_id=baseline_check_id,
         )
         if not applied:
             logger.warning("Late apply for check intent id=%d ignored: the claim is no longer ours", intent_id)
@@ -1283,23 +1357,19 @@ async def run_check_intent(intent: CheckIntent, settings: Settings, db_path: Pat
 
     try:
         with live_claim(claim_token):
-            result = await asyncio.wait_for(
-                check_topic(topic, settings, db_path=db_path, guard=True), timeout=CHECK_TIMEOUT_SECONDS
+            result = await run_bounded_check(topic, settings, db_path=db_path)
+    except CheckRunFailed as exc:
+        # Retried with backoff up to the cap. The baseline moves to the recorded
+        # failure, which would otherwise be the "newer result" that satisfies the
+        # intent on its next claim and turns the retry into a silent DONE.
+        with short_conn(None, db_path) as conn:
+            _apply(
+                conn,
+                CheckIntentStatus.PENDING,
+                error=type(exc.__cause__).__name__,
+                retry=True,
+                baseline_check_id=exc.result.id,
             )
-    except TimeoutError:
-        logger.error(
-            "Check intent id=%d for topic %d timed out after %d seconds",
-            intent_id,
-            intent.topic_id,
-            CHECK_TIMEOUT_SECONDS,
-        )
-        with short_conn(None, db_path) as conn:
-            _apply(conn, CheckIntentStatus.PENDING, error="TimeoutError", retry=True)
-        return None
-    except Exception as exc:  # a failed check retries with backoff up to the cap
-        logger.error("Check intent id=%d for topic %d failed", intent_id, intent.topic_id, exc_info=True)
-        with short_conn(None, db_path) as conn:
-            _apply(conn, CheckIntentStatus.PENDING, error=type(exc).__name__, retry=True)
         return None
 
     with short_conn(None, db_path) as conn:
@@ -1457,39 +1527,16 @@ async def _run_check_cycle(
 
     logger.info("Starting check cycle for %d due topics", len(due_topics))
 
-    async def _check_one(topic: Topic) -> CheckResult | None:
+    async def _check_one(topic: Topic) -> CheckResult:
         async with semaphore:
             try:
                 # No connection is opened here: check_topic owns its own
                 # short-lived per-phase connections (AUG-136). Wrapping this call
                 # in one held the handle — and, via the feed-health callback, the
                 # WAL writer — across every fetch/LLM/send await in the pipeline.
-                #
-                # Bounded per topic, not just per cycle: check_topic takes the
-                # per-topic guard, and ``clear_stale`` evicts a slot whose holder
-                # has outlived the callers' threshold — handing the slot to a
-                # second checker of the SAME topic, which then commits and
-                # delivers the same finding twice. Every slot holder must be
-                # bounded below that threshold; the 1800-second whole-cycle bound
-                # is not that bound (AUG-264 residual).
-                return await asyncio.wait_for(
-                    check_topic(topic, settings, db_path=db_path),
-                    timeout=CHECK_TIMEOUT_SECONDS,
-                )
-            except TimeoutError:
-                logger.error(
-                    "Check timed out for topic '%s' after %d seconds",
-                    topic.name,
-                    CHECK_TIMEOUT_SECONDS,
-                )
-                return None
-            except Exception:
-                logger.error(
-                    "Unexpected error checking topic '%s'",
-                    topic.name,
-                    exc_info=True,
-                )
-                return None
+                return await run_bounded_check(topic, settings, db_path=db_path)
+            except CheckRunFailed as exc:
+                return exc.result
 
     # The retry backlog runs BESIDE the due topics, not in front of them: a
     # source outage can queue one heartbeat row per topic per target, and each of

@@ -1,5 +1,6 @@
 """Tests for the core check loop: check_topic, check_all_topics, retry logic."""
 
+import asyncio
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -12,10 +13,12 @@ from app.analysis.knowledge import KnowledgeUpdatePlan
 from app.analysis.llm import NoveltyResponse, NoveltyResult, TokenUsage
 from app.checker import (
     _SKIPPED_IN_FLIGHT,
+    CheckRunFailed,
     check_all_topics,
     check_topic,
     retry_pending_check_intents,
     retry_pending_notifications,
+    run_bounded_check,
     run_check_intent,
 )
 from app.config import LLMSettings, NotificationSettings, Settings
@@ -32,7 +35,9 @@ from app.crud import (
     create_pending_notification,
     create_topic,
     get_topic,
+    get_topics_due_for_check,
     list_articles_for_topic,
+    list_check_results,
     list_due_notification_intents,
     list_pending_notifications,
     release_stale_check_intent_claims,
@@ -1944,8 +1949,8 @@ class TestCheckAllTopics:
         ):
             results = await check_all_topics(settings, db_path=tmp_path / "test.db")
 
-        # Only the good topic produces a result; crash topic is excluded
-        assert len(results) == 1
+        # Due topics are ordered by name: the crash is reported beside the good result.
+        assert [(r.stage_error or "").split(":")[0] for r in results] == ["pipeline_failed", "sources_unavailable"]
 
 
 class TestCycleIdSharedAcrossCheckAllTopics:
@@ -3518,6 +3523,65 @@ async def _commit_a_check_result(topic_id: int, db_path: Path) -> CheckResult:
         conn.close()
 
 
+class TestRunBoundedCheck:
+    """A check that is cut off or raises still leaves a row behind."""
+
+    async def test_an_exception_is_recorded_and_the_topic_stops_being_due(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        topic = _make_topic(db_conn, name="Raises")
+        with (
+            patch("app.checker.check_topic", side_effect=RuntimeError("boom at https://u:secret@host/x")),
+            pytest.raises(CheckRunFailed) as caught,
+        ):
+            await run_bounded_check(topic, _make_settings(), db_path=db_path)
+
+        assert caught.value.timed_out is False
+        rows = list_check_results(db_conn, topic.id)
+        assert [row.id for row in rows] == [caught.value.result.id]
+        assert (rows[0].stage_error or "").startswith("pipeline_failed: RuntimeError: boom")
+        assert "secret" not in (rows[0].stage_error or "")
+        assert get_topics_due_for_check(db_conn, 60) == []
+
+    async def test_a_timeout_after_the_commit_returns_the_committed_check(
+        self, db_conn: sqlite3.Connection, db_path: Path
+    ) -> None:
+        """Cut off while sending: the finding is durable, so no failure is filed on top."""
+        topic = _make_topic(db_conn, name="Slow Channel")
+        committed: list[int | None] = []
+
+        async def commit_then_hang(t, settings, *, db_path=None, guard=True):  # noqa: ANN001, ANN202
+            committed.append((await _commit_a_check_result(t.id, db_path)).id)
+            await asyncio.sleep(9999)
+
+        with (
+            patch("app.checker.check_topic", side_effect=commit_then_hang),
+            patch("app.checker.CHECK_TIMEOUT_SECONDS", 0.05),
+        ):
+            result = await run_bounded_check(topic, _make_settings(), db_path=db_path)
+
+        assert [result.id] == committed
+        assert [row.id for row in list_check_results(db_conn, topic.id)] == committed
+
+    async def test_a_topic_deleted_mid_check_records_nothing(self, db_conn: sqlite3.Connection, db_path: Path) -> None:
+        """The rowid may already belong to another topic, so the row is fenced by generation."""
+        topic = _make_topic(db_conn, name="Deleted")
+
+        async def delete_then_raise(t, settings, *, db_path=None, guard=True):  # noqa: ANN001, ANN202
+            db_conn.execute("DELETE FROM topics WHERE id = ?", (t.id,))
+            _make_topic(db_conn, name="Replacement")
+            raise RuntimeError("boom")
+
+        with (
+            patch("app.checker.check_topic", side_effect=delete_then_raise),
+            pytest.raises(CheckRunFailed) as caught,
+        ):
+            await run_bounded_check(topic, _make_settings(), db_path=db_path)
+
+        assert caught.value.result.id is None
+        assert db_conn.execute("SELECT COUNT(*) FROM check_results").fetchone()[0] == 0
+
+
 class TestCheckIntents:
     """AUG-286: an accepted check is durable, claimed once, and resumable."""
 
@@ -3688,6 +3752,10 @@ class TestCheckIntents:
         assert row["status"] == "pending"
         assert row["last_error"] == "TimeoutError"
         assert row["next_attempt_at"] is not None
+        recorded = db_conn.execute("SELECT id, stage_error FROM check_results").fetchone()
+        assert recorded["stage_error"].startswith("pipeline_failed: check timed out")
+        # The recorded failure is not the answer to the command: the retry must run.
+        assert row["baseline_check_id"] == recorded["id"]
         assert any("timed out" in r.getMessage().lower() for r in caplog.records)
 
     async def test_drain_rearms_a_dead_processs_claim_then_runs_it(
