@@ -292,6 +292,10 @@
 <p><small>Total LLM cost across all checks: {{ total_prompt_tokens + total_completion_tokens }} tokens
 ({{ total_prompt_tokens }} prompt + {{ total_completion_tokens }} completion)</small></p>
 {% endif %}
+{% set checks_30d, new_info_30d, tokens_30d = activity_30d %}
+{% if checks_30d %}
+<p><small>Last 30 days: {{ checks_30d }} check{{ "s" if checks_30d != 1 }} &middot; {{ new_info_30d }} new info &middot; {{ "{:,}".format(tokens_30d) }} tokens</small></p>
+{% endif %}
 {% if checks %}
 {% if page == 1 %}
 {# TW-AUD-024: acknowledges the topic's findings now that they have actually

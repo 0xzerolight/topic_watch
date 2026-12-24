@@ -10,6 +10,7 @@ from app.crud import (
     count_abandoned_deliveries,
     get_dashboard_data,
     get_dashboard_stats,
+    get_token_usage_30d,
     next_check_at,
     search_dashboard_data,
 )
@@ -99,6 +100,7 @@ async def dashboard(
             "all_tags": all_tags,
             "active_tag": tag,
             "stats": stats,
+            "token_usage_30d": get_token_usage_30d(conn),
             "abandoned_deliveries": count_abandoned_deliveries(conn),
             "monitoring": scheduler_health()["monitoring"],
             "has_notification_target": bool(settings.notifications.urls or settings.notifications.webhook_urls),

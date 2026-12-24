@@ -1267,6 +1267,38 @@ def sum_check_tokens(conn: sqlite3.Connection, topic_id: int) -> tuple[int, int]
     return int(row[0]), int(row[1])
 
 
+_ACTIVITY_WINDOW = timedelta(days=30)
+
+# Both compare the bare ``checked_at`` column with a canonical bound, so an index
+# answers them; see ``_DELETE_OLD_ARTICLES_SQL``.
+_TOPIC_ACTIVITY_SQL = """
+    SELECT COUNT(*), COALESCE(SUM(has_new_info), 0), COALESCE(SUM(prompt_tokens + completion_tokens), 0)
+      FROM check_results WHERE topic_id = :topic_id AND checked_at >= :cutoff
+"""
+_USAGE_BY_TOPIC_SQL = """
+    SELECT t.name, SUM(cr.prompt_tokens + cr.completion_tokens) AS tokens
+      FROM topics t JOIN check_results cr ON cr.topic_id = t.id
+     WHERE cr.checked_at >= :cutoff
+     GROUP BY t.id HAVING tokens > 0 ORDER BY tokens DESC, t.name
+"""
+
+
+def _activity_cutoff() -> str:
+    return to_db_utc(datetime.now(UTC) - _ACTIVITY_WINDOW)
+
+
+def get_topic_activity_30d(conn: sqlite3.Connection, topic_id: int) -> tuple[int, int, int]:
+    """Return (checks, checks with new info, tokens) for one topic over the last 30 days."""
+    row = conn.execute(_TOPIC_ACTIVITY_SQL, {"topic_id": topic_id, "cutoff": _activity_cutoff()}).fetchone()
+    return int(row[0]), int(row[1]), int(row[2])
+
+
+def get_token_usage_30d(conn: sqlite3.Connection) -> tuple[int, str | None]:
+    """Return the tokens every check used in the last 30 days and the topic that used most."""
+    rows = conn.execute(_USAGE_BY_TOPIC_SQL, {"cutoff": _activity_cutoff()}).fetchall()
+    return sum(int(row["tokens"]) for row in rows), str(rows[0]["name"]) if rows else None
+
+
 # --- Delivery intents ---
 #
 # A delivery intent is one durable row per (message, target), created INSIDE the

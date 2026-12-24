@@ -66,6 +66,12 @@
         <span class="stat-value">{% if stats.last_notification_at %}{{ stats.last_notification_at | localtime(relative=true) }}{% else %}&mdash;{% endif %}</span>
         <span class="stat-sub">{% if abandoned_deliveries %}{{ abandoned_deliveries }} {{ "delivery" if abandoned_deliveries == 1 else "deliveries" }} abandoned in 7 days{% else %}most recent alert{% endif %}</span>
     </div>
+    <div class="stat-card">
+        {% set tokens_30d, top_token_topic = token_usage_30d %}
+        <span class="card-kicker">Tokens &middot; 30d</span>
+        <span class="stat-value"><span class="num">{{ "{:,}".format(tokens_30d) }}</span></span>
+        <span class="stat-sub">{% if top_token_topic %}most: {{ top_token_topic }}{% else %}none used{% endif %}</span>
+    </div>
 </div>
 {% if active_tag %}
 <p><small class="quiet">Totals above are for all topics, not just <kbd>{{ active_tag }}</kbd>.</small></p>
