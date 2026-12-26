@@ -27,9 +27,9 @@ updates:
       # Bump pydantic instead and relock with pip-compile.
       - dependency-name: "pydantic-core"
       # instructor (1.18.0) caps jiter<0.19, rich<16 and openai<4; litellm
-      # (1.115.0) caps openai<4 and importlib-metadata<9. Versions past a cap
-      # are uninstallable here and made every weekly group PR inconsistent
-      # (#46/#50/#55/#74). Range-scoped so in-range bumps still flow. Move each
+      # (1.115.0) caps openai<4, importlib-metadata<9, cachetools<8 and
+      # tokenizers<1. Versions past a cap are uninstallable here and made every
+      # weekly group PR inconsistent (#46/#50/#55/#74/#114). Range-scoped so in-range bumps still flow. Move each
       # range when instructor or litellm moves its cap.
       - dependency-name: "jiter"
         versions: [">=0.19.0"]
@@ -39,6 +39,10 @@ updates:
         versions: [">=9.0.0"]
       - dependency-name: "openai"
         versions: [">=4.0.0"]
+      - dependency-name: "cachetools"
+        versions: [">=8.0.0"]
+      - dependency-name: "tokenizers"
+        versions: [">=1.0.0"]
       # apprise 2.0 is a breaking rewrite (notify() returns AppriseResult,
       # parallel delivery, per-service timeouts); its v1 branch still gets
       # security fixes. As a pip major it would also hold the weekly group back
