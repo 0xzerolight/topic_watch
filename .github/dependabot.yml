@@ -29,8 +29,9 @@ updates:
       # instructor (1.18.0) caps jiter<0.19, rich<16 and openai<4; litellm
       # (1.115.0) caps openai<4, importlib-metadata<9, cachetools<8 and
       # tokenizers<1. Versions past a cap are uninstallable here and made every
-      # weekly group PR inconsistent (#46/#50/#55/#74/#114). Range-scoped so in-range bumps still flow. Move each
-      # range when instructor or litellm moves its cap.
+      # weekly group PR inconsistent (#46/#50/#55/#74/#114). Range-scoped so
+      # in-range bumps still flow. Move each range when instructor or litellm
+      # moves its cap.
       - dependency-name: "jiter"
         versions: [">=0.19.0"]
       - dependency-name: "rich"
